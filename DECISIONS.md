@@ -1,0 +1,66 @@
+# PocketCompute Architectural Decision Records (ADRs)
+
+This file records lasting architectural, tooling, and protocol decisions for PocketCompute along with their rationale and constraints.
+
+---
+
+## ADR-001: Git Repository & Baseline Branching Convention
+
+- **Date:** 2026-12-16
+- **Status:** Accepted
+- **Context:** Multiple AI assistants (Codex and Antigravity) collaborate on the same workspace. Prior to Milestone 0, no `.git` repository existed.
+- **Decision:** Initialize a local Git repository with `main` as the default branch, commit the untouched baseline memory files first, and use feature branches + focused commits for isolated work.
+- **Rationale:** Enables safe status inspection, diff review, and non-conflicting multi-agent collaboration without paid or mandatory cloud hosting.
+
+## ADR-002: Monorepo Layout Separating Contracts, Services, and Platform Apps
+
+- **Date:** 2026-12-16
+- **Status:** Accepted (Target Structure)
+- **Decision:** Organize the repository into top-level boundaries:
+  - `shared/protocol/` — platform-neutral versioned JSON Schemas, OpenAPI contracts, and task-manifest definitions.
+  - `services/coordinator/` — Python + FastAPI orchestration, compatibility engine, rule-based scheduler, SQLite persistence, blob/chunk transfer endpoints, and local worker.
+  - `apps/windows-desktop/` — React + TypeScript + Tauri 2 Windows management UI.
+  - `apps/android-worker/` — Kotlin + Jetpack Compose Android worker app.
+  - `tests/` — cross-component contract and integration tests.
+- **Rationale:** Preserves the 6-layer architecture from `POCKETCOMPUTE_AI_PROJECT_MEMORY.md`, keeps transport/protocol contracts independent of OS UIs, and keeps future platforms extensible without implementing them in v1.
+
+## ADR-003: Pin PC Backend Runtime to Python 3.11 (via `py -3.11` / `.venv`)
+
+- **Date:** 2026-12-16
+- **Status:** Accepted
+- **Context:** Three Python versions are installed (`3.15.2` default on `PATH`, `3.13`, and `3.11`). Python `3.15` lacks broad prebuilt wheel support for ML/CV libraries, whereas `py -3.11` already has `fastapi`, `uvicorn`, `pydantic`, `torch`, `torchvision`, `opencv-python`, `scikit-learn`, `numpy`, `pillow`, `httpx`, `websockets`, and `psutil` installed.
+- **Decision:** Target Python 3.11 for `services/coordinator` using a dedicated project virtual environment (`.venv`) once implementation begins, adding `pytest` to dev dependencies.
+- **Rationale:** Avoids large redundant ML wheel downloads on an 8 GB / 256 GB laptop and eliminates Python 3.15 wheel-compatibility risk.
+
+## ADR-004: Physical Android Device + CLI/Gradle Workflow Over Emulators
+
+- **Date:** 2026-12-16
+- **Status:** Accepted
+- **Context:** The Windows host has ~7.68 GiB total RAM (~1.04 GiB free during baseline inspection), Android Studio is not installed, and Android SDK `platform-tools`, `build-tools` (`34.0.0`, `35.0.0`), and `platforms` (`android-31`, `android-34`, `android-35`) are already present.
+- **Decision:** Build the Android worker via Gradle Wrapper (`gradlew.bat`) + JDK 17 (to be installed when authorized) and test directly on the physical Infinix Zero 5G 2022 over USB/ADB and LAN Wi-Fi rather than running heavy Android emulators.
+- **Rationale:** Protects the 8 GB laptop from memory exhaustion and yields real hardware thermal, battery, CPU, and transfer measurements.
+
+## ADR-005: Versioned Control + Binary Transfer Contract (`/api/v1`)
+
+- **Date:** 2026-12-16
+- **Status:** Proposed for Milestone 1
+- **Decision:** Separate control/status messaging from bulk payload transfer under a single transport-agnostic HTTP + WebSocket contract versioned by path (`/api/v1/...`) and explicit SemVer handshake (`protocol_version: "1.0.0"`):
+  1. **Handshake & Capability Exchange:**
+     - `POST /api/v1/handshake` — exchanges `node_id`, `role` (`coordinator` | `worker` | `hybrid`), `protocol_version`, `agent_version`, and supported `task_handlers[]` (`task_id`, `version`, `schema_version`, `limits`).
+     - Rejects or downgrades gracefully on incompatible major protocol versions; unknown compatibility is treated as ineligible.
+  2. **Pairing & Authentication:**
+     - `POST /api/v1/pair/request` and `POST /api/v1/pair/confirm` — explicit user approval on PC/phone, issuing a scoped local bearer token (stored outside source control).
+  3. **Node Profiling & Telemetry:**
+     - `PUT /api/v1/nodes/{node_id}/profile` — hardware/runtime snapshot (OS, CPU arch/cores/load, total/available RAM, free storage, GPU info, battery %, charging, thermal state, available runtimes, transport info).
+  4. **Control & Job Lifecycle (JSON over WebSocket + HTTP fallback):**
+     - `WS /api/v1/ws/worker/{node_id}` — typed envelopes (`message_id`, `protocol_version`, `type`, `timestamp_utc`, `payload`) for `heartbeat`, `work_unit.assign`, `work_unit.ack`, `work_unit.progress`, `work_unit.complete`, `work_unit.fail`, `work_unit.cancel`, and `worker.pause` / `worker.resume`.
+     - Only registered `task_id` + `task_version` + validated parameter schemas are accepted; no arbitrary code/shell/eval payloads.
+  5. **Binary Payload & Result Transfer (HTTP Streaming, No Base64-in-JSON):**
+     - `HEAD /api/v1/blobs/{sha256}` — bounded cache existence check to skip retransmission of unchanged inputs.
+     - `PUT /api/v1/blobs/{sha256}` / `GET /api/v1/blobs/{sha256}` — binary streaming (`application/octet-stream`) with `Content-Length`, `X-Content-SHA256`, and optional chunked upload endpoints (`/api/v1/transfers/{transfer_id}/chunks/{index}`) for resume/retry.
+     - Payloads write to staging temp files and are promoted only after SHA-256 verification.
+  6. **Transport Symmetry (Wi-Fi LAN & USB/ADB):**
+     - Both transports target the exact same `/api/v1` endpoints.
+     - Over Wi-Fi: Android connects to `http://<pc-lan-ip>:<port>`.
+     - Over USB: PC runs `adb reverse tcp:<port> tcp:<port>` so Android connects to `http://127.0.0.1:<port>` using the identical HTTP/WS client code.
+- **Rationale:** Both Python/FastAPI (`pydantic` v2) and Kotlin (`kotlinx.serialization` + `OkHttp`/`Ktor`) can generate or validate against canonical JSON Schemas in `shared/protocol/`, while keeping bulk binary I/O out of JSON and supporting Wi-Fi and USB identically.
