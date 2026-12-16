@@ -66,11 +66,16 @@ arbitrary programs, neural-network layers, or distributed gradients.
 ## Initial technology direction
 
 Preferred open-source stack: React + TypeScript and Tauri 2 for the Windows
-desktop UI; Kotlin + Jetpack Compose for Android; Python + FastAPI for the PC
+desktop UI; Kotlin + Jetpack Compose for Android; Python 3.15.2 + FastAPI for the PC
 compute/orchestration engine; HTTP + WebSocket control/status; binary streaming
 over TCP/HTTP; ADB/port forwarding as an initial USB option; SQLite; PyTorch,
 scikit-learn, and OpenCV on PC as needed; LiteRT or ONNX Runtime on Android only
 after exact compatibility testing; pytest and Android tests.
+
+Python 3.15.2 is the official runtime for the FastAPI coordinator and all
+Python-based worker components. Use `.venv` and verify dependency support before
+installation; do not silently downgrade to Python 3.11. The Windows Tauri and
+Android Kotlin technology decisions are unchanged.
 
 ## Required development discipline
 

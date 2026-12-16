@@ -1,0 +1,67 @@
+# Development Runtime
+
+## Official Python runtime
+
+PocketCompute uses Python 3.15.2 for the FastAPI coordinator and all
+Python-based worker components. This supersedes the former Python 3.11 ADR.
+The Windows Tauri/React and Android Kotlin/Compose decisions are unchanged.
+
+Create the project environment with:
+
+```powershell
+py -3.15 -m venv .venv
+```
+
+On the audited machine, `py.exe` currently reports `No installed Python found!`
+for `py -3.15` even though the direct Python executable and the existing
+`.venv` both run Python 3.15.2. This is a Windows launcher registration issue,
+not permission to change the project runtime. If needed, repair the environment
+with the directly installed Python 3.15.2 executable and document the launcher
+issue.
+
+Activate and install verified dependencies:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install fastapi uvicorn pydantic numpy opencv-python pillow torch scikit-learn psutil pytest httpx websockets
+```
+
+Never silently substitute Python 3.11. If a package lacks a Python 3.15.2
+compatible wheel, record the exact package/version failure and investigate an
+alternative before changing the runtime or dependency set.
+
+## Verification recorded 2026-12-16
+
+The `.venv` interpreter reported Python 3.15.2. PyPI resolution found compatible
+Windows wheels for every requested package, and the installed environment passed
+`python -m pip check` with `No broken requirements found.`
+
+Verified imports and versions:
+
+| Package | Version |
+|---|---:|
+| fastapi | 0.168.1 |
+| uvicorn | 0.58.0 |
+| pydantic | 2.14.4 |
+| numpy | 2.5.5 |
+| opencv-python / opencv-python-headless (`cv2`) | 5.1.0 (`5.1.0.95`) |
+| Pillow | 13.0.0 |
+| PyTorch | 2.15.0+cpu |
+| scikit-learn | 1.10.0 |
+| scipy | 1.18.1 |
+| psutil | 7.2.2 |
+| pytest | 9.2.0 |
+| httpx | 0.29.0 |
+| websockets | 17.4 |
+| aiosqlite | 0.22.1 |
+| jsonschema | 4.26.0 |
+
+An earlier concurrent pip run encountered a transient Windows `WinError 32` file
+lock on a PyTorch vendored template file, which was resolved on the subsequent
+binary-only `torch` install (exit code `0`). `python -m pip check` passed with
+`No broken requirements found.`, and FastAPI/NumPy/PyTorch import and sanity
+checks passed. Note: `starlette.testclient` logs a deprecation warning when
+using `httpx` instead of `httpx2`.
+
+No backend source or backend tests exist yet (`pytest` ran and collected `0 items`,
+exit code `5`). `pytest` is installed and ready for the first implementation milestone.

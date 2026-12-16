@@ -24,13 +24,13 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   - `tests/` — cross-component contract and integration tests.
 - **Rationale:** Preserves the 6-layer architecture from `POCKETCOMPUTE_AI_PROJECT_MEMORY.md`, keeps transport/protocol contracts independent of OS UIs, and keeps future platforms extensible without implementing them in v1.
 
-## ADR-003: Pin PC Backend Runtime to Python 3.11 (via `py -3.11` / `.venv`)
+## ADR-003: Pin PC Backend Runtime to Python 3.15.2
 
 - **Date:** 2026-12-16
-- **Status:** Accepted
-- **Context:** Three Python versions are installed (`3.15.2` default on `PATH`, `3.13`, and `3.11`). Python `3.15` lacks broad prebuilt wheel support for ML/CV libraries, whereas `py -3.11` already has `fastapi`, `uvicorn`, `pydantic`, `torch`, `torchvision`, `opencv-python`, `scikit-learn`, `numpy`, `pillow`, `httpx`, `websockets`, and `psutil` installed.
-- **Decision:** Target Python 3.11 for `services/coordinator` using a dedicated project virtual environment (`.venv`) once implementation begins, adding `pytest` to dev dependencies.
-- **Rationale:** Avoids large redundant ML wheel downloads on an 8 GB / 256 GB laptop and eliminates Python 3.15 wheel-compatibility risk.
+- **Status:** Accepted (supersedes the former Python 3.11 decision)
+- **Context:** The project owner selected Python 3.15.2 as the official runtime. The environment must be validated against current package support rather than assuming that Python 3.11 wheels work on Python 3.15.2.
+- **Decision:** Use Python 3.15.2 for the FastAPI coordinator and all Python-based worker components, isolated in the repository `.venv`. The required environment creation command is `py -3.15 -m venv .venv`; if the Windows launcher cannot resolve its registration, the equivalent direct Python 3.15.2 executable may be used only to repair the environment, with the launcher issue documented.
+- **Rationale:** Establishes one owner-approved runtime across Python components and prevents silent runtime drift. Dependencies must be installed only after verifying Python 3.15.2 compatibility; unsupported packages require an explicit alternative or remain uninstalled until resolved. Tauri 2/React/TypeScript and Kotlin/Jetpack Compose remain unchanged.
 
 ## ADR-004: Physical Android Device + CLI/Gradle Workflow Over Emulators
 

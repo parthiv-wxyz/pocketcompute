@@ -26,7 +26,7 @@ pocketcompute/
 │                                        # task manifest definitions, and fixtures
 │
 ├── services/
-│   └── coordinator/                     # Python (3.11) + FastAPI coordinator,
+│   └── coordinator/                     # Python 3.15.2 + FastAPI coordinator,
 │                                        # compatibility engine, rule-based scheduler,
 │                                        # SQLite store, transfer server, local worker
 │
@@ -49,8 +49,8 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 | Component | Status | Verified Details |
 |---|---|---|
 | Git | Installed | `2.51.0.windows.1` |
-| Python | Installed | `3.15.2` (default `python`), `3.13`, `3.11` via `py`; `py -3.11` has `fastapi 0.141.1`, `uvicorn 0.52.4`, `pydantic 2.13.4`, `torch 2.13.0`, `opencv-python 5.0.0.93`, `scikit-learn 1.9.1`, `numpy 2.4.6`, `pillow 12.3.0`, `httpx 0.28.1`, `websockets 16.0`, `psutil 7.2.2` |
-| `pytest` | Missing | Not installed in `py -3.11` |
+| Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). Note: `py -3.15` works in standard PowerShell; some sandboxed environments may need the direct Python 3.15.2 executable. |
+| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 0 backend tests exist yet) |
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |
@@ -63,6 +63,20 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 
 - Avoid running Android Studio + Android Virtual Device emulators simultaneously with Tauri/Rust and Python ML workloads on the 8 GB laptop.
 - Prioritize CLI builds (`gradlew.bat` / `adb`) and testing directly on the physical Android device.
+
+### Python Runtime Policy
+
+Python 3.15.2 is the official and permanent project runtime unless the project
+owner explicitly changes this decision. Create the environment with:
+
+```powershell
+py -3.15 -m venv .venv
+```
+
+Install only dependency versions verified to support Python 3.15.2. Required
+backend/runtime checks include FastAPI, Uvicorn, Pydantic, NumPy, OpenCV,
+Pillow, PyTorch, scikit-learn, psutil, pytest, httpx, and websockets as the
+implementation requires. Do not silently fall back to Python 3.11.
 
 ## Connectivity & Benchmark Status
 
