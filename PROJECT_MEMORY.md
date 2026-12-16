@@ -1,0 +1,88 @@
+# PocketCompute Project Context
+
+This file is a concise, durable project context derived from the authoritative
+specification in `POCKETCOMPUTE_AI_PROJECT_MEMORY.md`. The specification remains
+the detailed source of truth; this file must not be used to imply that planned
+features are implemented.
+
+## Identity and goal
+
+PocketCompute is a heterogeneous computing platform that distributes compatible,
+independent machine-learning and data-processing workloads across multiple
+devices. The Windows PC is the coordinator and can also be a local worker; the
+Android phone is a secondary worker. It is not a YOLO-only app, a file-transfer
+utility, a virtual shared-memory computer, or an arbitrary remote-code runner.
+
+## First release scope
+
+Support exactly two application targets:
+
+- Windows: coordinator, desktop management UI, scheduler, local compute worker,
+  profiling, orchestration, transfers, result aggregation, and benchmarking.
+- Android: native worker UI, pairing/connection, device profiling, capability
+  reporting, registered task execution, worker controls, task status, and
+  resource monitoring.
+
+Linux, macOS, iOS/iPadOS, servers, VMs, containers, and edge devices are future
+compatibility targets only. Keep protocols, schemas, task definitions, and
+platform-specific adapters extensible, but do not implement those clients in the
+initial release unless explicitly requested.
+
+## Architecture baseline
+
+Use a platform-neutral Master--Worker model with task-level/data parallelism:
+
+1. Desktop UI
+2. Orchestration/API and job lifecycle
+3. Capability profiling and compatibility checks
+4. Transport and data transfer
+5. Registered task execution handlers
+6. Result validation, aggregation, persistence, and benchmarking
+
+The scheduler must be deterministic, explainable, rule-based initially, and
+informed by measurements. It must account for compatibility, memory, load,
+compute cost, queue overhead, transfer cost, battery, and thermal state. Unknown
+compatibility is not eligibility. Start with independent work units; do not split
+arbitrary programs, neural-network layers, or distributed gradients.
+
+## Engineering and cost constraints
+
+- Use free/open-source technologies and local execution; no paid APIs,
+  subscriptions, proprietary cloud dependencies, or unnecessary infrastructure.
+- Use registered task IDs/versions and validated schemas only; never execute
+  arbitrary remote Python, shell, `eval`, or `exec` payloads.
+- Profile actual hardware and runtimes; never assume CUDA on the Android Mali
+  GPU or desktop-package compatibility on Android.
+- Measure real Wi-Fi/USB application throughput and end-to-end performance.
+- Separate control messages from binary payloads; stream, chunk, checksum,
+  retry/resume, cache, bound, and validate transfers.
+- Respect memory, CPU, battery, thermal, storage, timeout, and concurrency
+  limits. Handle disconnects, cancellation, retries, duplicates, and safe
+  shutdown.
+- Compare PC-only with distributed execution and report queue, transfer,
+  execution, result, resource, correctness, and variability metrics. A checksum
+  proves file integrity, not ML-result correctness.
+
+## Initial technology direction
+
+Preferred open-source stack: React + TypeScript and Tauri 2 for the Windows
+desktop UI; Kotlin + Jetpack Compose for Android; Python + FastAPI for the PC
+compute/orchestration engine; HTTP + WebSocket control/status; binary streaming
+over TCP/HTTP; ADB/port forwarding as an initial USB option; SQLite; PyTorch,
+scikit-learn, and OpenCV on PC as needed; LiteRT or ONNX Runtime on Android only
+after exact compatibility testing; pytest and Android tests.
+
+## Required development discipline
+
+Inspect the repository, branch, dependencies, tests, and documentation before
+editing. Preserve working code and make incremental, testable vertical slices.
+Document decisions, dependencies, setup, commands, test results, limitations,
+and compatibility assumptions. Never claim completion without verification.
+Maintain actual status in `PROGRESS.md`; do not turn the detailed specification
+into a record of completed work.
+
+## Authoritative reference
+
+Read `POCKETCOMPUTE_AI_PROJECT_MEMORY.md` completely at the beginning of every
+PocketCompute session and whenever a lasting product or architectural decision
+is changed.
