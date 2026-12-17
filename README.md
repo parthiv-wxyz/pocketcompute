@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 0 (Git initialization, environment audit, and architecture preparation). No application source code has been scaffolded yet. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
+> **Status:** Milestone 1 backend and shared-protocol foundation implemented and verified. Windows desktop and Android application code, scheduling, workload execution, and bulk transfer are not implemented yet. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
 
 ## First-Release Scope
 
@@ -10,7 +10,7 @@ PocketCompute is a local-first, zero-licensing-cost heterogeneous computing plat
 - **Android Phone:** Native worker UI, pairing/connection, capability & telemetry reporting, registered task execution, worker controls, and task history.
 - **Future platforms (architecturally supported, not implemented in v1):** Linux, macOS, iOS/iPadOS, servers, VMs/containers, and edge devices.
 
-## Planned Monorepo Structure
+## Monorepo Structure
 
 ```text
 pocketcompute/
@@ -40,6 +40,41 @@ pocketcompute/
 │
 └── docs/
     └── compatibility-matrix.md          # Tested devices, runtimes, and task handlers
+```
+
+Milestone 1 currently implements `shared/protocol/` models and the
+`services/coordinator/` FastAPI/SQLite foundation. The `apps/` directories are
+reserved for later Windows and Android milestones and are intentionally empty.
+
+## Milestone 1 Backend
+
+Run the coordinator with the Python 3.15.2 environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m services.coordinator
+```
+
+Available endpoints:
+
+- `GET /health`
+- `GET /api/v1/handshake`
+- `POST /api/v1/pair/request`
+- `POST /api/v1/pair/confirm`
+- `PUT /api/v1/nodes/{node_id}/profile`
+- `GET /api/v1/nodes`
+- `POST /api/v1/nodes/{node_id}/heartbeat`
+- `WS /api/v1/ws/worker/{node_id}` (connection infrastructure only)
+
+Pair confirmation and node listing require `X-Coordinator-Token`; paired-node
+profile, heartbeat, and WebSocket operations require the node bearer session
+token. Set `POCKETCOMPUTE_ADMIN_TOKEN` for a stable local management token. No
+scheduler, task execution, arbitrary remote code execution, or bulk data
+transfer is included in this milestone.
+
+Run backend tests with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 ## Development Environment (Verified 2026-12-16)
@@ -78,6 +113,10 @@ backend/runtime checks include FastAPI, Uvicorn, Pydantic, NumPy, OpenCV,
 Pillow, PyTorch, scikit-learn, psutil, pytest, httpx, and websockets as the
 implementation requires. Do not silently fall back to Python 3.11.
 
+The coordinator foundation does not require OpenCV. If a future backend module
+does require it, use `opencv-python-headless` in its dependency manifest rather
+than the GUI-enabled package.
+
 ## Connectivity & Benchmark Status
 
 - **ADB / USB:** Not yet verified on hardware (`adb devices -l` showed 0 attached devices on 2026-12-16).
@@ -88,3 +127,11 @@ implementation requires. Do not silently fall back to Python 3.11.
 1. Always read [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md), [PROJECT_MEMORY.md](PROJECT_MEMORY.md), [PROGRESS.md](PROGRESS.md), and [DECISIONS.md](DECISIONS.md) before making changes.
 2. Check `git status` and `git log` before editing; work in isolated feature branches/commits when parallelizing tasks.
 3. Never report planned, mocked, or unmeasured behavior as completed or verified.
+4. Codex is the primary IDE, main development environment, implementation
+   owner, and source of truth for status, architecture, integration, and final
+   verification.
+5. Antigravity is a secondary reviewer or explicitly assigned isolated-task
+   assistant. It must not overwrite or restructure Codex implementation without
+   approval; its findings require review before integration.
+6. Avoid concurrent edits to the same files and document every lasting
+   architectural or workflow decision.

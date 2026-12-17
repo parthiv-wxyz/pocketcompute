@@ -2,9 +2,10 @@
 
 ## Current status
 
-Milestone 0 (Git initialization, environment audit, and architecture preparation)
-completed; physical Android device connectivity remains pending until the phone
-is attached via USB/ADB. No application source code has been scaffolded yet.
+Milestone 1 backend and shared-protocol foundation implemented and verified.
+Physical Android device connectivity remains pending until the phone is attached
+via USB/ADB. Windows desktop and Android application code, task scheduling,
+workload execution, and bulk transfer remain future milestones.
 
 ## Repository state verified on 2026-12-16
 
@@ -43,23 +44,42 @@ is attached via USB/ADB. No application source code has been scaffolded yet.
   aiosqlite, and jsonschema under Python 3.15.2 in `.venv`; `pip install` for
   `torch` completed cleanly (exit code `0`) and `pip check` passed (`No broken
   requirements found.`). Exact versions are recorded in `docs/development.md`.
+- Recorded ADR-006: Codex is the primary IDE, implementation owner, source of
+  truth, and final integration/verification owner; Antigravity is secondary and
+  review- or assignment-driven.
+- Implemented the Milestone 1 FastAPI coordinator, platform-neutral Pydantic
+  protocol models, SQLite persistence, pairing/session authentication, node
+  profile and heartbeat endpoints, and future-worker WebSocket infrastructure.
+- Added 9 pytest cases covering health/handshake, protocol validation, pairing
+  approval/rejection/expiry, authentication, persistence, heartbeats, and node
+  ownership authorization.
 
 ## Not implemented
 
 - Windows desktop application and PC coordinator/local worker.
 - Android worker application.
 - Physical Android ADB/Wi-Fi verification and real transfer throughput baseline.
-- Pairing, protocol schemas, profiling, compatibility, scheduling, transfer,
-  task execution, result aggregation, benchmarking, and tests.
-- Backend source and project test suite do not exist yet (`pytest 9.2.0` ran
-  under `.venv` and collected `0 items`, exit code `5`).
+- Compatibility engine, scheduling, transfer, task execution, result
+  aggregation, benchmarking, Windows UI, and Android worker UI.
+- WebSocket task messaging beyond the connection-ready/heartbeat-ack foundation.
+
+## Milestone 1 verification
+
+- `.\.venv\Scripts\python.exe -m pytest -q` — 9 passed.
+- `.\.venv\Scripts\python.exe -m compileall -q shared services tests` — passed.
+- `.\.venv\Scripts\python.exe -m pip check` — passed with no broken
+  requirements.
+- Live Uvicorn smoke check on `127.0.0.1:8765` — `/health` and handshake
+  returned successfully under Python 3.15.2.
+- HTTP tests used `httpx.AsyncClient` with `ASGITransport`; Starlette's
+  `TestClient` compatibility warning with the installed httpx stack was avoided
+  by design and was not suppressed.
 
 ## Next milestone
 
 1. Connect the physical Android phone via USB (with USB Debugging enabled),
    verify `adb devices -l`, test Wi-Fi reachability, and measure baseline USB/LAN
    transfer throughput.
-2. With user approval, install missing toolchain prerequisites (`JDK 17` for
-   Android Gradle builds and `rustup`/Rust for Tauri 2), then begin **Milestone 1**
-   (shared `/api/v1` protocol schemas +
-   minimal coordinator, Windows shell, and Android worker pairing slice).
+2. Build the first vertical slice around canonical protocol schemas, pairing in
+   the Android worker shell, and a registered deterministic task handler only
+   after the Windows/Android toolchains are available.

@@ -827,6 +827,16 @@ At the end of each coding milestone, report:
 ### When multiple AI assistants are used
 
 -   Keep this file in the repository as shared project context.
+-   Codex is the primary IDE and main development environment, owns the main
+    implementation workflow, and is the source of truth for implementation
+    status, architecture, integration, and final verification.
+-   Antigravity is a secondary assistant for independent reviews, bug,
+    security, and performance findings, alternative suggestions, or explicitly
+    assigned isolated tasks. It must not overwrite or restructure Codex's
+    implementation without approval.
+-   Both assistants must inspect the latest repository state before working,
+    avoid concurrent edits to the same files, and review Antigravity findings
+    before integration. Codex performs the final integration and verification.
 -   Use Git commits/branches to coordinate changes.
 -   Do not let two assistants independently edit the same files at the
     same time.

@@ -86,6 +86,36 @@ and compatibility assumptions. Never claim completion without verification.
 Maintain actual status in `PROGRESS.md`; do not turn the detailed specification
 into a record of completed work.
 
+## Development workflow ownership
+
+Codex is the primary IDE and main development environment and is the source of
+truth for implementation status. Codex owns the main implementation workflow,
+architecture and technical decisions, FastAPI coordinator, shared protocol,
+Windows and Android components, Git, tests, integration, documentation,
+`PROGRESS.md`, and project memory.
+
+Antigravity is a secondary assistant. It may perform independent reviews,
+identify bugs, security issues, and performance problems, suggest alternatives,
+or handle explicitly assigned isolated tasks. It must not overwrite or
+restructure Codex implementation without approval. Both assistants must inspect
+the latest repository state first, avoid concurrent edits to the same files,
+document lasting decisions, and have Antigravity findings reviewed before
+integration. Codex performs final integration and verification.
+
+## Milestone 1 implementation status
+
+Implemented and verified: platform-neutral Pydantic v1 protocol models;
+FastAPI coordinator health/handshake, explicit-admin-approved pairing,
+hashed expiring pairing and session tokens, SQLite node/pairing/session/profile
+persistence, authenticated profile and heartbeat endpoints, node ownership
+checks, standardized errors, and future-worker WebSocket connection
+infrastructure. The implementation is under `shared/protocol/` and
+`services/coordinator/`, with temporary-database tests under `tests/`.
+
+Not implemented: desktop or Android application code, scheduler, workload
+execution, bulk transfer, compatibility engine, result aggregation, and
+benchmarking. Do not treat those planned features as complete.
+
 ## Authoritative reference
 
 Read `POCKETCOMPUTE_AI_PROJECT_MEMORY.md` completely at the beginning of every

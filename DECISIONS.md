@@ -43,7 +43,9 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
 ## ADR-005: Versioned Control + Binary Transfer Contract (`/api/v1`)
 
 - **Date:** 2026-12-16
-- **Status:** Proposed for Milestone 1
+- **Status:** Accepted target architecture; HTTP handshake, pairing, profiling,
+  heartbeat, and WebSocket connection foundation implemented in Milestone 1;
+  binary transfer remains future work.
 - **Decision:** Separate control/status messaging from bulk payload transfer under a single transport-agnostic HTTP + WebSocket contract versioned by path (`/api/v1/...`) and explicit SemVer handshake (`protocol_version: "1.0.0"`):
   1. **Handshake & Capability Exchange:**
      - `POST /api/v1/handshake` — exchanges `node_id`, `role` (`coordinator` | `worker` | `hybrid`), `protocol_version`, `agent_version`, and supported `task_handlers[]` (`task_id`, `version`, `schema_version`, `limits`).
@@ -64,3 +66,25 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
      - Over Wi-Fi: Android connects to `http://<pc-lan-ip>:<port>`.
      - Over USB: PC runs `adb reverse tcp:<port> tcp:<port>` so Android connects to `http://127.0.0.1:<port>` using the identical HTTP/WS client code.
 - **Rationale:** Both Python/FastAPI (`pydantic` v2) and Kotlin (`kotlinx.serialization` + `OkHttp`/`Ktor`) can generate or validate against canonical JSON Schemas in `shared/protocol/`, while keeping bulk binary I/O out of JSON and supporting Wi-Fi and USB identically.
+
+## ADR-006: Codex Is the Primary IDE and Integration Owner
+
+- **Date:** 2026-12-16
+- **Status:** Accepted and permanent unless changed by the project owner
+- **Context:** PocketCompute may use multiple AI development assistants, but the
+  project needs one authoritative implementation workflow and integration owner.
+- **Decision:** Codex is the primary IDE and main development environment. Codex
+  owns implementation, architecture and technical decisions, the FastAPI
+  coordinator, shared protocol, Windows and Android components, Git, testing,
+  integration, documentation, `PROGRESS.md`, and project memory. Antigravity is
+  a secondary assistant for independent reviews, bug/security/performance
+  findings, alternative suggestions, and explicitly assigned isolated tasks.
+  Antigravity must not overwrite or restructure Codex implementation without
+  approval.
+- **Collaboration rules:** Both assistants inspect the latest repository state
+  before working; avoid concurrent edits to the same files; document lasting
+  decisions; review Antigravity findings before integration; and keep Codex
+  responsible for final integration and verification. Codex is the source of
+  truth for implementation status.
+- **Rationale:** A single integration owner reduces conflicting edits and keeps
+  implementation status, architecture, and verification evidence consistent.

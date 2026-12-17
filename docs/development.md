@@ -30,6 +30,12 @@ Never silently substitute Python 3.11. If a package lacks a Python 3.15.2
 compatible wheel, record the exact package/version failure and investigate an
 alternative before changing the runtime or dependency set.
 
+The Milestone 1 coordinator manifest is
+`services/coordinator/requirements.txt`. It intentionally contains only the
+backend foundation dependencies. OpenCV is not used by this coordinator yet;
+when a future backend component requires it, add `opencv-python-headless`, not
+the GUI-enabled `opencv-python` package.
+
 ## Verification recorded 2026-12-16
 
 The `.venv` interpreter reported Python 3.15.2. PyPI resolution found compatible
