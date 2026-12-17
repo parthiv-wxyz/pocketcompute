@@ -60,14 +60,20 @@ Available endpoints:
 - `GET /api/v1/handshake`
 - `POST /api/v1/pair/request`
 - `POST /api/v1/pair/confirm`
+- `POST /api/v1/pair/claim`
 - `PUT /api/v1/nodes/{node_id}/profile`
 - `GET /api/v1/nodes`
 - `POST /api/v1/nodes/{node_id}/heartbeat`
+- `POST /api/v1/nodes/{node_id}/sessions/revoke`
+- `DELETE /api/v1/nodes/{node_id}`
 - `WS /api/v1/ws/worker/{node_id}` (connection infrastructure only)
 
 Pair confirmation and node listing require `X-Coordinator-Token`; paired-node
-profile, heartbeat, and WebSocket operations require the node bearer session
-token. Set `POCKETCOMPUTE_ADMIN_TOKEN` for a stable local management token. No
+profile and heartbeat operations require the node bearer session token. The
+worker obtains that token through `/pair/claim` using its one-time claim
+credential; the admin approval response never contains worker credentials. Set
+`POCKETCOMPUTE_ADMIN_TOKEN` or `POCKETCOMPUTE_ADMIN_TOKEN_FILE` for a stable
+local management token. No
 scheduler, task execution, arbitrary remote code execution, or bulk data
 transfer is included in this milestone.
 
@@ -85,7 +91,7 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 |---|---|---|
 | Git | Installed | `2.51.0.windows.1` |
 | Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). Note: `py -3.15` works in standard PowerShell; some sandboxed environments may need the direct Python 3.15.2 executable. |
-| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 0 backend tests exist yet) |
+| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 14 backend tests pass) |
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |

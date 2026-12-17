@@ -104,7 +104,7 @@ integration. Codex performs final integration and verification.
 
 ## Milestone 1 implementation status
 
-Implemented and verified: platform-neutral Pydantic v1 protocol models;
+Implemented and verified: platform-neutral Pydantic v2 protocol models;
 FastAPI coordinator health/handshake, explicit-admin-approved pairing,
 hashed expiring pairing and session tokens, SQLite node/pairing/session/profile
 persistence, authenticated profile and heartbeat endpoints, node ownership

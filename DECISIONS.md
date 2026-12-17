@@ -48,14 +48,17 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   binary transfer remains future work.
 - **Decision:** Separate control/status messaging from bulk payload transfer under a single transport-agnostic HTTP + WebSocket contract versioned by path (`/api/v1/...`) and explicit SemVer handshake (`protocol_version: "1.0.0"`):
   1. **Handshake & Capability Exchange:**
-     - `POST /api/v1/handshake` — exchanges `node_id`, `role` (`coordinator` | `worker` | `hybrid`), `protocol_version`, `agent_version`, and supported `task_handlers[]` (`task_id`, `version`, `schema_version`, `limits`).
+     - `GET /api/v1/handshake` — reports the coordinator's `node_id`, `role`, `protocol_version`, supported endpoints, and authentication requirements. Worker identity and capability exchange occur through pairing/profile messages.
      - Rejects or downgrades gracefully on incompatible major protocol versions; unknown compatibility is treated as ineligible.
   2. **Pairing & Authentication:**
-     - `POST /api/v1/pair/request` and `POST /api/v1/pair/confirm` — explicit user approval on PC/phone, issuing a scoped local bearer token (stored outside source control).
+     - `POST /api/v1/pair/request` returns a worker-only one-time claim credential, stored hashed and bound to the request/node.
+     - `POST /api/v1/pair/confirm` requires the coordinator admin token and records explicit approval without returning worker credentials.
+     - `POST /api/v1/pair/claim` lets the approved worker exchange its claim credential for a scoped bearer session. Claims are single-use and expiring.
+     - `POST /api/v1/nodes/{node_id}/sessions/revoke` and `DELETE /api/v1/nodes/{node_id}` support lifecycle control and unpairing.
   3. **Node Profiling & Telemetry:**
      - `PUT /api/v1/nodes/{node_id}/profile` — hardware/runtime snapshot (OS, CPU arch/cores/load, total/available RAM, free storage, GPU info, battery %, charging, thermal state, available runtimes, transport info).
   4. **Control & Job Lifecycle (JSON over WebSocket + HTTP fallback):**
-     - `WS /api/v1/ws/worker/{node_id}` — typed envelopes (`message_id`, `protocol_version`, `type`, `timestamp_utc`, `payload`) for `heartbeat`, `work_unit.assign`, `work_unit.ack`, `work_unit.progress`, `work_unit.complete`, `work_unit.fail`, `work_unit.cancel`, and `worker.pause` / `worker.resume`.
+     - `WS /api/v1/ws/worker/{node_id}` — authenticated typed JSON envelopes (`message_id`, `protocol_version`, `type`, `timestamp_utc`, `payload`). Milestone 1 implements `connection.ready`, `heartbeat`, `heartbeat.ack`, typed errors, idle timeout, and disconnect status updates; task message types remain future work.
      - Only registered `task_id` + `task_version` + validated parameter schemas are accepted; no arbitrary code/shell/eval payloads.
   5. **Binary Payload & Result Transfer (HTTP Streaming, No Base64-in-JSON):**
      - `HEAD /api/v1/blobs/{sha256}` — bounded cache existence check to skip retransmission of unchanged inputs.

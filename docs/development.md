@@ -69,5 +69,8 @@ binary-only `torch` install (exit code `0`). `python -m pip check` passed with
 checks passed. Note: `starlette.testclient` logs a deprecation warning when
 using `httpx` instead of `httpx2`.
 
-No backend source or backend tests exist yet (`pytest` ran and collected `0 items`,
-exit code `5`). `pytest` is installed and ready for the first implementation milestone.
+Milestone 1 has 14 backend tests. The full suite passes under Python 3.15.2.
+HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
+`TestClient` emits a deprecation warning with the installed httpx stack. The
+WebSocket tests necessarily use `TestClient` and currently produce that single
+non-failing warning; it is documented rather than suppressed.

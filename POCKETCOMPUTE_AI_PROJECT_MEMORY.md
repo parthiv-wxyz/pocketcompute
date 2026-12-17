@@ -921,3 +921,17 @@ When beginning work on this project:
 processing application with two interfaces, capability checks,
 compatibility-aware task allocation, efficient transfer, and measurable
 results.**
+
+------------------------------------------------------------------------
+
+## 20. Milestone 1 implementation note
+
+The current Milestone 1 backend foundation implements Pydantic v2 protocol
+models, explicit coordinator-approved pairing with a worker-only one-time claim,
+hashed expiring credentials, session expiry/revocation/unpairing and re-pairing,
+SQLite persistence with WAL and bounded connection lifetimes, authenticated node
+profiles and heartbeats, typed WebSocket connection/heartbeat envelopes, and
+temporary-database verification. Scheduling, task execution, bulk transfer,
+Windows UI, Android UI, and result aggregation remain unimplemented. This note
+records implementation status only and does not turn planned features into
+completed features.

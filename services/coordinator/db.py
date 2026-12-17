@@ -34,13 +34,24 @@ class Database:
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, sqlite3.connect(self.path, timeout=10) as connection:
+        with self._lock:
+            connection = sqlite3.connect(self.path, timeout=10)
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA foreign_keys = ON")
-            yield connection
+            try:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("PRAGMA busy_timeout = 10000")
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
 
     def initialize(self) -> None:
         with self.connection() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS nodes (
@@ -58,7 +69,7 @@ class Database:
                     node_id TEXT NOT NULL,
                     node_payload TEXT NOT NULL,
                     token_hash TEXT NOT NULL UNIQUE,
-                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'claimed')),
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL
                 );
@@ -78,6 +89,8 @@ class Database:
                     FOREIGN KEY (node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_pairing_requests_node ON pairing_requests(node_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_pairing_per_node
+                    ON pairing_requests(node_id) WHERE status IN ('pending', 'approved');
                 CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
                 """
             )
@@ -112,6 +125,32 @@ class Database:
                 "SELECT * FROM pairing_requests WHERE request_id = ?", (request_id,)
             ).fetchone()
 
+    def cleanup_expired_pairings(self, now: datetime) -> int:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """UPDATE pairing_requests SET status = 'expired'
+                WHERE status IN ('pending', 'approved') AND expires_at <= ?""",
+                (encode_time(now),),
+            )
+            return cursor.rowcount
+
+    def get_active_pairing_for_node(self, node_id: str) -> sqlite3.Row | None:
+        with self.connection() as connection:
+            return connection.execute(
+                """SELECT * FROM pairing_requests
+                WHERE node_id = ? AND status IN ('pending', 'approved')
+                ORDER BY created_at DESC LIMIT 1""",
+                (node_id,),
+            ).fetchone()
+
+    def count_active_pairings(self) -> int:
+        with self.connection() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM pairing_requests WHERE status IN ('pending', 'approved')"
+                ).fetchone()[0]
+            )
+
     def set_pairing_status(self, request_id: str, status: str) -> None:
         with self.connection() as connection:
             connection.execute(
@@ -123,17 +162,25 @@ class Database:
         self,
         request_id: str,
         node: dict[str, Any],
-        session_id: str,
-        session_token_hash: str,
         created_at: datetime,
-        session_expires_at: datetime,
-    ) -> None:
-        """Atomically register a node, close its request, and issue its session."""
+    ) -> bool:
+        """Atomically register/update a node and approve its claim request."""
         with self.connection() as connection:
+            current = connection.execute(
+                "SELECT status FROM pairing_requests WHERE request_id = ?", (request_id,)
+            ).fetchone()
+            if current is None or current["status"] != "pending":
+                return False
             connection.execute(
                 """INSERT INTO nodes
                 (node_id, display_name, role, agent_version, protocol_version, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'available', ?)""",
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    role = excluded.role,
+                    agent_version = excluded.agent_version,
+                    protocol_version = excluded.protocol_version,
+                    status = 'pending'""",
                 (
                     node["node_id"],
                     node["display_name"],
@@ -144,21 +191,43 @@ class Database:
                 ),
             )
             connection.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE node_id = ? AND revoked_at IS NULL",
+                (encode_time(created_at), node["node_id"]),
+            )
+            connection.execute(
                 "UPDATE pairing_requests SET status = 'approved' WHERE request_id = ?",
                 (request_id,),
             )
+            return True
+
+    def claim_pairing(
+        self,
+        request_id: str,
+        node_id: str,
+        claim_hash: str,
+        now: datetime,
+        session_id: str,
+        session_token_hash: str,
+        session_expires_at: datetime,
+    ) -> bool:
+        """Atomically consume the one-time claim and create the node session."""
+        with self.connection() as connection:
+            updated = connection.execute(
+                """UPDATE pairing_requests SET status = 'claimed'
+                WHERE request_id = ? AND node_id = ? AND token_hash = ?
+                AND status = 'approved' AND expires_at > ?""",
+                (request_id, node_id, claim_hash, encode_time(now)),
+            )
+            if updated.rowcount != 1:
+                return False
             connection.execute(
                 """INSERT INTO sessions
                 (session_id, node_id, token_hash, created_at, expires_at)
                 VALUES (?, ?, ?, ?, ?)""",
-                (
-                    session_id,
-                    node["node_id"],
-                    session_token_hash,
-                    encode_time(created_at),
-                    encode_time(session_expires_at),
-                ),
+                (session_id, node_id, session_token_hash, encode_time(now), encode_time(session_expires_at)),
             )
+            connection.execute("UPDATE nodes SET status = 'available' WHERE node_id = ?", (node_id,))
+            return True
 
     def create_node(self, node: dict[str, Any], created_at: datetime) -> None:
         with self.connection() as connection:
@@ -182,7 +251,13 @@ class Database:
 
     def list_nodes(self) -> list[sqlite3.Row]:
         with self.connection() as connection:
-            return list(connection.execute("SELECT * FROM nodes ORDER BY created_at"))
+            return list(
+                connection.execute(
+                    """SELECT n.*, p.updated_at AS profile_updated_at
+                    FROM nodes n LEFT JOIN capability_profiles p ON p.node_id = n.node_id
+                    ORDER BY n.created_at"""
+                )
+            )
 
     def update_profile(self, node_id: str, profile: dict[str, Any], updated_at: datetime) -> None:
         with self.connection() as connection:
@@ -228,3 +303,30 @@ class Database:
             return connection.execute(
                 "SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)
             ).fetchone()
+
+    def revoke_sessions(self, node_id: str, revoked_at: datetime) -> int:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE node_id = ? AND revoked_at IS NULL",
+                (encode_time(revoked_at), node_id),
+            )
+            return cursor.rowcount
+
+    def revoke_expired_sessions(self, now: datetime) -> int:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """UPDATE sessions SET revoked_at = expires_at
+                WHERE revoked_at IS NULL AND expires_at <= ?""",
+                (encode_time(now),),
+            )
+            return cursor.rowcount
+
+    def unpair_node(self, node_id: str) -> bool:
+        with self.connection() as connection:
+            connection.execute(
+                """UPDATE pairing_requests SET status = 'rejected'
+                WHERE node_id = ? AND status IN ('pending', 'approved')""",
+                (node_id,),
+            )
+            cursor = connection.execute("DELETE FROM nodes WHERE node_id = ?", (node_id,))
+            return cursor.rowcount == 1

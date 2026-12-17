@@ -50,9 +50,10 @@ workload execution, and bulk transfer remain future milestones.
 - Implemented the Milestone 1 FastAPI coordinator, platform-neutral Pydantic
   protocol models, SQLite persistence, pairing/session authentication, node
   profile and heartbeat endpoints, and future-worker WebSocket infrastructure.
-- Added 9 pytest cases covering health/handshake, protocol validation, pairing
-  approval/rejection/expiry, authentication, persistence, heartbeats, and node
-  ownership authorization.
+- Added 14 pytest cases covering worker claims, replay/concurrency protection,
+  session expiry/revocation, unpairing/re-pairing, protocol validation,
+  persistence, typed heartbeats, WebSocket authentication/disconnects, WAL, and
+  node ownership authorization.
 
 ## Not implemented
 
@@ -62,18 +63,21 @@ workload execution, and bulk transfer remain future milestones.
 - Compatibility engine, scheduling, transfer, task execution, result
   aggregation, benchmarking, Windows UI, and Android worker UI.
 - WebSocket task messaging beyond the connection-ready/heartbeat-ack foundation.
+- The installed Starlette/httpx stack emits one known deprecation warning when
+  WebSocket tests use `TestClient`; HTTP tests avoid it with ASGI transport.
 
 ## Milestone 1 verification
 
-- `.\.venv\Scripts\python.exe -m pytest -q` — 9 passed.
+- `.\.venv\Scripts\python.exe -m pytest -q` — 14 passed, one documented
+  Starlette/httpx deprecation warning.
 - `.\.venv\Scripts\python.exe -m compileall -q shared services tests` — passed.
 - `.\.venv\Scripts\python.exe -m pip check` — passed with no broken
   requirements.
 - Live Uvicorn smoke check on `127.0.0.1:8765` — `/health` and handshake
   returned successfully under Python 3.15.2.
-- HTTP tests used `httpx.AsyncClient` with `ASGITransport`; Starlette's
-  `TestClient` compatibility warning with the installed httpx stack was avoided
-  by design and was not suppressed.
+- HTTP tests use `httpx.AsyncClient` with `ASGITransport`; WebSocket tests
+  necessarily use Starlette `TestClient` and emit one documented compatibility
+  warning with the installed httpx stack. The warning is not suppressed.
 
 ## Next milestone
 
@@ -83,3 +87,12 @@ workload execution, and bulk transfer remain future milestones.
 2. Build the first vertical slice around canonical protocol schemas, pairing in
    the Android worker shell, and a registered deterministic task handler only
    after the Windows/Android toolchains are available.
+
+## Documentation review stage — 2026-12-17
+
+- Completed a read-only review of the Milestone 1 source, tests, documentation,
+  Git history, and Python 3.15.2 environment.
+- Created `docs/MILESTONE_1_REVIEW.md`, `docs/TASK_EXECUTION_SPEC.md`,
+  `docs/DATA_TRANSFER_SPEC.md`, and `docs/SECURITY_SPEC.md`.
+- No application code, dependencies, Python versions, or Milestone 2 features
+  were changed by this documentation stage.
