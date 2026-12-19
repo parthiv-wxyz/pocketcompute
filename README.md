@@ -27,8 +27,7 @@ pocketcompute/
 │
 ├── services/
 │   └── coordinator/                     # Python 3.15.2 + FastAPI coordinator,
-│                                        # compatibility engine, rule-based scheduler,
-│                                        # SQLite store, transfer server, local worker
+│                                        # SQLite store, pairing, profiles, heartbeats
 │
 ├── apps/
 │   ├── windows-desktop/                 # React + TypeScript + Tauri 2 desktop UI
@@ -42,9 +41,13 @@ pocketcompute/
     └── compatibility-matrix.md          # Tested devices, runtimes, and task handlers
 ```
 
-Milestone 1 currently implements `shared/protocol/` models and the
-`services/coordinator/` FastAPI/SQLite foundation. The `apps/` directories are
-reserved for later Windows and Android milestones and are intentionally empty.
+Milestone 1 implements the platform-neutral protocol models and the Windows
+coordinator foundation: health/handshake, explicit pairing and worker claim,
+session authentication/lifecycle, node profiles, heartbeats, SQLite
+persistence, and typed WebSocket connection infrastructure. The Windows
+desktop UI, local compute worker, scheduler, transfer service, and Android
+worker application remain planned; the `apps/` directories are intentionally
+empty.
 
 ## Milestone 1 Backend
 
@@ -90,8 +93,8 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 | Component | Status | Verified Details |
 |---|---|---|
 | Git | Installed | `2.51.0.windows.1` |
-| Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). Note: `py -3.15` works in standard PowerShell; some sandboxed environments may need the direct Python 3.15.2 executable. |
-| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 14 backend tests pass) |
+| Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). On the audited machine, `py -3.15` is not registered with the Windows launcher, so the existing environment uses the direct Python 3.15.2 executable. |
+| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 34 backend tests pass) |
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |
@@ -123,10 +126,16 @@ The coordinator foundation does not require OpenCV. If a future backend module
 does require it, use `opencv-python-headless` in its dependency manifest rather
 than the GUI-enabled package.
 
+The coordinator binds to `127.0.0.1:8000` by default and refuses to start
+without an explicit admin token. Configure `POCKETCOMPUTE_ADMIN_TOKEN` or
+`POCKETCOMPUTE_ADMIN_TOKEN_FILE`; for an intentional LAN development bind,
+also set `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT` explicitly. LAN TLS and
+certificate verification remain future security work.
+
 ## Connectivity & Benchmark Status
 
 - **ADB / USB:** Not yet verified on hardware (`adb devices -l` showed 0 attached devices on 2026-12-16).
-- **Wi-Fi LAN:** PC Wi-Fi interface verified at `192.168.1.4/24`; PC-to-Android reachability and throughput have not been measured yet.
+- **Wi-Fi LAN:** PC-to-Android reachability and throughput have not been measured.
 
 ## Collaboration Rules (Codex & Antigravity)
 

@@ -48,7 +48,7 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   binary transfer remains future work.
 - **Decision:** Separate control/status messaging from bulk payload transfer under a single transport-agnostic HTTP + WebSocket contract versioned by path (`/api/v1/...`) and explicit SemVer handshake (`protocol_version: "1.0.0"`):
   1. **Handshake & Capability Exchange:**
-     - `GET /api/v1/handshake` — reports the coordinator's `node_id`, `role`, `protocol_version`, supported endpoints, and authentication requirements. Worker identity and capability exchange occur through pairing/profile messages.
+     - `GET /api/v1/handshake` — reports the coordinator's `coordinator_id`, `role`, `protocol_version`, supported endpoints, and authentication requirements. Worker identity and capability exchange occur through pairing/profile messages.
      - Rejects or downgrades gracefully on incompatible major protocol versions; unknown compatibility is treated as ineligible.
   2. **Pairing & Authentication:**
      - `POST /api/v1/pair/request` returns a worker-only one-time claim credential, stored hashed and bound to the request/node.
@@ -91,3 +91,17 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   truth for implementation status.
 - **Rationale:** A single integration owner reduces conflicting edits and keeps
   implementation status, architecture, and verification evidence consistent.
+
+## ADR-007: Explicit Coordinator Binding and Active Session Connection Registry
+
+- **Date:** 2026-12-17
+- **Status:** Accepted for Milestone 1
+- **Decision:** The coordinator binds to `127.0.0.1:8000` by default and
+  requires an explicitly configured admin token. LAN host and port are opt-in
+  through environment configuration. Authenticated worker WebSockets are
+  tracked by node, session, and unique connection ID; lifecycle operations
+  invalidate the current connection, and stale disconnects are ignored.
+- **Rationale:** A safe local default prevents accidental unauthenticated LAN
+  exposure, while explicit configuration remains usable for development. The
+  registry makes reconnect, revocation, and re-pairing behavior deterministic
+  without allowing an older connection to change newer node state.

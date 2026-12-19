@@ -7,7 +7,7 @@ Physical Android device connectivity remains pending until the phone is attached
 via USB/ADB. Windows desktop and Android application code, task scheduling,
 workload execution, and bulk transfer remain future milestones.
 
-## Repository state verified on 2026-12-16
+## Repository state verified on 2026-12-17
 
 - Initialized Git repository on branch `main` with baseline commit `e63033c`
   preserving `POCKETCOMPUTE_AI_PROJECT_MEMORY.md`, `PROJECT_MEMORY.md`, and
@@ -23,7 +23,7 @@ workload execution, and bulk transfer remain future milestones.
   - Missing: `Java/JDK`, `Rust / Cargo / rustup` (for Tauri 2), and
     `PATH`/`JAVA_HOME`/`ANDROID_HOME` exports.
 - Connectivity check:
-  - PC Wi-Fi interface verified at `192.168.1.4/24`.
+  - PC Wi-Fi interface was inspected; no Android reachability or throughput was verified.
   - `adb devices -l` reported 0 attached devices (no phone connected over USB or
     wireless ADB); transfer throughput could not be measured yet.
 
@@ -50,7 +50,7 @@ workload execution, and bulk transfer remain future milestones.
 - Implemented the Milestone 1 FastAPI coordinator, platform-neutral Pydantic
   protocol models, SQLite persistence, pairing/session authentication, node
   profile and heartbeat endpoints, and future-worker WebSocket infrastructure.
-- Added 14 pytest cases covering worker claims, replay/concurrency protection,
+- Added 34 pytest cases covering worker claims, replay/concurrency protection,
   session expiry/revocation, unpairing/re-pairing, protocol validation,
   persistence, typed heartbeats, WebSocket authentication/disconnects, WAL, and
   node ownership authorization.
@@ -68,13 +68,15 @@ workload execution, and bulk transfer remain future milestones.
 
 ## Milestone 1 verification
 
-- `.\.venv\Scripts\python.exe -m pytest -q` — 14 passed, one documented
+- `.\.venv\Scripts\python.exe -m pytest -q` — 34 passed, one documented
   Starlette/httpx deprecation warning.
 - `.\.venv\Scripts\python.exe -m compileall -q shared services tests` — passed.
 - `.\.venv\Scripts\python.exe -m pip check` — passed with no broken
   requirements.
 - Live Uvicorn smoke check on `127.0.0.1:8765` — `/health` and handshake
   returned successfully under Python 3.15.2.
+- Live Uvicorn WebSocket checks — session expiry (4401), protocol mismatch
+  (4406), and reconnect replacement behavior passed over real sockets.
 - HTTP tests use `httpx.AsyncClient` with `ASGITransport`; WebSocket tests
   necessarily use Starlette `TestClient` and emit one documented compatibility
   warning with the installed httpx stack. The warning is not suppressed.
@@ -96,3 +98,21 @@ workload execution, and bulk transfer remain future milestones.
   `docs/DATA_TRANSFER_SPEC.md`, and `docs/SECURITY_SPEC.md`.
 - No application code, dependencies, Python versions, or Milestone 2 features
   were changed by this documentation stage.
+
+## Final Milestone 1 hardening — 2026-12-17
+
+- Added a concurrency-safe active WebSocket registry keyed by node and unique
+  connection ID. Re-pairing, session revocation, and unpairing invalidate the
+  active connection; stale disconnects cannot mark a replacement connection
+  offline.
+- Corrected unknown-node unpairing so it returns 404 without changing pending
+  pairing state, and retained transactional SQLite connection cleanup and WAL.
+- Throttled expired-session cleanup writes while preserving immediate expiry
+  rejection during authentication.
+- Coordinator startup now requires an explicit admin token from
+  `POCKETCOMPUTE_ADMIN_TOKEN` or `POCKETCOMPUTE_ADMIN_TOKEN_FILE`, defaults to
+  `127.0.0.1:8000`, and accepts explicit `POCKETCOMPUTE_HOST` and
+  `POCKETCOMPUTE_PORT` values for LAN deployment.
+- Added regression coverage for typed WebSocket errors, connection races,
+  revocation/unpairing, startup configuration, pairing limits, invalid input,
+  cleanup throttling, and unknown-node transactions.

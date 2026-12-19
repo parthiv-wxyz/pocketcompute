@@ -31,7 +31,7 @@ Command:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Result: **14 passed** with one non-failing `StarletteDeprecationWarning` because
+Result: **34 passed** with one non-failing `StarletteDeprecationWarning` because
 the installed Starlette `TestClient` expects the `httpx2` compatibility path.
 HTTP tests use `httpx.AsyncClient` with ASGI transport; WebSocket tests use
 `TestClient` because an in-process WebSocket client is required.
@@ -75,11 +75,20 @@ unique index protects against concurrent duplicate requests per node.
 
 The module exposes `create_app`; the entry point uses Uvicorn factory mode.
 
-### Admin-token usability — Partially fixed
+### Admin-token usability — Fixed
 
 `POCKETCOMPUTE_ADMIN_TOKEN` and `POCKETCOMPUTE_ADMIN_TOKEN_FILE` are supported,
-with an ephemeral random fallback. The owner should decide whether production
-startup must fail without explicit configuration.
+startup fails clearly without either one, and the default bind is
+`127.0.0.1:8000`; LAN host/port selection is explicit.
+
+### Final hardening lifecycle findings — Fixed
+
+Active WebSocket connections are tracked by node, session, and unique
+connection ID. Re-pairing, revocation, and unpairing invalidate the current
+connection, while stale disconnects cannot overwrite replacement status.
+Unknown-node unpairing is a transactional 404 with no unrelated state change.
+Expired-session cleanup writes are throttled, while expired sessions are still
+rejected immediately.
 
 ### LAN TLS and certificate verification — Not implemented
 
@@ -95,17 +104,15 @@ documents and must not be treated as current functionality.
 
 ## Conflicts and limitations
 
-1. The admin-token fallback is safe but operationally inaccessible unless an
-   environment variable or token file is configured.
-2. The WebSocket test path emits one known Starlette/httpx deprecation warning.
-3. TLS, certificate enrollment, Android secure storage, and transfer
+1. The WebSocket test path emits one known Starlette/httpx deprecation warning.
+2. TLS, certificate enrollment, Android secure storage, and transfer
    authentication are specified but not implemented.
-4. Task execution and result acceptance are not wired to the API.
-5. Physical Android, Wi-Fi, and USB ADB behavior remains unverified.
+3. Task execution and result acceptance are not wired to the API.
+4. Physical Android, Wi-Fi, and USB ADB behavior remains unverified.
 
 ## Recommended implementation order
 
-1. Approve the admin-token startup policy and TLS/fingerprint enrollment design.
+1. Approve the TLS/fingerprint enrollment design.
 2. Implement the registered task manifest and work-unit state machine.
 3. Implement authenticated content-addressed transfer and lease interaction.
 4. Add measured, explainable pull-based scheduling with local fallback.
@@ -124,8 +131,6 @@ documents and must not be treated as current functionality.
 
 ## Decisions requiring owner approval
 
-- Fail startup without an explicit admin token, or retain the development
-  fallback?
 - Which free TLS provisioning and fingerprint enrollment workflow should be
   used?
 - What object size, cache, concurrency, and lease defaults should measurements

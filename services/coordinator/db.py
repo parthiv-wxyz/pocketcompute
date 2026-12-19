@@ -151,12 +151,28 @@ class Database:
                 ).fetchone()[0]
             )
 
-    def set_pairing_status(self, request_id: str, status: str) -> None:
+    def set_pairing_status(self, request_id: str, status: str, now: datetime | None = None) -> bool:
+        allowed_sources = {
+            "rejected": ("pending",),
+            "expired": ("pending", "approved"),
+        }.get(status)
+        if allowed_sources is None:
+            raise ValueError(f"Unsupported pairing status transition: {status}")
+        placeholders = ", ".join("?" for _ in allowed_sources)
         with self.connection() as connection:
-            connection.execute(
-                "UPDATE pairing_requests SET status = ? WHERE request_id = ?",
-                (status, request_id),
+            parameters: list[Any] = [status, request_id, *allowed_sources]
+            expiry_clause = ""
+            if status == "expired":
+                if now is None:
+                    raise ValueError("An expiration time is required for expired transitions")
+                expiry_clause = " AND expires_at <= ?"
+                parameters.append(encode_time(now))
+            cursor = connection.execute(
+                f"UPDATE pairing_requests SET status = ? WHERE request_id = ? "
+                f"AND status IN ({placeholders}){expiry_clause}",
+                parameters,
             )
+            return cursor.rowcount == 1
 
     def approve_pairing(
         self,
@@ -323,6 +339,9 @@ class Database:
 
     def unpair_node(self, node_id: str) -> bool:
         with self.connection() as connection:
+            node = connection.execute("SELECT 1 FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if node is None:
+                return False
             connection.execute(
                 """UPDATE pairing_requests SET status = 'rejected'
                 WHERE node_id = ? AND status IN ('pending', 'approved')""",

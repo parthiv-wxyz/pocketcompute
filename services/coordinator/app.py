@@ -6,7 +6,8 @@ import asyncio
 import json
 import secrets
 import sqlite3
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -41,30 +42,39 @@ from shared.protocol.models import (
 )
 
 from .config import CoordinatorConfig
+from .connections import ActiveConnection, ConnectionRegistry, close_websocket
 from .db import Database, decode_time, utc_now
-from .security import new_token, token_hash
+from .security import SessionCleanupGate, new_token, token_hash, tokens_match
 
 bearer = HTTPBearer(auto_error=False)
 
 
+@dataclass(frozen=True)
+class AuthenticatedPrincipal:
+    session_id: str
+    expires_at: datetime
+    node: object
+
+
 def create_app(database_path: Path | None = None, *, admin_token: str | None = None, config: CoordinatorConfig | None = None) -> FastAPI:
     """Build an app and initialize its database explicitly; no import-time app exists."""
-    runtime_config = config or CoordinatorConfig.from_environment(database_path)
-    if admin_token is not None:
+    if config is not None:
+        runtime_config = config
+    elif admin_token is not None:
+        default_db = Path(__file__).resolve().parents[2] / "data" / "pocketcompute.sqlite3"
         runtime_config = CoordinatorConfig(
-            database_path=runtime_config.database_path,
+            database_path=database_path or default_db,
             admin_token=admin_token,
-            coordinator_id=runtime_config.coordinator_id,
-            pairing_ttl_seconds=runtime_config.pairing_ttl_seconds,
-            session_ttl_seconds=runtime_config.session_ttl_seconds,
-            max_pending_pairings=runtime_config.max_pending_pairings,
-            websocket_idle_timeout_seconds=runtime_config.websocket_idle_timeout_seconds,
-            protocol_version=runtime_config.protocol_version,
+            coordinator_id="windows-coordinator",
         )
+    else:
+        runtime_config = CoordinatorConfig.from_environment(database_path)
     database = Database(runtime_config.database_path)
     app = FastAPI(title="PocketCompute Coordinator", version=runtime_config.protocol_version)
     app.state.config = runtime_config
     app.state.database = database
+    app.state.connections = ConnectionRegistry()
+    app.state.session_cleanup = SessionCleanupGate()
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
@@ -116,25 +126,28 @@ def create_app(database_path: Path | None = None, *, admin_token: str | None = N
         return PairRequestResponse(request_id=request_id_value, node_id=payload.node.node_id, status="pending", expires_at=expires, claim_token=claim_token)
 
     @app.post("/api/v1/pair/confirm", response_model=PairConfirmResponse)
-    def pair_confirm(
+    async def pair_confirm(
         payload: PairConfirmRequest,
         coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
     ) -> PairConfirmResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        pairing = database.get_pairing_request(payload.request_id)
+        pairing = await asyncio.to_thread(database.get_pairing_request, payload.request_id)
         if pairing is None or pairing["node_id"] != payload.node_id:
             raise api_error(404, "pairing_request_not_found", "Pairing request not found")
         if pairing["status"] != "pending":
             raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
         if pairing_expired(pairing):
-            database.set_pairing_status(payload.request_id, "expired")
+            await asyncio.to_thread(database.set_pairing_status, payload.request_id, "expired", utc_now())
             raise api_error(410, "pairing_request_expired", "Pairing request has expired")
         if not payload.approve:
-            database.set_pairing_status(payload.request_id, "rejected")
+            await asyncio.to_thread(database.set_pairing_status, payload.request_id, "rejected")
             return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="rejected")
-        approved = database.approve_pairing(payload.request_id, json.loads(pairing["node_payload"]), utc_now())
+        approved = await asyncio.to_thread(
+            database.approve_pairing, payload.request_id, json.loads(pairing["node_payload"]), utc_now()
+        )
         if not approved:
             raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
+        await app.state.connections.invalidate_node(payload.node_id, "session rotated by re-pairing")
         return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="approved")
 
     @app.post("/api/v1/pair/claim", response_model=PairClaimResponse)
@@ -142,13 +155,21 @@ def create_app(database_path: Path | None = None, *, admin_token: str | None = N
         pairing = database.get_pairing_request(payload.request_id)
         if pairing is None or pairing["node_id"] != payload.node_id:
             raise api_error(404, "pairing_request_not_found", "Pairing request not found")
+        if not tokens_match(payload.claim_token, pairing["token_hash"]):
+            raise api_error(401, "invalid_pairing_credential", "Pairing credential is invalid")
         if pairing["status"] == "claimed":
             raise api_error(409, "pairing_claim_replayed", "Pairing credential has already been used")
-        if pairing["status"] != "approved":
+        if pairing["status"] == "rejected":
             raise api_error(409, "pairing_not_approved", "Coordinator approval is required before claiming")
         if pairing_expired(pairing):
-            database.set_pairing_status(payload.request_id, "expired")
+            transitioned = database.set_pairing_status(payload.request_id, "expired", utc_now())
+            if not transitioned:
+                current = database.get_pairing_request(payload.request_id)
+                if current is not None and current["status"] == "claimed":
+                    raise api_error(409, "pairing_claim_replayed", "Pairing credential has already been used")
             raise api_error(410, "pairing_credential_expired", "Pairing credential has expired")
+        if pairing["status"] != "approved":
+            raise api_error(409, "pairing_not_approved", "Coordinator approval is required before claiming")
         now = utc_now()
         session_token = new_token()
         session_id = str(uuid4())
@@ -175,53 +196,87 @@ def create_app(database_path: Path | None = None, *, admin_token: str | None = N
     @app.post("/api/v1/nodes/{node_id}/heartbeat", response_model=NodeSummary)
     def heartbeat(node_id: str, payload: HeartbeatMessage, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeSummary:
         require_same_node(node_id, node)
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_incompatible", "Node protocol major version is not supported")
         database.update_heartbeat(node_id, payload.payload.status, utc_now())
         row = database.get_node(node_id)
         assert row is not None
         return node_summary(row, database)
 
     @app.post("/api/v1/nodes/{node_id}/sessions/revoke", response_model=SessionRevocationResponse)
-    def revoke_sessions(node_id: str, coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> SessionRevocationResponse:
+    async def revoke_sessions(node_id: str, coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> SessionRevocationResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        if database.get_node(node_id) is None:
+        if await asyncio.to_thread(database.get_node, node_id) is None:
             raise api_error(404, "node_not_found", "Node not found")
-        return SessionRevocationResponse(node_id=node_id, revoked_sessions=database.revoke_sessions(node_id, utc_now()))
+        revoked = await asyncio.to_thread(database.revoke_sessions, node_id, utc_now())
+        invalidated = await app.state.connections.invalidate_node(node_id, "session revoked")
+        if invalidated is not None and not app.state.connections.has_current(node_id):
+            await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+        return SessionRevocationResponse(node_id=node_id, revoked_sessions=revoked)
 
     @app.delete("/api/v1/nodes/{node_id}", response_model=UnpairResponse)
-    def unpair_node(node_id: str, coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> UnpairResponse:
+    async def unpair_node(node_id: str, coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> UnpairResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        if not database.unpair_node(node_id):
+        if not await asyncio.to_thread(database.unpair_node, node_id):
             raise api_error(404, "node_not_found", "Node not found")
+        await app.state.connections.invalidate_node(node_id, "node unpaired")
         return UnpairResponse(node_id=node_id)
 
     @app.websocket("/api/v1/ws/worker/{node_id}")
     async def worker_socket(websocket: WebSocket, node_id: str) -> None:
         authorization = websocket.headers.get("authorization", "")
         token = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
-        node = await asyncio.to_thread(authenticate_token, database, token)
-        if node is None or node["node_id"] != node_id:
-            await websocket.close(code=4401, reason="unauthorized")
+        principal = await asyncio.to_thread(authenticate_token, database, token, app.state.session_cleanup)
+        if principal is None or principal.node["node_id"] != node_id:
+            await close_websocket(websocket, code=4401, reason="unauthorized")
             return
         await websocket.accept()
-        await websocket.send_json(ConnectionReadyMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now(), payload={"node_id": node_id}).model_dump(mode="json"))
+        connection = ActiveConnection(
+            connection_id=str(uuid4()),
+            node_id=node_id,
+            session_id=principal.session_id,
+            websocket=websocket,
+        )
+        await app.state.connections.register(connection)
         try:
+            refreshed = await asyncio.to_thread(authenticate_token, database, token, app.state.session_cleanup)
+            if refreshed is None or refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
+                if app.state.connections.remove_if_current(connection.connection_id, node_id):
+                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                await close_websocket(websocket, code=4401, reason="session is no longer valid")
+                return
+            await websocket.send_json(ConnectionReadyMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now(), payload={"node_id": node_id, "connection_id": connection.connection_id}).model_dump(mode="json"))
             while True:
-                raw = await asyncio.wait_for(websocket.receive_text(), timeout=runtime_config.websocket_idle_timeout_seconds)
+                remaining = (refreshed.expires_at - utc_now()).total_seconds()
+                if remaining <= 0:
+                    await close_websocket(websocket, code=4401, reason="session expired")
+                    return
+                raw = await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=min(runtime_config.websocket_idle_timeout_seconds, remaining),
+                )
                 try:
                     message = HeartbeatMessage.model_validate(json.loads(raw))
                 except (ValueError, TypeError):
                     await websocket.send_json(WebSocketErrorMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now(), payload={"code": "invalid_message", "message": "Expected a typed heartbeat envelope"}).model_dump(mode="json"))
                     continue
                 if not protocol_major_compatible(message.protocol_version, runtime_config.protocol_version):
-                    await websocket.close(code=4406, reason="protocol version mismatch")
+                    await close_websocket(websocket, code=4406, reason="protocol version mismatch")
                     return
                 await asyncio.to_thread(database.update_heartbeat, node_id, message.payload.status, utc_now())
                 await websocket.send_json(HeartbeatAckMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now()).model_dump(mode="json"))
         except asyncio.TimeoutError:
-            await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
-            await websocket.close(code=1000, reason="idle timeout")
+            if utc_now() >= refreshed.expires_at:
+                await close_websocket(websocket, code=4401, reason="session expired")
+            else:
+                await close_websocket(websocket, code=1000, reason="idle timeout")
         except WebSocketDisconnect:
-            await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+            pass
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            if app.state.connections.remove_if_current(connection.connection_id, node_id):
+                await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
 
     return app
 
@@ -253,24 +308,28 @@ def pairing_expired(pairing) -> bool:
     return expires_at is None or expires_at <= datetime.now(timezone.utc)
 
 
-def authenticate_token(database: Database, token: str):
+def authenticate_token(database: Database, token: str, cleanup_gate: SessionCleanupGate | None = None) -> AuthenticatedPrincipal | None:
     if not token:
         return None
-    database.revoke_expired_sessions(utc_now())
+    if cleanup_gate is not None and cleanup_gate.claim():
+        database.revoke_expired_sessions(utc_now())
     session = database.get_session_by_hash(token_hash(token))
     if session is None or session["revoked_at"] is not None:
         return None
     expires_at = decode_time(session["expires_at"])
     if expires_at is None or expires_at <= utc_now():
         return None
-    return database.get_node(session["node_id"])
+    node = database.get_node(session["node_id"])
+    if node is None:
+        return None
+    return AuthenticatedPrincipal(session_id=session["session_id"], expires_at=expires_at, node=node)
 
 
 def authenticated_node(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)], request: Request) -> NodeSummary:
-    row = authenticate_token(request.app.state.database, credentials.credentials if credentials else "")
-    if row is None:
+    principal = authenticate_token(request.app.state.database, credentials.credentials if credentials else "", request.app.state.session_cleanup)
+    if principal is None:
         raise api_error(401, "invalid_authentication", "A valid paired-node bearer token is required")
-    return node_summary(row, request.app.state.database)
+    return node_summary(principal.node, request.app.state.database)
 
 
 def require_same_node(path_node_id: str, authenticated: NodeSummary) -> None:

@@ -2,6 +2,15 @@
 
 import uvicorn
 
+from .config import CoordinatorConfig
+
 
 if __name__ == "__main__":
-    uvicorn.run("services.coordinator.app:create_app", factory=True, host="127.0.0.1", port=8000, reload=False)
+    runtime_config = CoordinatorConfig.from_environment()
+    uvicorn.run(
+        "services.coordinator.app:create_app",
+        factory=True,
+        host=runtime_config.host,
+        port=runtime_config.port,
+        reload=False,
+    )
