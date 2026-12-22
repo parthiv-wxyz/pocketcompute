@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 1 backend and shared-protocol foundation implemented and verified. Windows desktop and Android application code, scheduling, workload execution, and bulk transfer are not implemented yet. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
+> **Status:** Milestone 1 backend and shared-protocol foundation are implemented and verified. The Android worker now has a read-only capability profiler and overview UI; pairing, networking, scheduling, workload execution, and bulk transfer are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
 
 ## First-Release Scope
 
@@ -45,9 +45,15 @@ Milestone 1 implements the platform-neutral protocol models and the Windows
 coordinator foundation: health/handshake, explicit pairing and worker claim,
 session authentication/lifecycle, node profiles, heartbeats, SQLite
 persistence, and typed WebSocket connection infrastructure. The Windows
-desktop UI, local compute worker, scheduler, transfer service, and Android
-worker application remain planned; the `apps/` directories are intentionally
-empty.
+desktop UI, local compute worker, scheduler, and transfer service remain
+planned. The Android worker foundation shell exists; the Windows desktop
+directory remains a future application placeholder.
+
+Milestone 2 preparation now contains a native Android worker shell and a
+read-only capability profiler in `apps/android-worker`. The profiler measures
+Android/API version, CPU information, memory, storage, battery, thermal status,
+and graphics renderer metadata. It is CPU-first and does not implement pairing,
+networking, task execution, scheduling, transfer, or GPU compute.
 
 ## Milestone 1 Backend
 
@@ -98,10 +104,10 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |
-| Java / JDK | Missing | No `java`/`javac` on `PATH` or `JAVA_HOME` (needed for Android Gradle builds) |
-| Android SDK | Installed | `C:\Users\ppart\AppData\Local\Android\Sdk` (`platforms`: `android-31`, `android-34`, `android-35`; `build-tools`: `30.0.3`, `34.0.0`, `35.0.0`; `cmdline-tools/latest`; accepted licenses) |
-| ADB | Installed | `1.0.41` (`35.0.2-12147458`) at `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` (not on `PATH`) |
-| Gradle | Wrapper-ready | Not on `PATH`; wrapper caches (`7.4`, `8.0`, `8.7`, `8.10`) present in `~/.gradle/wrapper/dists` |
+| Java / JDK | Installed | Eclipse Temurin JDK 17.0.21.1; configure `JAVA_HOME` to the local JDK installation |
+| Android SDK | Installed | Configure `ANDROID_HOME` and `ANDROID_SDK_ROOT` to the local SDK; required platforms are Android 31/34/35 and build tools 30.0.3/34.0.0/35.0.0 |
+| ADB | Installed and device verified | `1.0.41` (`35.0.2-12147458`); a connected Android 12/API 31 arm64-v8a device was verified |
+| Gradle | Wrapper verified | Gradle Wrapper `8.10`; built the Android debug APK successfully under JDK 17 |
 
 ### Resource-Aware Workflow Note (8 GB RAM)
 
@@ -132,9 +138,15 @@ without an explicit admin token. Configure `POCKETCOMPUTE_ADMIN_TOKEN` or
 also set `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT` explicitly. LAN TLS and
 certificate verification remain future security work.
 
+For Android builds, configure `ANDROID_HOME` and `ANDROID_SDK_ROOT` to the
+installed SDK directory. If persistent environment variables are not desired,
+create an uncommitted `local.properties` at the repository root containing
+`sdk.dir=<absolute SDK path>`. `local.properties` is gitignored and must not be
+committed because it contains machine-specific configuration.
+
 ## Connectivity & Benchmark Status
 
-- **ADB / USB:** Not yet verified on hardware (`adb devices -l` showed 0 attached devices on 2026-12-16).
+- **ADB / USB:** Connected Infinix X6815B was verified for APK installation and launch. Coordinator networking remains unimplemented on Android.
 - **Wi-Fi LAN:** PC-to-Android reachability and throughput have not been measured.
 
 ## Collaboration Rules (Codex & Antigravity)

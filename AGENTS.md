@@ -25,6 +25,9 @@ change:
 - Versioned HTTP/WebSocket protocol; HTTP streaming for binary data.
 - React + TypeScript and Tauri 2 for the Windows desktop application.
 - Kotlin + Jetpack Compose for the Android worker.
+- Initial Android workload execution is CPU-only. GPU acceleration is future
+  scope and must use a separate optional backend; OpenGL ES UI support is not
+  evidence of GPU compute capability.
 - Free and open-source tools only; no paid APIs, subscriptions, or proprietary
   cloud dependencies.
 
@@ -46,6 +49,9 @@ Do not silently upgrade or replace runtimes, frameworks, or dependencies.
   and keep control messages separate from payloads.
 - Respect memory, storage, concurrency, battery, thermal, timeout, and
   cancellation limits.
+- Keep Android execution interfaces extensible for future CPU and GPU backends,
+  but do not add GPU compute dependencies or implementations without explicit
+  project-owner approval.
 
 ## Required workflow
 

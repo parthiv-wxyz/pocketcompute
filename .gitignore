@@ -44,6 +44,7 @@ Cargo.lock.bak
 
 # Android / Gradle
 .gradle/
+.kotlin/
 **/build/
 local.properties
 *.apk

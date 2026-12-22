@@ -36,8 +36,8 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
 
 - **Date:** 2026-12-16
 - **Status:** Accepted
-- **Context:** The Windows host has ~7.68 GiB total RAM (~1.04 GiB free during baseline inspection), Android Studio is not installed, and Android SDK `platform-tools`, `build-tools` (`34.0.0`, `35.0.0`), and `platforms` (`android-31`, `android-34`, `android-35`) are already present.
-- **Decision:** Build the Android worker via Gradle Wrapper (`gradlew.bat`) + JDK 17 (to be installed when authorized) and test directly on the physical Infinix Zero 5G 2022 over USB/ADB and LAN Wi-Fi rather than running heavy Android emulators.
+- **Context:** The Windows host has ~7.68 GiB total RAM, Android Studio is not installed, JDK 17.0.21.1 is installed, and Android SDK `platform-tools`, `build-tools` (`30.0.3`, `34.0.0`, `35.0.0`), and `platforms` (`android-31`, `android-34`, `android-35`) are present.
+- **Decision:** Build the Android worker via Gradle Wrapper (`gradlew.bat`) + JDK 17 and test directly on the physical Infinix Zero 5G 2022 over USB/ADB and LAN Wi-Fi rather than running heavy Android emulators.
 - **Rationale:** Protects the 8 GB laptop from memory exhaustion and yields real hardware thermal, battery, CPU, and transfer measurements.
 
 ## ADR-005: Versioned Control + Binary Transfer Contract (`/api/v1`)
@@ -105,3 +105,24 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   exposure, while explicit configuration remains usable for development. The
   registry makes reconnect, revocation, and re-pairing behavior deterministic
   without allowing an older connection to change newer node state.
+
+## ADR-008: CPU-First Android Worker with Future GPU Backend
+
+- **Date:** 2026-12-19
+- **Status:** Accepted and permanent for the initial release
+- **Context:** Android hardware is heterogeneous and GPU graphics support does
+  not establish safe or compatible compute support. The first release must be
+  measurable, resource-aware, and maintainable on physical Android devices.
+- **Decision:** Initial Android PocketCompute workloads execute on CPU cores
+  only. The worker foundation may report CPU, memory, battery, thermal, and GPU
+  metadata, but it must not execute GPU workloads or infer GPU compute support
+  from OpenGL ES. CPU and future GPU execution interfaces remain separate and
+  extensible. GPU acceleration is a later optional milestone requiring explicit
+  compatibility checks, independent benchmarks, and owner approval.
+- **Constraints:** Do not add CUDA, OpenCL, Vulkan Compute, GPU NNAPI
+  delegates, vendor-specific GPU backends, or other GPU compute dependencies in
+  the initial release. Do not compromise the CPU-only path when GPU support is
+  later introduced.
+- **Rationale:** A CPU-first path provides a portable, testable baseline while
+  respecting Android battery, thermal, memory, lifecycle, and responsiveness
+  constraints.

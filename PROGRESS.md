@@ -3,9 +3,10 @@
 ## Current status
 
 Milestone 1 backend and shared-protocol foundation implemented and verified.
-Physical Android device connectivity remains pending until the phone is attached
-via USB/ADB. Windows desktop and Android application code, task scheduling,
-workload execution, and bulk transfer remain future milestones.
+The Android worker foundation shell is implemented and verified on the
+connected physical device. Pairing, networking, capability profiling, task
+execution, scheduling, and bulk transfer remain future milestones. Windows
+desktop application code remains future work.
 
 ## Repository state verified on 2026-12-17
 
@@ -20,8 +21,10 @@ workload execution, and bulk transfer remain future milestones.
     `Node v24.14.1`, `npm 11.12.1`, `VS 2019 BuildTools VC 14.29.30133`,
     `Android SDK` (`platforms` 31/34/35, `build-tools` 30.0.3/34.0.0/35.0.0,
     `cmdline-tools/latest`, `adb 1.0.41 / 35.0.2`).
-  - Missing: `Java/JDK`, `Rust / Cargo / rustup` (for Tauri 2), and
-    `PATH`/`JAVA_HOME`/`ANDROID_HOME` exports.
+  - Missing: `Rust / Cargo / rustup` (for Tauri 2). JDK 17 is installed and was
+    configured as `JAVA_HOME` for Android verification. Persistent Android SDK
+    environment configuration (`ANDROID_HOME`/`ANDROID_SDK_ROOT`) remains the
+    setup issue; a gitignored `local.properties` alternative is documented.
 - Connectivity check:
   - PC Wi-Fi interface was inspected; no Android reachability or throughput was verified.
   - `adb devices -l` reported 0 attached devices (no phone connected over USB or
@@ -63,6 +66,7 @@ workload execution, and bulk transfer remain future milestones.
 - Compatibility engine, scheduling, transfer, task execution, result
   aggregation, benchmarking, Windows UI, and Android worker UI.
 - WebSocket task messaging beyond the connection-ready/heartbeat-ack foundation.
+- Android worker runtime profiling, pairing, networking, and CPU task execution.
 - The installed Starlette/httpx stack emits one known deprecation warning when
   WebSocket tests use `TestClient`; HTTP tests avoid it with ASGI transport.
 
@@ -116,3 +120,28 @@ workload execution, and bulk transfer remain future milestones.
 - Added regression coverage for typed WebSocket errors, connection races,
   revocation/unpairing, startup configuration, pairing limits, invalid input,
   cleanup throttling, and unknown-node transactions.
+
+## Milestone 2 preparation — Android worker foundation
+
+- Added a single-module Kotlin/Jetpack Compose Android worker shell under
+  `apps/android-worker` with compile/target SDK 35 and minimum SDK 31.
+- Added Gradle Wrapper 8.10, Android Gradle Plugin 8.7.3, Kotlin 2.0.21,
+  Compose BOM 2024.09.03, and JDK 17.0.21.1 compatibility configuration.
+- Documented the permanent CPU-first Android policy. No GPU compute backend or
+  GPU dependency was added; OpenGL ES is not treated as compute capability.
+- Built the debug APK successfully, installed it through ADB on the connected
+  Infinix X6815B (Android 12/API 31, arm64-v8a), launched `MainActivity`, and
+  verified the process remained running. A pre-existing lock-screen overlay
+  from another package obscured the UI hierarchy dump, so visual text was not
+  independently asserted.
+- Foundation verification date: **2026-12-22**.
+- Added a read-only Android capability profiler with separated profiling
+  interfaces, Android platform collection, protocol mapping, and Compose
+  overview UI. It reports measured Android/API version, CPU architecture and
+  logical count, available topology metadata, memory, internal storage,
+  battery/charging, thermal status, and graphics renderer metadata. GPU data is
+  explicitly metadata-only and does not advertise compute support.
+- Added JVM tests for battery and thermal mappings, unavailable values,
+  invalid/incomplete profiles, and shared-protocol serialization fields.
+- Android pairing, networking, task execution, scheduling, transfer, and GPU
+  compute remain unimplemented and are not part of this cleanup.

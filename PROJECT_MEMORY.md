@@ -77,6 +77,13 @@ Python-based worker components. Use `.venv` and verify dependency support before
 installation; do not silently downgrade to Python 3.11. The Windows Tauri and
 Android Kotlin technology decisions are unchanged.
 
+The initial Android release is CPU-only. Android workers must execute initial
+workloads on CPU cores, profile heterogeneous CPU and resource conditions, and
+respect battery, thermal, memory, lifecycle, and responsiveness limits. GPU
+acceleration is future scope only and must use an optional separate backend;
+OpenGL ES UI support must never be treated as GPU compute capability. Do not
+add GPU dependencies or implementations without explicit owner approval.
+
 ## Required development discipline
 
 Inspect the repository, branch, dependencies, tests, and documentation before
@@ -112,9 +119,13 @@ checks, standardized errors, and future-worker WebSocket connection
 infrastructure. The implementation is under `shared/protocol/` and
 `services/coordinator/`, with temporary-database tests under `tests/`.
 
-Not implemented: desktop or Android application code, scheduler, workload
-execution, bulk transfer, compatibility engine, result aggregation, and
-benchmarking. Do not treat those planned features as complete.
+The Android worker foundation is now implemented in `apps/android-worker`: a
+single-module Kotlin/Compose application with a launch activity, manifest,
+read-only capability profiler, shared-protocol mapper, JVM tests, and Gradle
+Wrapper. It has no pairing, networking, scheduler, workload execution, bulk
+transfer, compatibility engine, result aggregation, or benchmarking. The
+Windows desktop application and all other listed features remain planned. Do
+not treat planned features as complete.
 
 ## Authoritative reference
 

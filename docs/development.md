@@ -46,6 +46,30 @@ admin credential. The safe default bind is `127.0.0.1:8000`. For deliberate
 LAN development, set both `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT`
 explicitly, and do not treat network location as authentication.
 
+## Android worker foundation
+
+The Android worker uses the Gradle Wrapper with JDK 17.0.21.1, Android Gradle
+Plugin 8.7.3, Kotlin 2.0.21, Jetpack Compose BOM 2024.09.03, compile/target
+SDK 35, and minimum SDK 31. Invoke the wrapper with
+`.\gradlew.bat :app:assembleDebug` from the repository root.
+
+Configure the Android SDK with both `ANDROID_HOME` and `ANDROID_SDK_ROOT`
+pointing to the local SDK installation. As an alternative, create an
+uncommitted `local.properties` file at the repository root:
+
+```properties
+sdk.dir=<absolute Android SDK path>
+```
+
+`local.properties` is gitignored because SDK paths are machine-specific. The
+documented wrapper build works when either the environment variables are set or
+the local file supplies `sdk.dir`.
+
+The initial Android architecture is CPU-only. GPU metadata may be reported in a
+future profiler, but OpenGL ES support is not GPU compute support. No GPU
+compute dependency or backend is included. Pairing, networking, runtime
+profiling, task execution, scheduling, and transfer remain future work.
+
 ## Verification recorded 2026-12-16
 
 The `.venv` interpreter reported Python 3.15.2. PyPI resolution found compatible
