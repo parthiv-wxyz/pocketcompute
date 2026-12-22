@@ -22,6 +22,7 @@ from .models import (
     UnpairResponse,
     WebSocketErrorMessage,
 )
+from .connectivity import ConnectivityAnnouncement, ConnectivityResponse
 
 __all__ = [
     "APIError",
@@ -44,4 +45,6 @@ __all__ = [
     "SessionRevocationResponse",
     "UnpairResponse",
     "WebSocketErrorMessage",
+    "ConnectivityAnnouncement",
+    "ConnectivityResponse",
 ]

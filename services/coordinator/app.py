@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import secrets
 import sqlite3
@@ -40,6 +41,7 @@ from shared.protocol.models import (
     UnpairResponse,
     WebSocketErrorMessage,
 )
+from shared.protocol.connectivity import ConnectivityAnnouncement, ConnectivityResponse
 
 from .config import CoordinatorConfig
 from .connections import ActiveConnection, ConnectionRegistry, close_websocket
@@ -102,9 +104,25 @@ def create_app(database_path: Path | None = None, *, admin_token: str | None = N
                 "PUT /api/v1/nodes/{node_id}/profile", "GET /api/v1/nodes",
                 "POST /api/v1/nodes/{node_id}/heartbeat",
                 "POST /api/v1/nodes/{node_id}/sessions/revoke", "DELETE /api/v1/nodes/{node_id}",
+                "POST /api/v1/connectivity/announce",
                 "WS /api/v1/ws/worker/{node_id}",
             ],
         )
+
+    @app.post("/api/v1/connectivity/announce", response_model=ConnectivityResponse)
+    def connectivity_announce(payload: ConnectivityAnnouncement, request: Request) -> ConnectivityResponse:
+        # This endpoint is deliberately unauthenticated only for the local ADB
+        # development transport. Pairing/session authentication remains separate.
+        client_host = request.client.host if request.client is not None else ""
+        try:
+            is_loopback = ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
+            raise api_error(403, "connectivity_requires_loopback", "USB connectivity announcement requires a loopback connection")
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_incompatible", "Connectivity protocol major version is not supported")
+        return ConnectivityResponse(coordinator_id=runtime_config.coordinator_id, protocol_version=runtime_config.protocol_version)
 
     @app.post("/api/v1/pair/request", response_model=PairRequestResponse, status_code=status.HTTP_201_CREATED)
     def pair_request(payload: PairRequestCreate) -> PairRequestResponse:

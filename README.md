@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 1 backend and shared-protocol foundation are implemented and verified. The Android worker now has a read-only capability profiler and overview UI; pairing, networking, scheduling, workload execution, and bulk transfer are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
+> **Status:** Milestone 1 and Milestone 2 Stage 1 USB connectivity foundations are implemented and verified. Android pairing, scheduling, workload execution, and bulk transfer are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
 
 ## First-Release Scope
 
@@ -49,11 +49,13 @@ desktop UI, local compute worker, scheduler, and transfer service remain
 planned. The Android worker foundation shell exists; the Windows desktop
 directory remains a future application placeholder.
 
-Milestone 2 preparation now contains a native Android worker shell and a
-read-only capability profiler in `apps/android-worker`. The profiler measures
-Android/API version, CPU information, memory, storage, battery, thermal status,
-and graphics renderer metadata. It is CPU-first and does not implement pairing,
-networking, task execution, scheduling, transfer, or GPU compute.
+Milestone 2 preparation now contains a native Android worker shell, a read-only
+capability profiler, and a Stage 1 USB/ADB connectivity foundation in
+`apps/android-worker`. The profiler measures Android/API version, CPU
+information, memory, storage, battery, thermal status, and graphics renderer
+metadata. ADB reverse forwarding reaches the coordinator's loopback endpoint;
+pairing, task execution, scheduling, transfer, and GPU compute remain out of
+scope.
 
 ## Milestone 1 Backend
 
@@ -75,6 +77,7 @@ Available endpoints:
 - `POST /api/v1/nodes/{node_id}/heartbeat`
 - `POST /api/v1/nodes/{node_id}/sessions/revoke`
 - `DELETE /api/v1/nodes/{node_id}`
+- `POST /api/v1/connectivity/announce` (loopback-only USB development validation)
 - `WS /api/v1/ws/worker/{node_id}` (connection infrastructure only)
 
 Pair confirmation and node listing require `X-Coordinator-Token`; paired-node
@@ -100,7 +103,7 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 |---|---|---|
 | Git | Installed | `2.51.0.windows.1` |
 | Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). On the audited machine, `py -3.15` is not registered with the Windows launcher, so the existing environment uses the direct Python 3.15.2 executable. |
-| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 34 backend tests pass) |
+| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 66 backend tests pass) |
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |
@@ -144,9 +147,33 @@ create an uncommitted `local.properties` at the repository root containing
 `sdk.dir=<absolute SDK path>`. `local.properties` is gitignored and must not be
 committed because it contains machine-specific configuration.
 
+### USB / ADB development connectivity
+
+Install Android platform-tools, enable USB debugging on the device, connect it
+over USB, and authorize the computer on the device. Verify the state with:
+
+```powershell
+adb devices -l
+```
+
+The only usable state is `device`; `unauthorized` requires accepting the device
+prompt and `offline` requires reconnecting or restarting ADB. Configure
+`POCKETCOMPUTE_ADB_PATH` when `adb` is not on `PATH`, and set
+`POCKETCOMPUTE_USB_PORT` to the coordinator port when it is not `8000`. The
+coordinator must remain bound to `127.0.0.1` for this unauthenticated local
+development announcement. The Windows ADB adapter runs the equivalent of:
+
+```text
+adb -s <serial> reverse tcp:<port> tcp:<port>
+```
+
+The Android worker then checks `/health`, `/api/v1/handshake`, and announces
+its app/device identity through the loopback-only connectivity endpoint. ADB
+forwarding is not pairing or authentication and is not a production transport.
+
 ## Connectivity & Benchmark Status
 
-- **ADB / USB:** Connected Infinix X6815B was verified for APK installation and launch. Coordinator networking remains unimplemented on Android.
+- **ADB / USB:** APK installation and launch were previously verified on a connected Infinix X6815B. Stage 1 connectivity is automated-test verified; live reverse forwarding requires an attached device.
 - **Wi-Fi LAN:** PC-to-Android reachability and throughput have not been measured.
 
 ## Collaboration Rules (Codex & Antigravity)

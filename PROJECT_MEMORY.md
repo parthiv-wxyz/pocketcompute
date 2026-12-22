@@ -119,13 +119,16 @@ checks, standardized errors, and future-worker WebSocket connection
 infrastructure. The implementation is under `shared/protocol/` and
 `services/coordinator/`, with temporary-database tests under `tests/`.
 
-The Android worker foundation is now implemented in `apps/android-worker`: a
+The Android worker foundation and Stage 1 USB/ADB connectivity are now
+implemented in `apps/android-worker`: a
 single-module Kotlin/Compose application with a launch activity, manifest,
-read-only capability profiler, shared-protocol mapper, JVM tests, and Gradle
-Wrapper. It has no pairing, networking, scheduler, workload execution, bulk
-transfer, compatibility engine, result aggregation, or benchmarking. The
-Windows desktop application and all other listed features remain planned. Do
-not treat planned features as complete.
+read-only capability profiler, loopback coordinator connectivity client,
+shared-protocol mapper, JVM tests, and Gradle Wrapper. The Windows coordinator
+has a controlled ADB adapter and loopback-only connectivity announcement. It
+has no pairing approval, full worker authentication, scheduler, workload
+execution, bulk transfer, compatibility engine, result aggregation, or
+benchmarking. The Windows desktop application and all other listed features
+remain planned. Do not treat planned features as complete.
 
 ## Authoritative reference
 

@@ -65,10 +65,42 @@ sdk.dir=<absolute Android SDK path>
 documented wrapper build works when either the environment variables are set or
 the local file supplies `sdk.dir`.
 
-The initial Android architecture is CPU-only. GPU metadata may be reported in a
-future profiler, but OpenGL ES support is not GPU compute support. No GPU
-compute dependency or backend is included. Pairing, networking, runtime
-profiling, task execution, scheduling, and transfer remain future work.
+The initial Android architecture is CPU-only. OpenGL ES renderer metadata is not
+GPU compute support. No GPU compute dependency or backend is included. Pairing,
+full authentication, task execution, scheduling, and transfer remain future
+work.
+
+## USB / ADB connectivity foundation
+
+Install Android platform-tools and ensure `adb` is available on `PATH`, or set
+`POCKETCOMPUTE_ADB_PATH` to the executable. Enable USB debugging on the Android
+device, connect it over USB, accept the RSA authorization prompt, and verify:
+
+```powershell
+adb devices -l
+```
+
+Only the `device` state is usable. `unauthorized`, `offline`, no-device, and
+multiple-authorized-device states are rejected or reported explicitly. Set
+`POCKETCOMPUTE_USB_PORT` to match `POCKETCOMPUTE_PORT` when the coordinator is
+not using port `8000`; ADB command timeout and retry settings are configurable
+with `POCKETCOMPUTE_ADB_TIMEOUT_SECONDS`, `POCKETCOMPUTE_ADB_MAX_RETRIES`, and
+`POCKETCOMPUTE_ADB_RETRY_DELAY_SECONDS`.
+
+The coordinator stays on its safe loopback default (`127.0.0.1`). The Windows
+adapter establishes the development reverse rule:
+
+```text
+adb -s <serial> reverse tcp:<port> tcp:<port>
+```
+
+The Android app then checks `/health` and `/api/v1/handshake`, and posts its
+basic app/device identity to the loopback-only connectivity announcement. The
+endpoint is intentionally unauthenticated only for this local development
+validation. ADB authorization is not worker pairing or application trust; do
+not expose the coordinator on a LAN for this endpoint. Production LAN
+transport requires TLS and certificate-fingerprint enrollment before it is
+enabled.
 
 ## Verification recorded 2026-12-16
 
@@ -103,7 +135,8 @@ binary-only `torch` install (exit code `0`). `python -m pip check` passed with
 checks passed. Note: `starlette.testclient` logs a deprecation warning when
 using `httpx` instead of `httpx2`.
 
-Milestone 1 has 34 backend tests. The full suite passes under Python 3.15.2.
+Milestone 1 and Stage 1 currently have 66 Python tests. The full suite passes
+under Python 3.15.2.
 HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
 `TestClient` emits a deprecation warning with the installed httpx stack. The
 WebSocket tests necessarily use `TestClient` and currently produce that single

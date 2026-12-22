@@ -3,10 +3,11 @@
 ## Current status
 
 Milestone 1 backend and shared-protocol foundation implemented and verified.
-The Android worker foundation shell is implemented and verified on the
-connected physical device. Pairing, networking, capability profiling, task
-execution, scheduling, and bulk transfer remain future milestones. Windows
-desktop application code remains future work.
+The Android worker foundation, capability profiler, and Stage 1 USB/ADB
+connectivity foundation are implemented and verified by automated tests and
+builds. Pairing approval, full authentication, task execution, scheduling, and
+bulk transfer remain future milestones. Windows desktop application code
+remains future work.
 
 ## Repository state verified on 2026-12-17
 
@@ -61,18 +62,18 @@ desktop application code remains future work.
 ## Not implemented
 
 - Windows desktop application and PC coordinator/local worker.
-- Android worker application.
 - Physical Android ADB/Wi-Fi verification and real transfer throughput baseline.
 - Compatibility engine, scheduling, transfer, task execution, result
-  aggregation, benchmarking, Windows UI, and Android worker UI.
+  aggregation, benchmarking, and Windows UI.
 - WebSocket task messaging beyond the connection-ready/heartbeat-ack foundation.
-- Android worker runtime profiling, pairing, networking, and CPU task execution.
+- Android pairing approval, full authenticated worker sessions, task execution,
+  scheduling, and production transport security.
 - The installed Starlette/httpx stack emits one known deprecation warning when
   WebSocket tests use `TestClient`; HTTP tests avoid it with ASGI transport.
 
 ## Milestone 1 verification
 
-- `.\.venv\Scripts\python.exe -m pytest -q` — 34 passed, one documented
+- `.\.venv\Scripts\python.exe -m pytest -q` — 66 passed, one documented
   Starlette/httpx deprecation warning.
 - `.\.venv\Scripts\python.exe -m compileall -q shared services tests` — passed.
 - `.\.venv\Scripts\python.exe -m pip check` — passed with no broken
@@ -143,5 +144,30 @@ desktop application code remains future work.
   explicitly metadata-only and does not advertise compute support.
 - Added JVM tests for battery and thermal mappings, unavailable values,
   invalid/incomplete profiles, and shared-protocol serialization fields.
-- Android pairing, networking, task execution, scheduling, transfer, and GPU
-  compute remain unimplemented and are not part of this cleanup.
+- Android pairing, full authentication, WebSocket lifecycle, task execution,
+  scheduling, transfer, and GPU compute remain unimplemented and are not part
+  of this stage.
+
+## Milestone 2 Stage 1 — USB device discovery and connectivity foundation
+
+- Added a controlled Python ADB adapter with configurable executable, reverse
+  port, command timeout, bounded retries, device-state parsing, authorized
+  device selection, reverse forwarding, and cleanup.
+- Added a transport manager that tracks ADB availability and forwarding state
+  separately from worker pairing and application sessions.
+- Added a loopback-only `POST /api/v1/connectivity/announce` contract. It
+  accepts basic Android app/device identity for local development validation;
+  it does not authenticate, pair, or register a worker session.
+- Added an Android HTTP client for the ADB-reversed localhost endpoint. It
+  checks health and handshake, announces identity, retries with bounded delays,
+  reports connection state, and disconnects on app disposal.
+- Added mocked ADB tests, connectivity endpoint tests, transport state tests,
+  and Android JVM tests for endpoint validation, identity announcement,
+  retries, and disconnect behavior.
+- USB debugging, ADB authorization, reverse forwarding, and troubleshooting
+  are documented in `README.md` and `docs/development.md`.
+- This stage has not implemented Wi-Fi discovery, TLS, pairing approval,
+  session authentication, WebSocket lifecycle, task execution, scheduling, or
+  binary transfer.
+- Physical-device reverse-forwarding was not re-verified in this run because no
+  device was attached; automated tests use mocked ADB subprocesses.

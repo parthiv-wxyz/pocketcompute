@@ -3,7 +3,8 @@
 ## Scope
 
 Milestone 2 preparation establishes a minimal native Kotlin/Jetpack Compose
-application in `apps/android-worker`. It does not implement pairing,
+application in `apps/android-worker`. Stage 1 adds development-only USB/ADB
+connectivity validation, but does not implement pairing, worker
 authentication, WebSocket communication, task execution, scheduling, transfer,
 or result aggregation.
 
@@ -50,3 +51,29 @@ metadata when readable; physical-core count remains unknown unless a reliable
 platform source is available. `ProtocolCapabilityMapper` maps only fields
 already defined by `shared/protocol/models.py` and rejects incomplete profiles
 rather than inventing measurements.
+
+## Stage 1 USB connectivity
+
+The Windows-side `services/coordinator/adb.py` adapter invokes only fixed ADB
+argument lists with `shell=False`. It parses `adb devices -l`, distinguishes
+authorized, unauthorized, offline, and unknown states, rejects ambiguous
+multiple-authorized-device selection, and manages `adb reverse` with bounded
+retries and cleanup. `UsbTransportManager` tracks USB availability and reverse
+forwarding independently from pairing and application registration.
+
+The Android app uses a configurable loopback endpoint, defaulting to
+`http://127.0.0.1:8000`. It checks health and handshake, then posts app/device
+identity to `POST /api/v1/connectivity/announce`. The coordinator accepts this
+announcement only from a loopback client. The endpoint is intentionally not an
+authentication or pairing mechanism; ADB authorization and USB presence do not
+establish application trust. The Android client uses bounded retries, explicit
+timeouts, and disconnects when the activity is disposed.
+
+Loopback enforcement uses the direct request client address. A deployment must
+not place an untrusted reverse proxy in front of this development-only endpoint
+unless it preserves and securely authenticates the original client address.
+
+For a physical-device test, enable USB debugging, accept the RSA authorization
+prompt, verify `adb devices -l` reports `device`, establish the reverse rule,
+start the coordinator on loopback, and launch the worker. Unauthorized,
+offline, absent, or disconnected devices are reported as transport failures.

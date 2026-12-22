@@ -46,12 +46,16 @@ dependencies {
     androidTestImplementation(composeBom)
 
     implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation(kotlin("test"))
+    // Android provides org.json at runtime; this test-only implementation makes
+    // the same parser executable in local JVM tests instead of Android stubs.
+    testImplementation("org.json:json:20240303")
 }
 
 tasks.withType<Test>().configureEach {

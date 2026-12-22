@@ -126,3 +126,24 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
 - **Rationale:** A CPU-first path provides a portable, testable baseline while
   respecting Android battery, thermal, memory, lifecycle, and responsiveness
   constraints.
+
+## ADR-009: USB Development Connectivity via ADB Reverse
+
+- **Date:** 2026-12-22
+- **Status:** Accepted for Milestone 2 Stage 1 development connectivity only
+- **Decision:** Use controlled ADB device discovery and `adb reverse` to expose
+  the Windows coordinator's loopback development port to the Android worker.
+  The coordinator remains bound to loopback by default, and a loopback-only
+  connectivity announcement validates application/device reachability without
+  granting pairing or worker authentication.
+- **Constraints:** Invoke ADB with fixed argument lists and `shell=False`; do
+  not accept shell commands from Android. Distinguish authorized, unauthorized,
+  offline, absent, and multiple-device states. Bound retries, use command and
+  HTTP timeouts, remove reverse forwarding on cleanup, and track transport
+  availability independently from worker registration. ADB/USB is not a trust
+  boundary or production transport. Wi-Fi, TLS, certificate enrollment,
+  pairing, sessions, WebSockets, scheduling, and task execution remain outside
+  this stage.
+- **Rationale:** Reverse forwarding provides a low-infrastructure physical
+  device test path while keeping the coordinator's unauthenticated development
+  validation endpoint off the LAN.

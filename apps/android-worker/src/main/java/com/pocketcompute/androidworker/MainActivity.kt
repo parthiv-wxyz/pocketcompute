@@ -15,10 +15,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.pocketcompute.androidworker.connectivity.CoordinatorConnectivityViewModel
 import com.pocketcompute.androidworker.profile.AndroidCapabilityProfile
 import com.pocketcompute.androidworker.profile.AndroidHardwareProfiler
 
@@ -34,6 +38,9 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile) {
+    val connectivityViewModel: CoordinatorConnectivityViewModel = viewModel()
+    val connectionState by connectivityViewModel.state.collectAsState()
+    val connectionError by connectivityViewModel.error.collectAsState()
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(
@@ -43,6 +50,7 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile) {
             ) {
                 Text(text = "PocketCompute Worker")
                 Text(text = "CPU-only capability profile", style = MaterialTheme.typography.titleMedium)
+                Text(text = "USB coordinator: ${connectionState.name.lowercase()}${connectionError?.let { " ($it)" }.orEmpty()}")
                 Spacer(modifier = Modifier.height(16.dp))
                 ProfileRow("Android", "${profile.osVersion} (API ${profile.apiLevel})")
                 ProfileRow("CPU architecture", profile.cpuArchitecture ?: "Unavailable")
