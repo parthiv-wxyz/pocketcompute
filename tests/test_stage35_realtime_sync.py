@@ -477,3 +477,60 @@ def test_admin_ui_html_js_security_and_realtime_sync_contract(tmp_path: Path) ->
         js_file.write_text(match.group(1), encoding="utf-8")
         checked = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False)
         assert checked.returncode == 0, checked.stderr
+
+
+def test_reconnect_lifecycle_emits_auth_and_ws_events_without_repairing(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "reconnect.sqlite3", admin_token=ADMIN_TOKEN)
+    access_token, _ = _pair_and_claim(app, "reconn-worker")
+
+    # Simulate USB reconnect: worker re-verifies existing session over HTTP (no new pairing request!)
+    with TestClient(app, client=("127.0.0.1", 50000)) as tc:
+        me = tc.get("/api/v1/sessions/me", headers={"Authorization": f"Bearer {access_token}"})
+        assert me.status_code == 200
+        with tc.websocket_connect(
+            "/api/v1/ws/worker/reconn-worker",
+            headers={"Authorization": f"Bearer {access_token}"},
+        ) as ws:
+            assert ws.receive_json()["type"] == "connection.ready"
+            ws.send_json(_heartbeat_payload("available"))
+            assert ws.receive_json()["type"] == "heartbeat.ack"
+
+            # While WS is connected, session/me must not emit redundant worker.authenticated.
+            events_before = tc.get("/api/v1/events/recent?limit=100", headers=ADMIN_HEADERS).json()["events"]
+            auth_count_before = sum(
+                1 for e in events_before if e["event_type"] == "worker.authenticated" and e["node_id"] == "reconn-worker"
+            )
+            assert tc.get("/api/v1/sessions/me", headers={"Authorization": f"Bearer {access_token}"}).status_code == 200
+            events_after = tc.get("/api/v1/events/recent?limit=100", headers=ADMIN_HEADERS).json()["events"]
+            auth_count_after = sum(
+                1 for e in events_after if e["event_type"] == "worker.authenticated" and e["node_id"] == "reconn-worker"
+            )
+            assert auth_count_after == auth_count_before
+
+    all_events = _req(app, "GET", "/api/v1/events/recent?limit=100", headers=ADMIN_HEADERS).json()["events"]
+    pair_requests = [e for e in all_events if e["event_type"] == "worker.pairing.requested" and e["node_id"] == "reconn-worker"]
+    assert len(pair_requests) == 1
+    types = [e["event_type"] for e in all_events if e["node_id"] == "reconn-worker"]
+    assert "worker.authenticated" in types
+    assert "worker.websocket.connected" in types
+    assert "worker.heartbeat.updated" in types
+    assert "worker.websocket.disconnected" in types
+    assert access_token not in json.dumps(all_events)
+
+
+def test_admin_ui_distinguishes_worker_states_and_guards_stale_snapshots(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "ui_states.sqlite3", admin_token=ADMIN_TOKEN)
+    html = _req(app, "GET", "/admin").text
+    for marker in (
+        "snapshotInFlight",
+        "snapshotPending",
+        "applyImmediateNodeEvent",
+        "resolveWorkerBadge",
+        "ws connected",
+        "connecting / reconnecting",
+        "revoked / inactive",
+        "awaiting claim",
+        "snapshot.sequence < lastSequence",
+        "new Map()",
+    ):
+        assert marker in html

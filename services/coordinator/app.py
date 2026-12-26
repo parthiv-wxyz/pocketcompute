@@ -649,9 +649,20 @@ def create_app(
 
     @app.get("/api/v1/sessions/me", response_model=SessionStatusResponse)
     def session_me(principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)]) -> SessionStatusResponse:
+        node_id = principal.node["node_id"]
+        if not app.state.connections.has_current(node_id):
+            event_hub.publish(
+                "worker.authenticated",
+                node_id=node_id,
+                payload={
+                    "session_id": principal.session_id,
+                    "expires_at": encode_time(principal.expires_at),
+                    "source": "session_verify",
+                },
+            )
         return SessionStatusResponse(
             session_id=principal.session_id,
-            node_id=principal.node["node_id"],
+            node_id=node_id,
             expires_at=principal.expires_at,
             protocol_version=runtime_config.protocol_version,
         )
@@ -824,12 +835,28 @@ def create_app(
             )
             if refreshed is None:
                 if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                    disconnect_time = utc_now()
+                    if ws_connected_published:
+                        event_hub.publish(
+                            "worker.websocket.disconnected",
+                            node_id=node_id,
+                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": refresh_error_code or "invalid_authentication"},
+                            occurred_at=disconnect_time,
+                        )
+                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
                 await close_websocket(websocket, code=4401, reason=refresh_error_code or "invalid_authentication")
                 return
             if refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
                 if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                    disconnect_time = utc_now()
+                    if ws_connected_published:
+                        event_hub.publish(
+                            "worker.websocket.disconnected",
+                            node_id=node_id,
+                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": "session_revoked"},
+                            occurred_at=disconnect_time,
+                        )
+                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
                 await close_websocket(websocket, code=4401, reason="session_revoked")
                 return
             await asyncio.to_thread(database.update_heartbeat, node_id, "available", utc_now())
@@ -912,12 +939,28 @@ def create_app(
                 )
                 if current_principal is None:
                     if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                        disconnect_time = utc_now()
+                        if ws_connected_published:
+                            event_hub.publish(
+                                "worker.websocket.disconnected",
+                                node_id=node_id,
+                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": current_error_code or "invalid_authentication"},
+                                occurred_at=disconnect_time,
+                            )
+                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
                     await close_websocket(websocket, code=4401, reason=current_error_code or "invalid_authentication")
                     return
                 if current_principal.session_id != principal.session_id or current_principal.node["node_id"] != node_id:
                     if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                        disconnect_time = utc_now()
+                        if ws_connected_published:
+                            event_hub.publish(
+                                "worker.websocket.disconnected",
+                                node_id=node_id,
+                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": "session_revoked"},
+                                occurred_at=disconnect_time,
+                            )
+                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
                     await close_websocket(websocket, code=4401, reason="session_revoked")
                     return
                 refreshed = current_principal

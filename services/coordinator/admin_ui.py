@@ -349,6 +349,8 @@ def render_admin_html(nonce: str) -> str:
 
       let activeToken = "";
       let busy = false;
+      let snapshotInFlight = false;
+      let snapshotPending = false;
       let streamAbort = null;
       let reconnectTimer = null;
       let reconnectAttempt = 0;
@@ -356,6 +358,9 @@ def render_admin_html(nonce: str) -> str:
       let lastInstanceId = null;
       let lastSequence = 0;
       let streamGeneration = 0;
+      let currentTransport = null;
+      let currentRequests = [];
+      let currentNodes = new Map();
       const MAX_RECONNECT_MS = 15000;
       const BASE_RECONNECT_MS = 1000;
 
@@ -377,6 +382,7 @@ def render_admin_html(nonce: str) -> str:
       }}
 
       function renderTransport(transport) {{
+        currentTransport = transport || null;
         clearChildren(transportSummary);
         if (!transport || typeof transport !== "object") {{
           transportSummary.className = "empty";
@@ -399,6 +405,57 @@ def render_admin_html(nonce: str) -> str:
         if (transport.last_error) {{
           transportSummary.appendChild(makeEl("div", "cap-line", "Note: " + transport.last_error));
         }}
+      }}
+
+      function applyImmediateNodeEvent(eventType, nodeId, payload, occurredAt) {{
+        if (!nodeId) return false;
+        if (eventType === "worker.removed") {{
+          currentNodes.delete(nodeId);
+          renderNodes(Array.from(currentNodes.values()));
+          return true;
+        }}
+        const existing = currentNodes.get(nodeId);
+        if (!existing) {{
+          return false;
+        }}
+        const next = Object.assign({{}}, existing);
+        if (eventType === "worker.websocket.connected") {{
+          next.connected = true;
+          next.status = "available";
+          next.auth_phase = "ws_connected";
+          next.last_seen_at = occurredAt || next.last_seen_at;
+        }} else if (eventType === "worker.websocket.disconnected") {{
+          next.connected = false;
+          next.status = "offline";
+          next.auth_phase = next.session_active ? "reconnecting" : "revoked";
+        }} else if (eventType === "worker.heartbeat.updated") {{
+          next.status = (payload && payload.status) || next.status;
+          next.last_seen_at = (payload && payload.last_seen_at) || occurredAt || next.last_seen_at;
+          if (payload && payload.source === "websocket") {{
+            next.connected = true;
+            next.auth_phase = "ws_connected";
+          }}
+        }} else if (eventType === "worker.authenticated") {{
+          next.session_active = true;
+          if (!next.connected) {{
+            next.auth_phase = "authenticated";
+          }}
+        }} else if (eventType === "worker.session.renewed") {{
+          next.session_active = true;
+          if (!next.connected) {{
+            next.auth_phase = "reconnecting";
+          }}
+        }} else if (eventType === "worker.session.revoked") {{
+          next.session_active = false;
+          next.connected = false;
+          next.status = "offline";
+          next.auth_phase = "revoked";
+        }} else {{
+          return false;
+        }}
+        currentNodes.set(nodeId, next);
+        renderNodes(Array.from(currentNodes.values()));
+        return true;
       }}
 
       function cancelStreamTimers() {{
@@ -427,11 +484,16 @@ def render_admin_html(nonce: str) -> str:
       }}
 
       function scheduleSnapshotRefresh() {{
-        if (!activeToken || snapshotTimer !== null) return;
+        if (!activeToken) return;
+        if (snapshotInFlight) {{
+          snapshotPending = true;
+          return;
+        }}
+        if (snapshotTimer !== null) return;
         snapshotTimer = setTimeout(function () {{
           snapshotTimer = null;
           refreshAll(true);
-        }}, 60);
+        }}, 50);
       }}
 
       function applyEventEnvelope(eventName, data) {{
@@ -440,9 +502,6 @@ def render_admin_html(nonce: str) -> str:
           if (data.instance_id && data.instance_id !== lastInstanceId) {{
             lastInstanceId = data.instance_id;
             lastSequence = 0;
-          }}
-          if (typeof data.sequence === "number" && data.sequence > lastSequence) {{
-            lastSequence = data.sequence;
           }}
           reconnectAttempt = 0;
           setStreamBadge("Live", "ok");
@@ -488,8 +547,11 @@ def render_admin_html(nonce: str) -> str:
         }}
         if (data.event_type === "worker.transport.connected" || data.event_type === "worker.transport.disconnected") {{
           renderTransport(data.payload || null);
+          renderNodes(Array.from(currentNodes.values()));
+          scheduleSnapshotRefresh();
           return;
         }}
+        applyImmediateNodeEvent(data.event_type, data.node_id || null, data.payload || null, data.occurred_at || null);
         scheduleSnapshotRefresh();
       }}
 
@@ -719,7 +781,8 @@ def render_admin_html(nonce: str) -> str:
 
       function renderPairings(requests) {{
         clearChildren(pairingsContainer);
-        const items = Array.isArray(requests) ? requests : [];
+        currentRequests = Array.isArray(requests) ? requests : [];
+        const items = currentRequests;
         pairingCount.textContent = String(items.length);
         if (items.length === 0) {{
           pairingsContainer.className = "empty";
@@ -790,11 +853,38 @@ def render_admin_html(nonce: str) -> str:
         pairingsContainer.appendChild(table);
       }}
 
+      function resolveWorkerBadge(node) {{
+        if (node.connected) {{
+          return {{ label: "ws connected", cls: "chip ok" }};
+        }}
+        if (!node.session_active) {{
+          if (node.status === "pending") {{
+            return {{ label: "awaiting claim", cls: "chip warn" }};
+          }}
+          return {{ label: "revoked / inactive", cls: "chip danger" }};
+        }}
+        if (node.auth_phase === "authenticated") {{
+          return {{ label: "authenticated", cls: "chip ok" }};
+        }}
+        if (node.auth_phase === "reconnecting" || (currentTransport && currentTransport.forwarded)) {{
+          return {{ label: "connecting / reconnecting", cls: "chip warn" }};
+        }}
+        return {{ label: "disconnected", cls: "chip" }};
+      }}
+
       function renderNodes(nodes) {{
         clearChildren(nodesContainer);
         const items = Array.isArray(nodes) ? nodes : [];
-        nodesCount.textContent = String(items.length);
-        if (items.length === 0) {{
+        const deduped = new Map();
+        items.forEach(function (item) {{
+          if (item && item.node_id) {{
+            deduped.set(item.node_id, item);
+          }}
+        }});
+        currentNodes = deduped;
+        const uniqueItems = Array.from(deduped.values());
+        nodesCount.textContent = String(uniqueItems.length);
+        if (uniqueItems.length === 0) {{
           nodesContainer.className = "empty";
           nodesContainer.textContent = "No paired devices yet.";
           return;
@@ -810,15 +900,14 @@ def render_admin_html(nonce: str) -> str:
         table.appendChild(thead);
 
         const tbody = document.createElement("tbody");
-        items.forEach(function (node) {{
+        uniqueItems.forEach(function (node) {{
           const tr = document.createElement("tr");
           tr.appendChild(makeEl("td", "", node.display_name || "Unknown device"));
           tr.appendChild(makeEl("td", "mono", node.node_id || ""));
 
           const stateTd = document.createElement("td");
-          const connectedLabel = node.connected ? "connected" : "disconnected";
-          const connChip = makeEl("span", node.connected ? "chip ok" : "chip", connectedLabel);
-          stateTd.appendChild(connChip);
+          const badge = resolveWorkerBadge(node);
+          stateTd.appendChild(makeEl("span", badge.cls, badge.label));
           stateTd.appendChild(makeEl("div", "cap-line", "Worker status: " + (node.status || "unknown")));
           tr.appendChild(stateTd);
 
@@ -853,16 +942,29 @@ def render_admin_html(nonce: str) -> str:
       }}
 
       async function refreshAll(silentSuccess) {{
-        if (!activeToken) return;
-        if (busy) {{
-          if (silentSuccess) scheduleSnapshotRefresh();
-          return;
+        if (!activeToken) return false;
+        if (snapshotInFlight) {{
+          snapshotPending = true;
+          return true;
         }}
-        setBusy(true);
+        snapshotInFlight = true;
+        if (!silentSuccess) {{
+          setBusy(true);
+        }}
+        const requestToken = activeToken;
         try {{
           const snapshot = await apiFetch("/api/v1/admin/snapshot", {{ method: "GET" }});
+          if (activeToken !== requestToken) {{
+            return false;
+          }}
           if (snapshot && snapshot.instance_id) {{
-            if (lastInstanceId && snapshot.instance_id !== lastInstanceId) {{
+            if (lastInstanceId && snapshot.instance_id === lastInstanceId) {{
+              if (typeof snapshot.sequence === "number" && snapshot.sequence < lastSequence) {{
+                // Ignore stale out-of-order snapshot; trigger one fresh catch-up.
+                snapshotPending = true;
+                return true;
+              }}
+            }} else {{
               lastSequence = 0;
             }}
             lastInstanceId = snapshot.instance_id;
@@ -878,10 +980,19 @@ def render_admin_html(nonce: str) -> str:
           }}
           return true;
         }} catch (err) {{
-          setStatus(err && err.message ? err.message : "Failed to load coordinator state.", "error");
+          if (!silentSuccess) {{
+            setStatus(err && err.message ? err.message : "Failed to load coordinator state.", "error");
+          }}
           return false;
         }} finally {{
-          setBusy(false);
+          snapshotInFlight = false;
+          if (!silentSuccess) {{
+            setBusy(false);
+          }}
+          if (snapshotPending && activeToken === requestToken) {{
+            snapshotPending = false;
+            scheduleSnapshotRefresh();
+          }}
         }}
       }}
 
@@ -982,6 +1093,10 @@ def render_admin_html(nonce: str) -> str:
         lastInstanceId = null;
         lastSequence = 0;
         reconnectAttempt = 0;
+        currentTransport = null;
+        currentRequests = [];
+        currentNodes = new Map();
+        snapshotPending = false;
         pairingCount.textContent = "0";
         nodesCount.textContent = "0";
         transportSummary.className = "empty";
