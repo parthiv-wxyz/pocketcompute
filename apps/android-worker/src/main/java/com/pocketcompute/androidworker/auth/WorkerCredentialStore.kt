@@ -125,17 +125,17 @@ class AndroidKeystoreCredentialStore(
     }
 
     override fun load(): WorkerCredentials = synchronized(lock) {
-        val nodeId = getOrCreateNodeIdLocked()
-        val claimToken = decryptFieldLocked(KEY_CLAIM_TOKEN)
-        val accessToken = decryptFieldLocked(KEY_ACCESS_TOKEN)
-        WorkerCredentials(
-            nodeId = nodeId,
-            requestId = prefs.getString(KEY_REQUEST_ID, null),
-            claimToken = claimToken,
-            sessionId = prefs.getString(KEY_SESSION_ID, null),
-            accessToken = accessToken,
-            sessionExpiresAt = prefs.getString(KEY_SESSION_EXPIRES_AT, null),
-            pairingStatus = prefs.getString(KEY_PAIRING_STATUS, null),
+        loadCredentialsFromStore(
+            nodeId = getOrCreateNodeIdLocked(),
+            readString = { key -> prefs.getString(key, null) },
+            removeKeys = { keys ->
+                val editor = prefs.edit()
+                for (key in keys) {
+                    editor.remove(key)
+                }
+                editor.apply()
+            },
+            decryptValue = ::decrypt,
         )
     }
 
@@ -202,15 +202,6 @@ class AndroidKeystoreCredentialStore(
         }
     }
 
-    private fun decryptFieldLocked(key: String): String? {
-        val encoded = prefs.getString(key, null) ?: return null
-        val decrypted = decrypt(encoded)
-        if (decrypted == null) {
-            prefs.edit().remove(key).apply()
-        }
-        return decrypted
-    }
-
     private fun getOrCreateSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
@@ -273,12 +264,45 @@ class AndroidKeystoreCredentialStore(
         private const val GCM_TAG_LENGTH_BITS = 128
 
         private const val PREFS_NAME = "pocketcompute_worker_credentials"
-        private const val KEY_NODE_ID = "node_id"
-        private const val KEY_REQUEST_ID = "request_id"
-        private const val KEY_CLAIM_TOKEN = "claim_token_enc"
-        private const val KEY_SESSION_ID = "session_id"
-        private const val KEY_ACCESS_TOKEN = "access_token_enc"
-        private const val KEY_SESSION_EXPIRES_AT = "session_expires_at"
-        private const val KEY_PAIRING_STATUS = "pairing_status"
+        internal const val KEY_NODE_ID = "node_id"
+        internal const val KEY_REQUEST_ID = "request_id"
+        internal const val KEY_CLAIM_TOKEN = "claim_token_enc"
+        internal const val KEY_SESSION_ID = "session_id"
+        internal const val KEY_ACCESS_TOKEN = "access_token_enc"
+        internal const val KEY_SESSION_EXPIRES_AT = "session_expires_at"
+        internal const val KEY_PAIRING_STATUS = "pairing_status"
+
+        internal fun loadCredentialsFromStore(
+            nodeId: String,
+            readString: (String) -> String?,
+            removeKeys: (List<String>) -> Unit,
+            decryptValue: (String) -> String?,
+        ): WorkerCredentials {
+            val keysToRemove = mutableListOf<String>()
+            val encodedClaimToken = readString(KEY_CLAIM_TOKEN)
+            val claimToken = encodedClaimToken?.let { decryptValue(it) }
+            if (encodedClaimToken != null && claimToken == null) {
+                keysToRemove += KEY_CLAIM_TOKEN
+                keysToRemove += KEY_REQUEST_ID
+                keysToRemove += KEY_PAIRING_STATUS
+            }
+            val encodedAccessToken = readString(KEY_ACCESS_TOKEN)
+            val accessToken = encodedAccessToken?.let { decryptValue(it) }
+            if (encodedAccessToken != null && accessToken == null) {
+                keysToRemove += KEY_ACCESS_TOKEN
+            }
+            if (keysToRemove.isNotEmpty()) {
+                removeKeys(keysToRemove)
+            }
+            return WorkerCredentials(
+                nodeId = nodeId,
+                requestId = readString(KEY_REQUEST_ID),
+                claimToken = claimToken,
+                sessionId = readString(KEY_SESSION_ID),
+                accessToken = accessToken,
+                sessionExpiresAt = readString(KEY_SESSION_EXPIRES_AT),
+                pairingStatus = readString(KEY_PAIRING_STATUS),
+            )
+        }
     }
 }

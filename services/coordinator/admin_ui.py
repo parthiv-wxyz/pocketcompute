@@ -536,8 +536,16 @@ def render_admin_html(nonce: str) -> str:
             }});
             actions.appendChild(approveBtn);
             actions.appendChild(rejectBtn);
-          }} else {{
+          }} else if (req.status === "approved") {{
             actions.appendChild(makeEl("span", "cap-line", "Awaiting worker claim"));
+            const cancelBtn = makeEl("button", "danger", "Cancel");
+            cancelBtn.type = "button";
+            cancelBtn.addEventListener("click", function () {{
+              confirmPairing(req.request_id, req.node_id, false);
+            }});
+            actions.appendChild(cancelBtn);
+          }} else {{
+            actions.appendChild(makeEl("span", "cap-line", "No actions"));
           }}
           actionsTd.appendChild(actions);
           tr.appendChild(actionsTd);

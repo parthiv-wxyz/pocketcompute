@@ -21,10 +21,11 @@ def main() -> None:
         raise SystemExit(1) from exc
 
     logger.info(
-        "Configured coordinator bind=%s:%d usb_auto_monitor=%s (admin token loaded from environment/file; not logged)",
+        "Configured coordinator bind=%s:%d usb_auto_monitor=%s db=%s (admin token loaded from environment/file; not logged)",
         runtime_config.host,
         runtime_config.port,
         runtime_config.usb_auto_monitor,
+        runtime_config.database_path,
     )
     uvicorn.run(
         "services.coordinator.app:create_app",

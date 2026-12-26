@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def default_database_path() -> Path:
+    return (Path(__file__).resolve().parents[2] / "data" / "pocketcompute.sqlite3").resolve()
+
+
 @dataclass(frozen=True)
 class CoordinatorConfig:
     database_path: Path
@@ -47,7 +51,13 @@ class CoordinatorConfig:
 
     @classmethod
     def from_environment(cls, database_path: Path | None = None) -> "CoordinatorConfig":
-        default_db = Path(__file__).resolve().parents[2] / "data" / "pocketcompute.sqlite3"
+        raw_db = os.getenv("POCKETCOMPUTE_DATABASE")
+        if database_path is not None:
+            resolved_db = Path(database_path).expanduser().resolve()
+        elif raw_db is not None and raw_db.strip():
+            resolved_db = Path(raw_db.strip()).expanduser().resolve()
+        else:
+            resolved_db = default_database_path()
         direct_token = os.getenv("POCKETCOMPUTE_ADMIN_TOKEN")
         if direct_token is not None:
             configured_token = direct_token.strip()
@@ -92,7 +102,7 @@ class CoordinatorConfig:
         if not math.isfinite(pair_rate_window_seconds) or pair_rate_window_seconds <= 0:
             raise ValueError("POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS must be a positive finite number")
         return cls(
-            database_path=database_path or Path(os.getenv("POCKETCOMPUTE_DATABASE", default_db)),
+            database_path=resolved_db,
             admin_token=configured_token,
             coordinator_id=os.getenv("POCKETCOMPUTE_COORDINATOR_ID", "windows-coordinator"),
             host=host,

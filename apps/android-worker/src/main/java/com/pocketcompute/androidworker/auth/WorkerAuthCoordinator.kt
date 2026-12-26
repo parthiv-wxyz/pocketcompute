@@ -154,7 +154,11 @@ class WorkerAuthCoordinator(
                 }
                 _message.value = "Disconnected; pending pairing preserved"
             }
-            else -> Unit
+            else -> {
+                if (_state.value == WorkerAuthState.UNPAIRED) {
+                    _message.value = "Not paired with coordinator"
+                }
+            }
         }
     }
 

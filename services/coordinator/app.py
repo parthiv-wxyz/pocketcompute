@@ -65,7 +65,7 @@ from .adb import (
     discover_adb_config,
 )
 from .admin_ui import admin_csp, render_admin_html
-from .config import CoordinatorConfig
+from .config import CoordinatorConfig, default_database_path
 
 logger = logging.getLogger(__name__)
 from .connections import ActiveConnection, ConnectionRegistry, close_websocket
@@ -96,9 +96,8 @@ def create_app(
     if config is not None:
         runtime_config = config
     elif admin_token is not None:
-        default_db = Path(__file__).resolve().parents[2] / "data" / "pocketcompute.sqlite3"
         runtime_config = CoordinatorConfig(
-            database_path=database_path or default_db,
+            database_path=Path(database_path).expanduser().resolve() if database_path is not None else default_database_path(),
             admin_token=admin_token,
             coordinator_id="windows-coordinator",
         )
@@ -113,10 +112,11 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         nonlocal managed_usb_monitor, discovery_result
         logger.info(
-            "Starting PocketCompute coordinator on %s:%d (usb_auto_monitor=%s)",
+            "Starting PocketCompute coordinator on %s:%d (usb_auto_monitor=%s, db=%s)",
             runtime_config.host,
             runtime_config.port,
             runtime_config.usb_auto_monitor or initial_usb_monitor is not None,
+            runtime_config.database_path,
         )
         if managed_usb_monitor is None and runtime_config.usb_auto_monitor:
             try:
@@ -255,13 +255,8 @@ def create_app(
             payload.node.node_id,
             node_limiter=app.state.pair_request_node_limiter,
         )
-        database.cleanup_expired_pairings(utc_now())
         if not protocol_major_compatible(payload.node.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_incompatible", "Node protocol major version is not supported")
-        if database.count_active_pairings() >= runtime_config.max_pending_pairings:
-            raise api_error(429, "pairing_limit_reached", "Too many active pairing requests")
-        if database.get_active_pairing_for_node(payload.node.node_id) is not None:
-            raise api_error(409, "pairing_request_exists", "An active pairing request already exists for this node")
         now = utc_now()
         expires = now + timedelta(seconds=runtime_config.pairing_ttl_seconds)
         request_id_value = str(uuid4())
@@ -270,17 +265,37 @@ def create_app(
             payload.capability_profile.model_dump() if payload.capability_profile is not None else None
         )
         try:
-            database.create_pairing_request(
+            outcome = database.create_pairing_request_atomic(
                 request_id_value,
                 payload.node.node_id,
                 payload.node.model_dump(),
                 token_hash(claim_token),
                 now,
                 expires,
+                max_active=runtime_config.max_pending_pairings,
                 capability_profile=capability_payload,
             )
         except sqlite3.IntegrityError as exc:
-            raise api_error(409, "pairing_request_exists", "An active pairing request already exists for this node") from exc
+            error_text = str(exc).lower()
+            is_duplicate_node = (
+                "unique constraint failed" in error_text and "pairing_requests.node_id" in error_text
+            ) or database.get_active_pairing_for_node(payload.node.node_id, utc_now()) is not None
+            if is_duplicate_node:
+                raise api_error(
+                    409,
+                    "pairing_request_exists",
+                    "An active pairing request already exists for this node; approve or cancel it in the coordinator admin console, or wait for it to expire.",
+                ) from exc
+            logger.error("Pairing request database integrity error: %s", exc)
+            raise api_error(500, "database_integrity_error", "Unable to persist pairing request") from exc
+        if outcome == "limit_reached":
+            raise api_error(429, "pairing_limit_reached", "Too many active pairing requests")
+        if outcome == "exists":
+            raise api_error(
+                409,
+                "pairing_request_exists",
+                "An active pairing request already exists for this node; approve or cancel it in the coordinator admin console, or wait for it to expire.",
+            )
         return PairRequestResponse(request_id=request_id_value, node_id=payload.node.node_id, status="pending", expires_at=expires, claim_token=claim_token)
 
     @app.post("/api/v1/pair/status", response_model=PairStatusResponse)
@@ -313,10 +328,19 @@ def create_app(
         coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
     ) -> PairingListResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        database.cleanup_expired_pairings(utc_now())
+        now = utc_now()
+        database.cleanup_expired_pairings(now)
         summaries: list[PendingPairingSummary] = []
-        for row in database.list_pairing_requests():
-            node_data = json.loads(row["node_payload"])
+        for row in database.list_pairing_requests(now=now):
+            try:
+                node_data = json.loads(row["node_payload"])
+                display_name = node_data["display_name"]
+                role = node_data["role"]
+                agent_version = node_data["agent_version"]
+                protocol_version = node_data["protocol_version"]
+            except (TypeError, ValueError, KeyError):
+                logger.warning("Skipping corrupt pairing request payload for request_id=%s", row["request_id"])
+                continue
             raw_capability = row["capability_json"] if "capability_json" in row.keys() else None
             parsed_capability: CapabilityProfile | None = None
             if raw_capability:
@@ -328,10 +352,10 @@ def create_app(
                 PendingPairingSummary(
                     request_id=row["request_id"],
                     node_id=row["node_id"],
-                    display_name=node_data["display_name"],
-                    role=node_data["role"],
-                    agent_version=node_data["agent_version"],
-                    protocol_version=node_data["protocol_version"],
+                    display_name=display_name,
+                    role=role,
+                    agent_version=agent_version,
+                    protocol_version=protocol_version,
                     status=row["status"],
                     created_at=decode_time(row["created_at"]),
                     expires_at=decode_time(row["expires_at"]),
@@ -349,13 +373,18 @@ def create_app(
         pairing = await asyncio.to_thread(database.get_pairing_request, payload.request_id)
         if pairing is None or pairing["node_id"] != payload.node_id:
             raise api_error(404, "pairing_request_not_found", "Pairing request not found")
-        if pairing["status"] != "pending":
+        if payload.approve:
+            if pairing["status"] != "pending":
+                raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
+        elif pairing["status"] not in ("pending", "approved"):
             raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
         if pairing_expired(pairing):
             await asyncio.to_thread(database.set_pairing_status, payload.request_id, "expired", utc_now())
             raise api_error(410, "pairing_request_expired", "Pairing request has expired")
         if not payload.approve:
-            await asyncio.to_thread(database.set_pairing_status, payload.request_id, "rejected")
+            rejected = await asyncio.to_thread(database.set_pairing_status, payload.request_id, "rejected")
+            if not rejected:
+                raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
             return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="rejected")
         approved = await asyncio.to_thread(
             database.approve_pairing, payload.request_id, json.loads(pairing["node_payload"]), utc_now()

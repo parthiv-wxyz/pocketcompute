@@ -685,4 +685,113 @@ class WorkerAuthTest {
         assertEquals(0, pairRequests)
         assertEquals(2, verifyCalls)
     }
+
+    @Test
+    fun undecryptableClaimTokenClearsOrphanedPairingMetadataAndPreservesNodeIdAndSessions() {
+        val nodeId = "android-0123456789abcdef0123456789abcdef"
+        val backing = mutableMapOf(
+            AndroidKeystoreCredentialStore.KEY_NODE_ID to nodeId,
+            AndroidKeystoreCredentialStore.KEY_REQUEST_ID to "req-orphan",
+            AndroidKeystoreCredentialStore.KEY_CLAIM_TOKEN to "corrupt-ciphertext",
+            AndroidKeystoreCredentialStore.KEY_PAIRING_STATUS to "pending",
+            AndroidKeystoreCredentialStore.KEY_SESSION_ID to "sess-existing",
+            AndroidKeystoreCredentialStore.KEY_ACCESS_TOKEN to "valid-encrypted-access",
+            AndroidKeystoreCredentialStore.KEY_SESSION_EXPIRES_AT to "2026-12-27T10:00:00Z",
+            "unrelated_key" to "keep-me",
+        )
+        val loaded = AndroidKeystoreCredentialStore.loadCredentialsFromStore(
+            nodeId = nodeId,
+            readString = { key -> backing[key] },
+            removeKeys = { keys -> keys.forEach { backing.remove(it) } },
+            decryptValue = { value -> if (value == "valid-encrypted-access") "access-ok-123456" else null },
+        )
+        assertEquals(nodeId, loaded.nodeId)
+        assertNull(loaded.claimToken)
+        assertNull(loaded.requestId)
+        assertNull(loaded.pairingStatus)
+        assertFalse(backing.containsKey(AndroidKeystoreCredentialStore.KEY_CLAIM_TOKEN))
+        assertFalse(backing.containsKey(AndroidKeystoreCredentialStore.KEY_REQUEST_ID))
+        assertFalse(backing.containsKey(AndroidKeystoreCredentialStore.KEY_PAIRING_STATUS))
+        assertEquals(nodeId, backing[AndroidKeystoreCredentialStore.KEY_NODE_ID])
+        assertEquals("access-ok-123456", loaded.accessToken)
+        assertEquals("sess-existing", loaded.sessionId)
+        assertEquals("keep-me", backing["unrelated_key"])
+    }
+
+    @Test
+    fun disconnectResetsStale409MessageWhenUnpairedButPreservesTerminalAuthMessages() = runBlocking {
+        val store = InMemoryCredentialStore()
+        val nodeId = store.getOrCreateNodeId()
+
+        // 1. UNPAIRED with stale 409 message -> resets message on disconnect.
+        val conflictClient = WorkerPairingClient(
+            "http://127.0.0.1:8000",
+            AuthorizedHttpTransport { _, _, _, _, _, _ ->
+                AuthHttpResponse(
+                    409,
+                    errorEnvelope("pairing_request_exists", "An active pairing request already exists for this node"),
+                )
+            },
+        )
+        val unpairedCoord = WorkerAuthCoordinator(store, conflictClient, "Pixel", "0.1.0")
+        unpairedCoord.initialize()
+        assertEquals(WorkerAuthState.UNPAIRED, unpairedCoord.requestPairing())
+        assertTrue(unpairedCoord.message.value.orEmpty().contains("already exists"))
+        unpairedCoord.onTransportDisconnected()
+        assertEquals(WorkerAuthState.UNPAIRED, unpairedCoord.state.value)
+        assertEquals("Not paired with coordinator", unpairedCoord.message.value)
+
+        // 2. PAIRING_REJECTED message preserved across disconnect.
+        store.save(WorkerCredentials(nodeId = nodeId, requestId = "req-r", claimToken = "claim-rej-1234567890", pairingStatus = "pending"))
+        val rejectedClient = WorkerPairingClient(
+            "http://127.0.0.1:8000",
+            AuthorizedHttpTransport { _, _, _, _, _, _ ->
+                AuthHttpResponse(
+                    200,
+                    JSONObject().apply {
+                        put("request_id", "req-r")
+                        put("node_id", nodeId)
+                        put("status", "rejected")
+                        put("expires_at", "2026-12-27T10:00:00Z")
+                    }.toString(),
+                )
+            },
+        )
+        val rejectedCoord = WorkerAuthCoordinator(store, rejectedClient, "Pixel", "0.1.0")
+        assertEquals(WorkerAuthState.PAIRING_REJECTED, rejectedCoord.syncWithCoordinator())
+        val rejectedMsg = rejectedCoord.message.value
+        rejectedCoord.onTransportDisconnected()
+        assertEquals(WorkerAuthState.PAIRING_REJECTED, rejectedCoord.state.value)
+        assertEquals(rejectedMsg, rejectedCoord.message.value)
+
+        // 3. SESSION_EXPIRED message preserved across disconnect.
+        store.save(WorkerCredentials(nodeId = nodeId, sessionId = "s-exp", accessToken = "tok-exp-123456789"))
+        val expiredClient = WorkerPairingClient(
+            "http://127.0.0.1:8000",
+            AuthorizedHttpTransport { _, _, _, _, _, _ ->
+                AuthHttpResponse(401, errorEnvelope("session_expired", "Session has expired"))
+            },
+        )
+        val expiredCoord = WorkerAuthCoordinator(store, expiredClient, "Pixel", "0.1.0")
+        assertEquals(WorkerAuthState.SESSION_EXPIRED, expiredCoord.syncWithCoordinator())
+        val expiredMsg = expiredCoord.message.value
+        expiredCoord.onTransportDisconnected()
+        assertEquals(WorkerAuthState.SESSION_EXPIRED, expiredCoord.state.value)
+        assertEquals(expiredMsg, expiredCoord.message.value)
+
+        // 4. ACCESS_REVOKED message preserved across disconnect.
+        store.save(WorkerCredentials(nodeId = nodeId, sessionId = "s-rev", accessToken = "tok-rev-123456789"))
+        val revokedClient = WorkerPairingClient(
+            "http://127.0.0.1:8000",
+            AuthorizedHttpTransport { _, _, _, _, _, _ ->
+                AuthHttpResponse(401, errorEnvelope("session_revoked", "Session revoked"))
+            },
+        )
+        val revokedCoord = WorkerAuthCoordinator(store, revokedClient, "Pixel", "0.1.0")
+        assertEquals(WorkerAuthState.ACCESS_REVOKED, revokedCoord.syncWithCoordinator())
+        val revokedMsg = revokedCoord.message.value
+        revokedCoord.onTransportDisconnected()
+        assertEquals(WorkerAuthState.ACCESS_REVOKED, revokedCoord.state.value)
+        assertEquals(revokedMsg, revokedCoord.message.value)
+    }
 }

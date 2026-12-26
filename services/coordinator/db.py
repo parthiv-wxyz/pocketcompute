@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
+
+logger = logging.getLogger(__name__)
+
+ACTIVE_PAIRING_STATUSES: tuple[str, ...] = ("pending", "approved")
 
 
 def utc_now() -> datetime:
@@ -16,13 +21,28 @@ def utc_now() -> datetime:
 
 
 def encode_time(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat()
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
 
 
 def decode_time(value: str | None) -> datetime | None:
     if value is None:
         return None
     return datetime.fromisoformat(value)
+
+
+def _is_expired_timestamp(raw_value: str | None, now: datetime) -> bool:
+    if raw_value is None:
+        return True
+    try:
+        expires_at = decode_time(raw_value)
+    except ValueError:
+        return True
+    if expires_at is None:
+        return True
+    if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    now_utc = now.astimezone(timezone.utc) if (now.tzinfo is not None and now.utcoffset() is not None) else now.replace(tzinfo=timezone.utc)
+    return expires_at <= now_utc
 
 
 class Database:
@@ -44,6 +64,27 @@ class Database:
                 connection.commit()
             except BaseException:
                 connection.rollback()
+                raise
+            finally:
+                connection.close()
+
+    @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Open an explicit BEGIN IMMEDIATE transaction for atomic check-and-write."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("PRAGMA busy_timeout = 10000")
+                connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                if connection.in_transaction:
+                    connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             finally:
                 connection.close()
@@ -98,6 +139,77 @@ class Database:
             )
             self._ensure_column(connection, "pairing_requests", "capability_json", "TEXT")
             self._ensure_column(connection, "sessions", "revoked_reason", "TEXT")
+        self._migrate_pairing_requests_if_needed()
+
+    def _migrate_pairing_requests_if_needed(self) -> None:
+        """Rebuild legacy pairing_requests tables that have a node FK or lack 'claimed'."""
+        with self._lock:
+            connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("PRAGMA busy_timeout = 10000")
+                row = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pairing_requests'"
+                ).fetchone()
+                table_sql = row["sql"] if row is not None and row["sql"] is not None else ""
+                fk_rows = connection.execute("PRAGMA foreign_key_list(pairing_requests)").fetchall()
+                needs_fk_removal = bool(fk_rows) or "FOREIGN KEY" in table_sql.upper()
+                needs_claimed_status = "'claimed'" not in table_sql.lower()
+                if not needs_fk_removal and not needs_claimed_status:
+                    return
+
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.execute("BEGIN IMMEDIATE")
+                columns = {r["name"] for r in connection.execute("PRAGMA table_info(pairing_requests)")}
+                capability_expr = "capability_json" if "capability_json" in columns else "NULL"
+                expected_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests").fetchone()[0])
+                connection.execute("DROP TABLE IF EXISTS pairing_requests_new")
+                connection.execute(
+                    """CREATE TABLE pairing_requests_new (
+                        request_id TEXT PRIMARY KEY,
+                        node_id TEXT NOT NULL,
+                        node_payload TEXT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'claimed')),
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        capability_json TEXT
+                    )"""
+                )
+                connection.execute(
+                    f"""INSERT INTO pairing_requests_new
+                    (request_id, node_id, node_payload, token_hash, status, created_at, expires_at, capability_json)
+                    SELECT request_id, node_id, node_payload, token_hash, status, created_at, expires_at, {capability_expr}
+                    FROM pairing_requests"""
+                )
+                migrated_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests_new").fetchone()[0])
+                if migrated_count != expected_count:
+                    raise RuntimeError(
+                        f"pairing_requests migration row-count mismatch: expected {expected_count}, got {migrated_count}"
+                    )
+                connection.execute("DROP TABLE pairing_requests")
+                connection.execute("ALTER TABLE pairing_requests_new RENAME TO pairing_requests")
+                connection.execute("CREATE INDEX IF NOT EXISTS idx_pairing_requests_node ON pairing_requests(node_id)")
+                connection.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_pairing_per_node
+                    ON pairing_requests(node_id) WHERE status IN ('pending', 'approved')"""
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                try:
+                    connection.execute("PRAGMA foreign_keys = ON")
+                finally:
+                    connection.close()
+        logger.info(
+            "Migrated legacy pairing_requests table schema (removed_fk=%s, added_claimed=%s, preserved_rows=%d)",
+            needs_fk_removal,
+            needs_claimed_status,
+            expected_count,
+        )
 
     @staticmethod
     def _ensure_column(
@@ -147,67 +259,154 @@ class Database:
                 "SELECT * FROM pairing_requests WHERE request_id = ?", (request_id,)
             ).fetchone()
 
+    def _expire_stale_pairings_in_tx(self, connection: sqlite3.Connection, now: datetime) -> int:
+        placeholders = ", ".join("?" for _ in ACTIVE_PAIRING_STATUSES)
+        rows = connection.execute(
+            f"SELECT request_id, expires_at FROM pairing_requests WHERE status IN ({placeholders})",
+            ACTIVE_PAIRING_STATUSES,
+        ).fetchall()
+        expired_ids = [
+            row["request_id"]
+            for row in rows
+            if _is_expired_timestamp(row["expires_at"], now)
+        ]
+        if not expired_ids:
+            return 0
+        id_placeholders = ", ".join("?" for _ in expired_ids)
+        cursor = connection.execute(
+            f"UPDATE pairing_requests SET status = 'expired' "
+            f"WHERE status IN ({placeholders}) AND request_id IN ({id_placeholders})",
+            (*ACTIVE_PAIRING_STATUSES, *expired_ids),
+        )
+        return cursor.rowcount
+
+    def create_pairing_request_atomic(
+        self,
+        request_id: str,
+        node_id: str,
+        node_payload: dict[str, Any],
+        token_hash: str,
+        created_at: datetime,
+        expires_at: datetime,
+        *,
+        max_active: int,
+        capability_profile: dict[str, Any] | None = None,
+    ) -> Literal["created", "limit_reached", "exists"]:
+        """Atomically expire stale requests, enforce limits, and create a pending request."""
+        encoded_capability = (
+            json.dumps(capability_profile, separators=(",", ":"))
+            if capability_profile is not None
+            else None
+        )
+        placeholders = ", ".join("?" for _ in ACTIVE_PAIRING_STATUSES)
+        with self.immediate_transaction() as connection:
+            self._expire_stale_pairings_in_tx(connection, created_at)
+            active_rows = connection.execute(
+                f"SELECT node_id, expires_at FROM pairing_requests WHERE status IN ({placeholders})",
+                ACTIVE_PAIRING_STATUSES,
+            ).fetchall()
+            live_rows = [
+                row for row in active_rows if not _is_expired_timestamp(row["expires_at"], created_at)
+            ]
+            if len(live_rows) >= max_active:
+                return "limit_reached"
+            if any(row["node_id"] == node_id for row in live_rows):
+                return "exists"
+            connection.execute(
+                """INSERT INTO pairing_requests
+                (request_id, node_id, node_payload, token_hash, status, created_at, expires_at, capability_json)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                (
+                    request_id,
+                    node_id,
+                    json.dumps(node_payload, separators=(",", ":")),
+                    token_hash,
+                    encode_time(created_at),
+                    encode_time(expires_at),
+                    encoded_capability,
+                ),
+            )
+            return "created"
+
     def list_pairing_requests(
-        self, statuses: tuple[str, ...] = ("pending", "approved")
+        self,
+        statuses: tuple[str, ...] = ACTIVE_PAIRING_STATUSES,
+        now: datetime | None = None,
     ) -> list[sqlite3.Row]:
         if not statuses:
             return []
         placeholders = ", ".join("?" for _ in statuses)
         with self.connection() as connection:
-            return list(
+            rows = list(
                 connection.execute(
                     f"SELECT * FROM pairing_requests WHERE status IN ({placeholders}) "
                     "ORDER BY created_at ASC",
                     statuses,
                 )
             )
+        if now is None:
+            return rows
+        active_set = set(ACTIVE_PAIRING_STATUSES)
+        return [
+            row
+            for row in rows
+            if row["status"] not in active_set or not _is_expired_timestamp(row["expires_at"], now)
+        ]
 
     def cleanup_expired_pairings(self, now: datetime) -> int:
-        with self.connection() as connection:
-            cursor = connection.execute(
-                """UPDATE pairing_requests SET status = 'expired'
-                WHERE status IN ('pending', 'approved') AND expires_at <= ?""",
-                (encode_time(now),),
-            )
-            return cursor.rowcount
+        with self.immediate_transaction() as connection:
+            return self._expire_stale_pairings_in_tx(connection, now)
 
-    def get_active_pairing_for_node(self, node_id: str) -> sqlite3.Row | None:
+    def get_active_pairing_for_node(
+        self, node_id: str, now: datetime | None = None
+    ) -> sqlite3.Row | None:
+        effective_now = now if now is not None else utc_now()
+        placeholders = ", ".join("?" for _ in ACTIVE_PAIRING_STATUSES)
         with self.connection() as connection:
-            return connection.execute(
-                """SELECT * FROM pairing_requests
-                WHERE node_id = ? AND status IN ('pending', 'approved')
-                ORDER BY created_at DESC LIMIT 1""",
-                (node_id,),
-            ).fetchone()
+            rows = connection.execute(
+                f"""SELECT * FROM pairing_requests
+                WHERE node_id = ? AND status IN ({placeholders})
+                ORDER BY created_at DESC""",
+                (node_id, *ACTIVE_PAIRING_STATUSES),
+            ).fetchall()
+        for row in rows:
+            if not _is_expired_timestamp(row["expires_at"], effective_now):
+                return row
+        return None
 
-    def count_active_pairings(self) -> int:
+    def count_active_pairings(self, now: datetime | None = None) -> int:
+        effective_now = now if now is not None else utc_now()
+        placeholders = ", ".join("?" for _ in ACTIVE_PAIRING_STATUSES)
         with self.connection() as connection:
-            return int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM pairing_requests WHERE status IN ('pending', 'approved')"
-                ).fetchone()[0]
-            )
+            rows = connection.execute(
+                f"SELECT expires_at FROM pairing_requests WHERE status IN ({placeholders})",
+                ACTIVE_PAIRING_STATUSES,
+            ).fetchall()
+        return sum(1 for row in rows if not _is_expired_timestamp(row["expires_at"], effective_now))
 
     def set_pairing_status(self, request_id: str, status: str, now: datetime | None = None) -> bool:
         allowed_sources = {
-            "rejected": ("pending",),
-            "expired": ("pending", "approved"),
+            "rejected": ACTIVE_PAIRING_STATUSES,
+            "expired": ACTIVE_PAIRING_STATUSES,
         }.get(status)
         if allowed_sources is None:
             raise ValueError(f"Unsupported pairing status transition: {status}")
         placeholders = ", ".join("?" for _ in allowed_sources)
-        with self.connection() as connection:
-            parameters: list[Any] = [status, request_id, *allowed_sources]
-            expiry_clause = ""
+        with self.immediate_transaction() as connection:
             if status == "expired":
                 if now is None:
                     raise ValueError("An expiration time is required for expired transitions")
-                expiry_clause = " AND expires_at <= ?"
-                parameters.append(encode_time(now))
+                row = connection.execute(
+                    f"SELECT status, expires_at FROM pairing_requests "
+                    f"WHERE request_id = ? AND status IN ({placeholders})",
+                    (request_id, *allowed_sources),
+                ).fetchone()
+                if row is None or not _is_expired_timestamp(row["expires_at"], now):
+                    return False
             cursor = connection.execute(
                 f"UPDATE pairing_requests SET status = ? WHERE request_id = ? "
-                f"AND status IN ({placeholders}){expiry_clause}",
-                parameters,
+                f"AND status IN ({placeholders})",
+                (status, request_id, *allowed_sources),
             )
             return cursor.rowcount == 1
 

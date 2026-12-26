@@ -670,3 +670,193 @@ def test_handshake_lists_all_stage2_endpoints(app):
         "DELETE /api/v1/nodes/{node_id}",
     }
     assert expected.issubset(endpoints)
+
+
+def test_create_pairing_request_atomic_expires_stale_and_enforces_limits(tmp_path: Path):
+    db = Database(tmp_path / "atomic_pair.sqlite3")
+    now = utc_now()
+    node = node_payload("atomic-node-1")["node"]
+
+    # Insert an already-expired pending request for the same node.
+    db.create_pairing_request(
+        "stale-req",
+        "atomic-node-1",
+        node,
+        token_hash("stale-claim-token-0001"),
+        now - timedelta(minutes=10),
+        now - timedelta(seconds=1),
+    )
+
+    # Atomic creation expires stale-req first and succeeds.
+    assert (
+        db.create_pairing_request_atomic(
+            "fresh-req",
+            "atomic-node-1",
+            node,
+            token_hash("fresh-claim-token-0001"),
+            now,
+            now + timedelta(minutes=5),
+            max_active=1,
+        )
+        == "created"
+    )
+    assert db.get_pairing_request("stale-req")["status"] == "expired"
+
+    # Duplicate / limit enforcement returns distinct outcomes.
+    assert (
+        db.create_pairing_request_atomic(
+            "dup-req",
+            "atomic-node-1",
+            node,
+            token_hash("dup-claim-token-0001"),
+            now,
+            now + timedelta(minutes=5),
+            max_active=5,
+        )
+        == "exists"
+    )
+    assert (
+        db.create_pairing_request_atomic(
+            "limit-req",
+            "atomic-node-2",
+            node_payload("atomic-node-2")["node"],
+            token_hash("limit-claim-token-0001"),
+            now,
+            now + timedelta(minutes=5),
+            max_active=1,
+        )
+        == "limit_reached"
+    )
+
+    # Concurrent atomic creation for a new node allows exactly one insert.
+    race_node = node_payload("atomic-race-node")["node"]
+
+    def attempt(idx: int) -> str:
+        return db.create_pairing_request_atomic(
+            f"race-{idx}",
+            "atomic-race-node",
+            race_node,
+            token_hash(f"race-claim-token-{idx:04d}"),
+            now,
+            now + timedelta(minutes=5),
+            max_active=10,
+        )
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        outcomes = list(executor.map(attempt, range(5)))
+    assert outcomes.count("created") == 1
+    assert outcomes.count("exists") == 4
+
+
+def test_legacy_iso_timestamp_formats_expire_consistently(tmp_path: Path):
+    db = Database(tmp_path / "legacy_ts.sqlite3")
+    now = datetime(2026, 12, 26, 12, 0, 0, 500000, tzinfo=timezone.utc)
+    encoded_now = encode_time(now)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00", encoded_now)
+
+    legacy_rows = [
+        ("req-whole", "node-whole", "pending", "2026-12-26T12:00:00+00:00"),
+        ("req-z", "node-z", "approved", "2026-12-26T11:59:59Z"),
+        # 17:30:00+05:30 == 12:00:00+00:00 (already expired at .500000)
+        ("req-offset", "node-offset", "pending", "2026-12-26T17:30:00+05:30"),
+        ("req-live", "node-live", "pending", "2026-12-26T17:35:00+05:30"),
+    ]
+    with sqlite3.connect(db.path) as conn:
+        for req_id, node_id, status_val, exp_str in legacy_rows:
+            conn.execute(
+                "INSERT INTO pairing_requests (request_id, node_id, node_payload, token_hash, status, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    req_id,
+                    node_id,
+                    json.dumps(node_payload(node_id)["node"]),
+                    token_hash(f"tok-{req_id}-123456"),
+                    status_val,
+                    "2026-12-26T11:50:00Z",
+                    exp_str,
+                ),
+            )
+        conn.commit()
+
+    # Before cleanup sweep, canonical active checks exclude all 3 expired legacy formats.
+    assert db.count_active_pairings(now=now) == 1
+    assert db.get_active_pairing_for_node("node-whole", now=now) is None
+    assert db.get_active_pairing_for_node("node-z", now=now) is None
+    assert db.get_active_pairing_for_node("node-offset", now=now) is None
+    assert db.get_active_pairing_for_node("node-live", now=now) is not None
+    listed_ids = [row["request_id"] for row in db.list_pairing_requests(now=now)]
+    assert listed_ids == ["req-live"]
+
+    # Cleanup sweep transitions all 3 expired rows cleanly without touching req-live.
+    assert db.cleanup_expired_pairings(now) == 3
+    for req_id in ("req-whole", "req-z", "req-offset"):
+        assert db.get_pairing_request(req_id)["status"] == "expired"
+    assert db.get_pairing_request("req-live")["status"] == "pending"
+
+
+def test_cancel_orphaned_approved_pairing_and_admin_ui_cancel_button(app):
+    pairing = pair_request(app, "android-orphan")
+    claim_token = pairing["claim_token"]
+
+    # Duplicate request must still return 409 without leaking the existing claim_token.
+    dup = request(app, "POST", "/api/v1/pair/request", json=node_payload("android-orphan"))
+    assert dup.status_code == 409
+    assert dup.json()["error"]["code"] == "pairing_request_exists"
+    assert claim_token not in dup.text
+    assert "admin console" in dup.json()["error"]["message"].lower()
+
+    # Approve without claiming (orphaned approved state).
+    assert confirm_pairing(app, pairing, approve=True).status_code == 200
+    # Re-approving an already approved request must remain 409.
+    assert confirm_pairing(app, pairing, approve=True).status_code == 409
+
+    # Admin can cancel an unclaimed approved request with approve=False.
+    cancelled = confirm_pairing(app, pairing, approve=False)
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "rejected"
+    assert claim_pairing(app, pairing).status_code == 409
+
+    # Node can now start a fresh pairing request.
+    fresh = pair_request(app, "android-orphan")
+    assert fresh["request_id"] != pairing["request_id"]
+
+    # Admin UI exposes Cancel button for approved rows awaiting worker claim.
+    admin_html = request(app, "GET", "/admin", client=("127.0.0.1", 51240))
+    assert admin_html.status_code == 200
+    assert "Awaiting worker claim" in admin_html.text
+    assert '"Cancel"' in admin_html.text
+    assert "confirmPairing(req.request_id, req.node_id, false)" in admin_html.text
+
+
+def test_list_pair_requests_skips_corrupt_node_payload(app):
+    valid = pair_request(app, "android-valid-list")
+    now = encode_time(utc_now())
+    future = encode_time(utc_now() + timedelta(minutes=5))
+    with sqlite3.connect(app.state.database.path) as conn:
+        conn.execute(
+            "INSERT INTO pairing_requests (request_id, node_id, node_payload, token_hash, status, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            ("corrupt-req", "android-corrupt", "{not-json", token_hash("corrupt-token-12345"), now, future),
+        )
+        conn.commit()
+
+    resp = request(app, "GET", "/api/v1/pair/requests", headers=admin_headers())
+    assert resp.status_code == 200, resp.text
+    ids = [item["request_id"] for item in resp.json()["requests"]]
+    assert ids == [valid["request_id"]]
+
+
+def test_database_path_resolution_handles_blank_and_relative_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from services.coordinator.config import default_database_path
+
+    monkeypatch.setenv("POCKETCOMPUTE_ADMIN_TOKEN", "x" * 24)
+    monkeypatch.setenv("POCKETCOMPUTE_DATABASE", "   ")
+    cfg_blank = CoordinatorConfig.from_environment()
+    assert cfg_blank.database_path == default_database_path()
+    assert cfg_blank.database_path.is_absolute()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POCKETCOMPUTE_DATABASE", "nested/custom.sqlite3")
+    cfg_rel = CoordinatorConfig.from_environment()
+    assert cfg_rel.database_path == (tmp_path / "nested" / "custom.sqlite3").resolve()
+    assert cfg_rel.database_path.is_absolute()
