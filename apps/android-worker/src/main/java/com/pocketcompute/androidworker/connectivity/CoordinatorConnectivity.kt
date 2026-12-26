@@ -5,6 +5,14 @@ import android.content.Context
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocketcompute.androidworker.auth.AndroidKeystoreCredentialStore
+import com.pocketcompute.androidworker.auth.AuthHttpResponse
+import com.pocketcompute.androidworker.auth.AuthorizedHttpTransport
+import com.pocketcompute.androidworker.auth.WorkerAuthCoordinator
+import com.pocketcompute.androidworker.auth.WorkerAuthState
+import com.pocketcompute.androidworker.auth.WorkerPairingClient
+import com.pocketcompute.androidworker.profile.AndroidHardwareProfiler
+import com.pocketcompute.androidworker.profile.ProtocolCapabilityMapper
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -24,6 +32,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -175,7 +184,24 @@ class UrlConnectionTransport internal constructor(
     @Volatile private var activeConnection: HttpURLConnection? = null
     private var cancellationEpoch = 0L
 
-    override suspend fun request(method: String, url: String, body: String?, connectTimeoutMillis: Int, readTimeoutMillis: Int): HttpResponse {
+    override suspend fun request(method: String, url: String, body: String?, connectTimeoutMillis: Int, readTimeoutMillis: Int): HttpResponse =
+        request(
+            method = method,
+            url = url,
+            body = body,
+            headers = emptyMap(),
+            connectTimeoutMillis = connectTimeoutMillis,
+            readTimeoutMillis = readTimeoutMillis,
+        )
+
+    suspend fun request(
+        method: String,
+        url: String,
+        body: String?,
+        headers: Map<String, String>,
+        connectTimeoutMillis: Int,
+        readTimeoutMillis: Int,
+    ): HttpResponse {
         currentCoroutineContext().ensureActive()
         val requestEpoch = synchronized(activeLock) { cancellationEpoch }
         val connection = connectionFactory(url)
@@ -197,9 +223,18 @@ class UrlConnectionTransport internal constructor(
             connection.connectTimeout = connectTimeoutMillis
             connection.readTimeout = readTimeoutMillis
             connection.setRequestProperty("Accept", "application/json")
+            var hasContentType = false
+            for ((name, value) in headers) {
+                if (name.equals("Content-Type", ignoreCase = true)) {
+                    hasContentType = true
+                }
+                connection.setRequestProperty(name, value)
+            }
             if (body != null) {
                 connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
+                if (!hasContentType) {
+                    connection.setRequestProperty("Content-Type", "application/json")
+                }
                 connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val status = connection.responseCode
@@ -214,6 +249,18 @@ class UrlConnectionTransport internal constructor(
             }
             HttpCancellationDispatcher.safelyDisconnect(connection)
         }
+    }
+
+    fun asAuthorizedTransport(): AuthorizedHttpTransport = AuthorizedHttpTransport { method, url, body, headers, connectTimeoutMillis, readTimeoutMillis ->
+        val response = request(
+            method = method,
+            url = url,
+            body = body,
+            headers = headers,
+            connectTimeoutMillis = connectTimeoutMillis,
+            readTimeoutMillis = readTimeoutMillis,
+        )
+        AuthHttpResponse(statusCode = response.statusCode, body = response.body)
     }
 
     override fun cancel() {
@@ -767,13 +814,44 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     val error = MutableStateFlow<String?>(null)
     val monitoringEnabled = MutableStateFlow(true)
     @Volatile private var cleared = false
+    private val authJobLock = Any()
+    private val activeAuthJobs = mutableSetOf<Job>()
+    private var authDisconnectNotified = false
+    private val endpoint = CoordinatorEndpointPreferences.load(application)
+    private val credentialStore = AndroidKeystoreCredentialStore(application)
+    private val identity = AndroidWorkerIdentity.from(application, credentialStore.getOrCreateNodeId())
+    private val authTransport = UrlConnectionTransport()
+    private val authCoordinator = WorkerAuthCoordinator(
+        store = credentialStore,
+        client = WorkerPairingClient(endpoint.url(""), authTransport.asAuthorizedTransport()),
+        displayName = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Worker",
+        agentVersion = identity.appVersion,
+        capabilityProfileProvider = { buildCapabilityProfileJson(application) },
+    )
+
+    val authState: StateFlow<WorkerAuthState> = authCoordinator.state
+    val authMessage: StateFlow<String?> = authCoordinator.message
+    val workerNodeId: StateFlow<String> = authCoordinator.nodeId
+    val sessionExpiresAt: StateFlow<String?> = authCoordinator.sessionExpiresAt
+
     private val client = CoordinatorConnectivityClient(
-        endpoint = CoordinatorEndpointPreferences.load(application),
-        identity = AndroidWorkerIdentity.from(application),
-        onStateChanged = {
+        endpoint = endpoint,
+        identity = identity,
+        onStateChanged = { next ->
             if (!cleared) {
-                state.value = it
-                if (it == ConnectivityState.CONNECTED) error.value = null
+                val previous = state.value
+                state.value = next
+                if (next == ConnectivityState.CONNECTED) {
+                    error.value = null
+                    if (previous != ConnectivityState.CONNECTED && monitoringEnabled.value) {
+                        synchronized(authJobLock) { authDisconnectNotified = false }
+                        launchAuthWork(requireConnected = true) { authCoordinator.syncWithCoordinator() }
+                    }
+                } else if (previous == ConnectivityState.CONNECTED &&
+                    (next == ConnectivityState.DISCONNECTED || next == ConnectivityState.FAILED)
+                ) {
+                    notifyAuthDisconnected()
+                }
             }
         },
     )
@@ -789,15 +867,24 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         scope = viewModelScope,
         onDispose = {
             cleared = true
+            cancelAuthWork()
+            authTransport.close()
             client.close()
         },
     )
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            authCoordinator.initialize()
+        }
+    }
 
     fun onForeground() {
         controller.onForeground()
     }
 
     fun onBackground() {
+        notifyAuthDisconnected()
         controller.onBackground()
     }
 
@@ -806,24 +893,113 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     }
 
     fun disconnect() {
+        notifyAuthDisconnected()
         controller.disconnect()
+    }
+
+    fun requestPairing() {
+        launchAuthWork(requireConnected = true) { authCoordinator.requestPairing() }
+    }
+
+    fun checkPairingStatus() {
+        launchAuthWork(requireConnected = true) { authCoordinator.syncWithCoordinator() }
+    }
+
+    fun renewSession() {
+        launchAuthWork(requireConnected = true) { authCoordinator.renewSessionNow() }
+    }
+
+    fun clearLocalPairing() {
+        launchAuthWork(requireConnected = false) { authCoordinator.clearLocalPairing() }
+    }
+
+    private fun launchAuthWork(requireConnected: Boolean, action: suspend () -> Unit) {
+        synchronized(authJobLock) {
+            if (cleared) return
+            if (requireConnected && (state.value != ConnectivityState.CONNECTED || !monitoringEnabled.value)) return
+            val job = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    action()
+                } catch (error: CancellationException) {
+                    throw error
+                }
+            }
+            if (!job.isCompleted) {
+                activeAuthJobs += job
+                job.invokeOnCompletion {
+                    synchronized(authJobLock) { activeAuthJobs.remove(job) }
+                }
+            }
+        }
+    }
+
+    private fun notifyAuthDisconnected() {
+        val jobsToCancel: List<Job>
+        synchronized(authJobLock) {
+            if (cleared || authDisconnectNotified) return
+            authDisconnectNotified = true
+            jobsToCancel = activeAuthJobs.toList()
+            activeAuthJobs.clear()
+            val disconnectJob = viewModelScope.launch(Dispatchers.IO) {
+                authCoordinator.onTransportDisconnected()
+            }
+            if (!disconnectJob.isCompleted) {
+                activeAuthJobs += disconnectJob
+                disconnectJob.invokeOnCompletion {
+                    synchronized(authJobLock) { activeAuthJobs.remove(disconnectJob) }
+                }
+            }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        authTransport.cancel()
+    }
+
+    private fun cancelAuthWork() {
+        val jobsToCancel: List<Job>
+        synchronized(authJobLock) {
+            jobsToCancel = activeAuthJobs.toList()
+            activeAuthJobs.clear()
+        }
+        jobsToCancel.forEach { it.cancel() }
+        authTransport.cancel()
+    }
+
+    private fun buildCapabilityProfileJson(context: Context): JSONObject? {
+        return try {
+            val profile = AndroidHardwareProfiler(context).profile()
+            val fields = ProtocolCapabilityMapper.toSharedProtocolFields(profile)
+            JSONObject().apply {
+                for ((key, value) in fields) {
+                    when (value) {
+                        null -> Unit
+                        is List<*> -> put(key, JSONArray(value))
+                        else -> put(key, value)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun onCleared() {
         cleared = true
+        cancelAuthWork()
         controller.dispose()
         super.onCleared()
     }
 }
 
 object AndroidWorkerIdentity {
-    fun from(context: Context): WorkerIdentity {
+    fun from(context: Context, stableNodeId: String? = null): WorkerIdentity {
         val packageInfo = if (android.os.Build.VERSION.SDK_INT >= 33) {
             context.packageManager.getPackageInfo(context.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
         } else {
             @Suppress("DEPRECATION") context.packageManager.getPackageInfo(context.packageName, 0)
         }
-        val deviceId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "unavailable"
+        val deviceId = stableNodeId?.takeIf { it.isNotBlank() }
+            ?: Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            ?: "unavailable"
         return WorkerIdentity(context.packageName, packageInfo.versionName ?: "unknown", deviceId)
     }
 }

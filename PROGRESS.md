@@ -2,12 +2,13 @@
 
 ## Current status
 
-Milestone 1 backend and shared-protocol foundation implemented and verified.
-The Android worker foundation, capability profiler, and Stage 1 USB/ADB
-connectivity foundation are implemented and verified by automated tests and
-builds. Pairing approval, full authentication, task execution, scheduling, and
-bulk transfer remain future milestones. Windows desktop application code
-remains future work.
+Milestone 1 backend and shared-protocol foundation, Milestone 2 Stage 1
+USB/ADB connectivity, and Milestone 2 Stage 2 pairing & authentication
+(coordinator endpoints, loopback `/admin` console, rate limiting, and Android
+Keystore-backed pairing/session client & UI) are implemented. Physical-device
+Stage 2 verification remains pending. Task execution, scheduling, bulk
+transfer, LAN TLS, and the Windows Tauri desktop application remain future
+work.
 
 ## Repository state verified on 2026-12-17
 
@@ -211,3 +212,61 @@ remains future work.
   binary transfer.
 - Physical-device reverse-forwarding was not re-verified in this run because no
   device was attached; automated tests use mocked ADB subprocesses.
+
+## Milestone 2 Stage 2 — Pairing and authentication
+
+- **Shared protocol (`shared/protocol/models.py`):** Extended
+  `PairRequestCreate` with optional `capability_profile` and `NodeSummary` with
+  `connected` / `session_active` defaults. Added `PairStatusRequest`,
+  `PairStatusResponse`, `PendingPairingSummary` (never includes `claim_token`
+  or `token_hash`), `PairingListResponse`, `SessionStatusResponse`, and
+  `SessionRenewResponse`.
+- **Coordinator persistence & config (`services/coordinator/db.py`,
+  `config.py`, `security.py`):** Added safe `PRAGMA table_info` schema
+  migrations for `pairing_requests.capability_json` and
+  `sessions.revoked_reason` (`'expired'`, `'revoked'`, `'renewed'`,
+  `'repaired'`), atomic `renew_session(...)`, `list_pairing_requests(...)`,
+  `has_active_session(...)`, capability profile persistence inside
+  `approve_pairing(...)`, thread-safe bounded `PairingRateLimiter`, and
+  rate-limit configuration via `POCKETCOMPUTE_PAIR_REQUEST_LIMIT`,
+  `POCKETCOMPUTE_PAIR_POLL_LIMIT`, and `POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS`.
+- **Coordinator API & local admin console (`services/coordinator/app.py`,
+  `admin_ui.py`):** Added rate-limited `POST /api/v1/pair/status` (requires
+  constant-time `claim_token` verification before disclosing state),
+  admin-protected `GET /api/v1/pair/requests`, bearer-authenticated
+  `GET /api/v1/sessions/me` and atomic `POST /api/v1/sessions/renew`, and
+  distinct `401` error codes (`invalid_authentication`, `session_expired`,
+  `session_revoked`, `access_revoked`). Added loopback-only `GET /admin`
+  management console with per-request CSP nonce, `X-Content-Type-Options:
+  nosniff`, `Cache-Control: no-store`, in-memory `X-Coordinator-Token` input,
+  and strict `textContent` rendering (no `innerHTML` with API data). USB
+  loopback HTTP has no TLS; ADB is not application trust.
+- **Android pairing/auth layer (`apps/android-worker/.../auth/`):** Added
+  `AndroidKeystoreCredentialStore` (AES/GCM/NoPadding 256-bit Keystore key,
+  random `node_id` without MAC/IMEI/`ANDROID_ID`, immediate deletion of
+  `claim_token` upon claim), `WorkerPairingClient` (loopback-only enforcement,
+  64 KiB body cap, strict JSON validation, redacted error/model `toString()`),
+  and mutex-serialized `WorkerAuthCoordinator` (auto-renewal within 5 min,
+  one-time profile upload per session, token preservation on transient errors
+  and manual Disconnect, `CancellationException` propagation).
+- **Android integration (`CoordinatorConnectivity.kt`, `MainActivity.kt`):**
+  Added header-capable transport adapter and wired `WorkerAuthCoordinator` into
+  `CoordinatorConnectivityViewModel` while preserving Stage 1 manual
+  Connect/Disconnect and lifecycle-generation guarantees. Added the
+  **Application Trust & Auth** UI section with contextual Request Pairing,
+  Check Status, Renew Session, and Clear Pairing controls and an explicit
+  loopback-HTTP (no TLS) notice.
+- **Tests & verification (2026-12-26):** Added Stage 2 coordinator/security
+  tests (`tests/test_stage2_auth.py`) and Android JVM unit tests
+  (`WorkerAuthTest.kt`). Verified sequentially:
+  - Python 3.15.2 `.\.venv\Scripts\python.exe -m pytest -v` — **113 passed, 1
+    warning** (pre-existing `StarletteDeprecationWarning` for `httpx`/`httpx2`).
+  - `compileall -q shared services tests`, `pip check`, and `git diff --check`
+    — passed.
+  - Android `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug` —
+    `BUILD SUCCESSFUL`; **57 passed, 0 failed, 0 errors, 0 skipped**
+    (`WorkerAuthTest`: 14, `CoordinatorConnectivityTest`: 39,
+    `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+- **Remaining / pending:** Physical-device Stage 2 pairing & auth verification
+  is still pending. Task execution, scheduling, bulk transfer, Tauri desktop
+  UI, LAN TLS/certificate pinning, and GPU compute remain unimplemented.

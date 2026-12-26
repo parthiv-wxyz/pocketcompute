@@ -57,6 +57,37 @@ class CapabilityProfile(ProtocolModel):
 
 class PairRequestCreate(ProtocolModel):
     node: NodeIdentity
+    capability_profile: CapabilityProfile | None = None
+
+
+class PairStatusRequest(ProtocolModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    node_id: str = Field(min_length=1, max_length=128)
+    claim_token: str = Field(min_length=20, max_length=256)
+
+
+class PairStatusResponse(ProtocolModel):
+    request_id: str
+    node_id: str
+    status: PairingStatus
+    expires_at: datetime
+
+
+class PendingPairingSummary(ProtocolModel):
+    request_id: str
+    node_id: str
+    display_name: str
+    role: NodeRole
+    agent_version: str
+    protocol_version: SemVer
+    status: PairingStatus
+    created_at: datetime
+    expires_at: datetime
+    capability_profile: CapabilityProfile | None = None
+
+
+class PairingListResponse(ProtocolModel):
+    requests: list[PendingPairingSummary]
 
 
 class PairRequestResponse(ProtocolModel):
@@ -84,6 +115,21 @@ class SessionInfo(ProtocolModel):
     expires_at: datetime
 
 
+class SessionStatusResponse(ProtocolModel):
+    session_id: str
+    node_id: str
+    expires_at: datetime
+    status: Literal["authenticated"] = "authenticated"
+    protocol_version: SemVer = PROTOCOL_VERSION
+
+
+class SessionRenewResponse(ProtocolModel):
+    node_id: str
+    status: Literal["renewed"] = "renewed"
+    session: SessionInfo
+    access_token: str
+
+
 class PairConfirmResponse(ProtocolModel):
     request_id: str
     node_id: str
@@ -109,6 +155,8 @@ class NodeSummary(ProtocolModel):
     created_at: datetime
     last_seen_at: datetime | None = None
     profile_updated_at: datetime | None = None
+    connected: bool = False
+    session_active: bool = False
 
 
 class NodeProfileResponse(ProtocolModel):

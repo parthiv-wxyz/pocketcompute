@@ -66,9 +66,9 @@ documented wrapper build works when either the environment variables are set or
 the local file supplies `sdk.dir`.
 
 The initial Android architecture is CPU-only. OpenGL ES renderer metadata is not
-GPU compute support. No GPU compute dependency or backend is included. Pairing,
-full authentication, task execution, scheduling, and transfer remain future
-work.
+GPU compute support. No GPU compute dependency or backend is included. Stage 2
+adds Keystore-backed pairing and session authentication; task execution,
+scheduling, transfer, and LAN TLS remain future work.
 
 ## USB / ADB connectivity foundation
 
@@ -127,9 +127,47 @@ The Android app then checks `/health` and `/api/v1/handshake`, and posts its
 basic app/device identity to the loopback-only connectivity announcement. The
 endpoint is intentionally unauthenticated only for this local development
 validation. ADB authorization is not worker pairing or application trust; do
-not expose the coordinator on a LAN for this endpoint. Production LAN
-transport requires TLS and certificate-fingerprint enrollment before it is
-enabled.
+not expose the coordinator on a LAN for this endpoint. Production LAN transport requires TLS and certificate-fingerprint enrollment
+before it is enabled.
+
+## Stage 2 local admin UI and pairing walkthrough
+
+With the coordinator running on loopback (`127.0.0.1:8000`) and
+`POCKETCOMPUTE_ADMIN_TOKEN` (or `POCKETCOMPUTE_ADMIN_TOKEN_FILE`) configured:
+
+1. Open `http://127.0.0.1:8000/admin` in a local browser (loopback-only; non-loopback
+   clients receive HTTP `403 admin_ui_requires_loopback`).
+2. Enter your coordinator admin token into the password field (held in page JS
+   memory only — never stored in `localStorage`, `sessionStorage`, URLs, or
+   cookies).
+3. On the Android worker (connected via ADB reverse forwarding), tap
+   **Request Pairing**. The device submits its identity and optional CPU-only
+   capability profile to `POST /api/v1/pair/request` and enters
+   `PAIRING_PENDING`.
+4. Refresh the `/admin` console to inspect the pending request (no
+   `claim_token` or `token_hash` is ever exposed) and click **Approve** or
+   **Reject** (`POST /api/v1/pair/confirm`).
+5. On Android, tap **Check Status** (or wait for reconnect sync). On approval,
+   the worker calls `POST /api/v1/pair/claim`, deletes its one-time
+   `claim_token`, persists the session token in Android Keystore, uploads its
+   profile, and transitions to `AUTHENTICATED`.
+6. Use **Renew Session** on Android (`POST /api/v1/sessions/renew`) to rotate
+   the token atomically, or **Revoke Access** / **Unpair** in `/admin` to
+   invalidate the worker immediately.
+
+> **Security note:** USB loopback HTTP has **no TLS**. ADB authorization and
+> reverse forwarding do not establish application trust.
+
+Optional pairing rate-limit environment variables (all must be positive; the
+window must be finite):
+
+- `POCKETCOMPUTE_PAIR_REQUEST_LIMIT` (default `20`): max `POST /api/v1/pair/request`
+  calls per client IP and per `node_id` within the window.
+- `POCKETCOMPUTE_PAIR_POLL_LIMIT` (default `60`): max `POST /api/v1/pair/status`
+  and `POST /api/v1/pair/claim` calls per client IP and per `node_id` within
+  the window.
+- `POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS` (default `60.0`): sliding-window
+  duration in seconds.
 
 ## Verification recorded 2026-12-16
 
@@ -164,8 +202,17 @@ binary-only `torch` install (exit code `0`). `python -m pip check` passed with
 checks passed. Note: `starlette.testclient` logs a deprecation warning when
 using `httpx` instead of `httpx2`.
 
-Milestone 1 and Stage 1 currently have 97 Python tests and 43 Android JVM tests. The full verification suites pass.
-under Python 3.15.2.
+Milestone 1 and Stage 1 were previously verified with 97 Python tests and 43
+Android JVM tests. Stage 2 adds pairing, authentication, rate-limiting, admin
+UI, and Android auth tests, verified as:
+
+- Python 3.15.2 `pytest -v`: **113 passed, 1 warning** (pre-existing
+  `StarletteDeprecationWarning` for `httpx`/`httpx2`).
+- `compileall`, `pip check`, and `git diff --check`: passed.
+- Android JVM `testDebugUnitTest`: **57 passed, 0 failed, 0 errors, 0 skipped**
+  (`WorkerAuthTest`: 14, `CoordinatorConnectivityTest`: 39,
+  `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+- Android `:app:assembleDebug`: `BUILD SUCCESSFUL`.
 HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
 `TestClient` emits a deprecation warning with the installed httpx stack. The
 WebSocket tests necessarily use `TestClient` and currently produce that single

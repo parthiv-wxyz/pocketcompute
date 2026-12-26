@@ -13,8 +13,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -27,6 +30,7 @@ import androidx.activity.viewModels
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.pocketcompute.androidworker.auth.WorkerAuthState
 import com.pocketcompute.androidworker.connectivity.ConnectivityState
 import com.pocketcompute.androidworker.connectivity.CoordinatorConnectivityViewModel
 import com.pocketcompute.androidworker.profile.AndroidCapabilityProfile
@@ -59,11 +63,18 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
     val connectionState by connectivityViewModel.state.collectAsState()
     val connectionError by connectivityViewModel.error.collectAsState()
     val monitoringEnabled by connectivityViewModel.monitoringEnabled.collectAsState()
+    val authState by connectivityViewModel.authState.collectAsState()
+    val authMessage by connectivityViewModel.authMessage.collectAsState()
+    val workerNodeId by connectivityViewModel.workerNodeId.collectAsState()
+    val sessionExpiresAt by connectivityViewModel.sessionExpiresAt.collectAsState()
     val statusSuffix = if (connectionState == ConnectivityState.DISCONNECTED && !monitoringEnabled) " (paused)" else ""
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(
-                modifier = Modifier.fillMaxSize().padding(20.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
                 horizontalAlignment = Alignment.Start,
                 verticalArrangement = Arrangement.Top,
             ) {
@@ -92,6 +103,22 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
                     onDisconnect = connectivityViewModel::disconnect,
                 )
                 Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
+                AuthTrustSection(
+                    authState = authState,
+                    workerNodeId = workerNodeId,
+                    sessionExpiresAt = sessionExpiresAt,
+                    authMessage = authMessage,
+                    isConnected = connectionState == ConnectivityState.CONNECTED,
+                    onRequestPairing = connectivityViewModel::requestPairing,
+                    onCheckStatus = connectivityViewModel::checkPairingStatus,
+                    onRenewSession = connectivityViewModel::renewSession,
+                    onClearPairing = connectivityViewModel::clearLocalPairing,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
                 ProfileRow("Android", "${profile.osVersion} (API ${profile.apiLevel})")
                 ProfileRow("CPU architecture", profile.cpuArchitecture ?: "Unavailable")
                 ProfileRow("Logical processors", profile.logicalCores?.toString() ?: "Unavailable")
@@ -150,6 +177,73 @@ private fun ConnectionControls(
             }
         }
     }
+}
+
+@Composable
+private fun AuthTrustSection(
+    authState: WorkerAuthState,
+    workerNodeId: String,
+    sessionExpiresAt: String?,
+    authMessage: String?,
+    isConnected: Boolean,
+    onRequestPairing: () -> Unit,
+    onCheckStatus: () -> Unit,
+    onRenewSession: () -> Unit,
+    onClearPairing: () -> Unit,
+) {
+    Text(text = "Application Trust & Auth", style = MaterialTheme.typography.titleMedium)
+    Spacer(modifier = Modifier.height(4.dp))
+    ProfileRow("Auth state", authState.name)
+    ProfileRow("Worker ID", workerNodeId.take(16))
+    if (authState == WorkerAuthState.AUTHENTICATED && sessionExpiresAt != null) {
+        ProfileRow("Session expires", sessionExpiresAt)
+    }
+    if (authMessage != null) {
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(text = authMessage, style = MaterialTheme.typography.bodySmall)
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        when (authState) {
+            WorkerAuthState.UNPAIRED,
+            WorkerAuthState.PAIRING_REJECTED,
+            WorkerAuthState.SESSION_EXPIRED,
+            WorkerAuthState.ACCESS_REVOKED,
+            -> {
+                Button(onClick = onRequestPairing, enabled = isConnected) {
+                    Text(text = "Request Pairing")
+                }
+            }
+            WorkerAuthState.PAIRING_PENDING -> {
+                Button(onClick = onCheckStatus, enabled = isConnected) {
+                    Text(text = "Check Status")
+                }
+            }
+            WorkerAuthState.AUTHENTICATED -> {
+                Button(onClick = onRenewSession, enabled = isConnected) {
+                    Text(text = "Renew Session")
+                }
+            }
+            WorkerAuthState.PAIRED,
+            WorkerAuthState.AUTHENTICATING,
+            -> Unit
+        }
+        if (authState == WorkerAuthState.PAIRING_PENDING ||
+            authState == WorkerAuthState.PAIRED ||
+            authState == WorkerAuthState.AUTHENTICATED ||
+            authState == WorkerAuthState.SESSION_EXPIRED ||
+            authState == WorkerAuthState.ACCESS_REVOKED
+        ) {
+            OutlinedButton(onClick = onClearPairing) {
+                Text(text = "Clear Pairing")
+            }
+        }
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = "USB loopback HTTP (no TLS). Application trust requires explicit approval on the Windows coordinator.",
+        style = MaterialTheme.typography.bodySmall,
+    )
 }
 
 @Composable

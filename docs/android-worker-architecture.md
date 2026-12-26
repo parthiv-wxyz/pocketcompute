@@ -4,9 +4,9 @@
 
 Milestone 2 preparation establishes a minimal native Kotlin/Jetpack Compose
 application in `apps/android-worker`. Stage 1 adds development-only USB/ADB
-connectivity validation, but does not implement pairing, worker
-authentication, WebSocket communication, task execution, scheduling, transfer,
-or result aggregation.
+connectivity validation, and Stage 2 adds Keystore-backed pairing and session
+authentication. WebSocket communication, task execution, scheduling, transfer,
+and result aggregation remain future milestones.
 
 ## CPU-first execution policy
 
@@ -112,3 +112,44 @@ For a physical-device test, enable USB debugging, accept the RSA authorization
 prompt, verify `adb devices -l` reports `device`, establish the reverse rule,
 start the coordinator on loopback, and launch the worker. Unauthorized,
 offline, absent, or disconnected devices are reported as transport failures.
+
+## Stage 2 pairing and authentication architecture
+
+Stage 2 separates application trust from USB transport under
+`com.pocketcompute.androidworker.auth`:
+
+- **`WorkerCredentialStore.kt`:** Defines `WorkerAuthState`,
+  `WorkerCredentials` (redacted `toString()`), `CredentialStore`,
+  `InMemoryCredentialStore`, and `AndroidKeystoreCredentialStore` (256-bit
+  `AES/GCM/NoPadding` key in `AndroidKeyStore`, random 12-byte IV stored in
+  `MODE_PRIVATE` SharedPreferences). Generates a persistent `SecureRandom`
+  `node_id` (`android-<32 hex>`) and never uses MAC, IMEI, or `ANDROID_ID` as
+  a trust identity.
+- **`WorkerPairingClient.kt`:** Implements the 7 Stage 2 worker endpoints
+  (`pair/request`, `pair/status`, `pair/claim`, `sessions/me`,
+  `sessions/renew`, `nodes/{nodeId}/profile`, `nodes/{nodeId}/heartbeat`) over
+  `AuthorizedHttpTransport`. Enforces loopback-only HTTP URLs (no TLS in this
+  USB development transport), validates path segments, caps response bodies at
+  64 KiB, strictly parses `org.json.JSONObject`, redacts secrets from errors
+  and `toString()`, and propagates `CancellationException`.
+- **`WorkerAuthCoordinator.kt`:** `Mutex`-serialized state machine exposing
+  `StateFlow`s (`state`, `message`, `nodeId`, `sessionExpiresAt`) across
+  `UNPAIRED`, `PAIRING_PENDING`, `PAIRING_REJECTED`, `PAIRED`,
+  `AUTHENTICATING`, `AUTHENTICATED`, `SESSION_EXPIRED`, and `ACCESS_REVOKED`.
+  Deletes `claim_token` immediately after claim, uploads the CPU-only
+  capability profile once per session, auto-renews sessions within 5 minutes
+  of expiry, distinguishes `SESSION_EXPIRED` vs `ACCESS_REVOKED`, and preserves
+  stored tokens and `node_id` across transient errors and manual Disconnect.
+- **Connectivity & UI integration (`CoordinatorConnectivity.kt`,
+  `MainActivity.kt`):** `UrlConnectionTransport` supports custom headers via a
+  backward-compatible adapter (`asAuthorizedTransport()`).
+  `CoordinatorConnectivityViewModel` keeps `ConnectivityState` and
+  `monitoringEnabled` as the single source of truth for transport and manual
+  Connect/Disconnect controls: on `CONNECTED`, it launches auth sync on
+  `Dispatchers.IO`; on `disconnect()` or `onBackground()`, it cancels the
+  in-flight auth job and notifies `onTransportDisconnected()` without clearing
+  persisted credentials. `MainActivity` adds an **Application Trust & Auth**
+  section with contextual `Request Pairing`, `Check Status`, `Renew Session`,
+  and `Clear Pairing` buttons plus an explicit no-TLS loopback notice.
+
+Physical-device verification of the Stage 2 pairing flow remains pending.

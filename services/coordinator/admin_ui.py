@@ -1,0 +1,730 @@
+"""Self-contained local admin console HTML and CSP for PocketCompute Stage 2."""
+
+from __future__ import annotations
+
+import html
+import re
+
+_NONCE_PATTERN = re.compile(r"^[A-Za-z0-9._+/=-]+$")
+
+
+def _validate_nonce(nonce: str) -> str:
+    if not nonce or not _NONCE_PATTERN.fullmatch(nonce):
+        raise ValueError("CSP nonce must be a non-empty base64/URL-safe token")
+    return nonce
+
+
+def admin_csp(nonce: str) -> str:
+    """Return the strict Content-Security-Policy header value for /admin."""
+    safe_nonce = _validate_nonce(nonce)
+    return (
+        f"default-src 'none'; "
+        f"script-src 'nonce-{safe_nonce}'; "
+        f"style-src 'unsafe-inline'; "
+        f"connect-src 'self'; "
+        f"base-uri 'none'; "
+        f"form-action 'none'; "
+        f"frame-ancestors 'none'"
+    )
+
+
+def render_admin_html(nonce: str) -> str:
+    """Render the self-contained admin console page with a per-request CSP nonce."""
+    safe_nonce = html.escape(_validate_nonce(nonce), quote=True)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PocketCompute Coordinator Admin</title>
+  <style>
+    :root {{
+      color-scheme: light dark;
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --border: #d5dce4;
+      --text: #182230;
+      --muted: #526071;
+      --accent: #0b5fff;
+      --accent-hover: #0849c7;
+      --danger: #b42318;
+      --danger-bg: #fef3f2;
+      --warn-bg: #fff8e6;
+      --warn-border: #e5b84b;
+      --warn-text: #5f4200;
+      --ok-bg: #ecfdf3;
+      --ok-text: #067647;
+      --chip-bg: #eef2f6;
+      --chip-text: #344054;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0e141b;
+        --surface: #161f29;
+        --border: #2a3644;
+        --text: #eef2f6;
+        --muted: #98a6b8;
+        --accent: #4c8dff;
+        --accent-hover: #3576eb;
+        --danger: #f97066;
+        --danger-bg: #321818;
+        --warn-bg: #2e2610;
+        --warn-border: #8c6a1f;
+        --warn-text: #f7d98c;
+        --ok-bg: #11291e;
+        --ok-text: #6ce9a6;
+        --chip-bg: #233040;
+        --chip-text: #d0d8e2;
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }}
+    main {{
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px;
+    }}
+    header {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }}
+    h1 {{
+      font-size: 1.4rem;
+      margin: 0;
+    }}
+    h2 {{
+      font-size: 1.08rem;
+      margin: 0 0 12px 0;
+    }}
+    .subtitle {{
+      font-size: 0.88rem;
+      color: var(--muted);
+    }}
+    .banner {{
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      font-size: 0.92rem;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }}
+    .auth-row {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }}
+    label {{
+      font-weight: 600;
+      font-size: 0.9rem;
+    }}
+    input[type="password"] {{
+      flex: 1 1 280px;
+      min-width: 200px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.9rem;
+    }}
+    button {{
+      padding: 8px 13px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    button:hover:not(:disabled) {{
+      border-color: var(--muted);
+    }}
+    button:disabled {{
+      opacity: 0.55;
+      cursor: not-allowed;
+    }}
+    button.primary {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }}
+    button.primary:hover:not(:disabled) {{
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }}
+    button.danger {{
+      color: var(--danger);
+      border-color: var(--danger);
+      background: transparent;
+    }}
+    button.danger:hover:not(:disabled) {{
+      background: var(--danger-bg);
+    }}
+    .status-bar {{
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+      font-size: 0.9rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }}
+    .status-bar.error {{
+      background: var(--danger-bg);
+      color: var(--danger);
+      border-color: var(--danger);
+    }}
+    .status-bar.ok {{
+      background: var(--ok-bg);
+      color: var(--ok-text);
+      border-color: var(--ok-text);
+    }}
+    .hidden {{
+      display: none;
+    }}
+    .section-header {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }}
+    .section-header h2 {{
+      margin: 0;
+    }}
+    .table-wrap {{
+      overflow-x: auto;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.87rem;
+    }}
+    th, td {{
+      text-align: left;
+      vertical-align: top;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+    }}
+    th {{
+      color: var(--muted);
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    tr:last-child td {{
+      border-bottom: none;
+    }}
+    .mono {{
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.82rem;
+      word-break: break-all;
+    }}
+    .chip {{
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--chip-bg);
+      color: var(--chip-text);
+      white-space: nowrap;
+    }}
+    .chip.ok {{
+      background: var(--ok-bg);
+      color: var(--ok-text);
+    }}
+    .chip.warn {{
+      background: var(--warn-bg);
+      color: var(--warn-text);
+    }}
+    .chip.danger {{
+      background: var(--danger-bg);
+      color: var(--danger);
+    }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }}
+    .cap-line {{
+      color: var(--muted);
+      font-size: 0.81rem;
+      margin-top: 2px;
+    }}
+    .empty {{
+      color: var(--muted);
+      font-size: 0.9rem;
+      padding: 8px 0;
+    }}
+    .note {{
+      margin: 8px 0 0 0;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>PocketCompute Coordinator Admin</h1>
+        <div class="subtitle">Local pairing approval and device access management</div>
+      </div>
+      <div class="subtitle">Loopback-only console</div>
+    </header>
+
+    <div class="banner" role="note">
+      Local loopback USB development transport (no TLS). Approval establishes PocketCompute application trust.
+    </div>
+
+    <section class="card" aria-label="Coordinator authentication">
+      <div class="auth-row">
+        <label for="admin-token">X-Coordinator-Token</label>
+        <input
+          id="admin-token"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Enter coordinator token (kept in memory only)"
+        />
+        <button id="connect-btn" class="primary" type="button">Connect</button>
+        <button id="refresh-btn" type="button" disabled>Refresh</button>
+        <button id="clear-btn" type="button" disabled>Clear</button>
+      </div>
+      <p class="note">
+        The coordinator token is held only in page memory and is cleared when you close or reload this tab.
+      </p>
+    </section>
+
+    <div id="status-bar" class="status-bar hidden" role="status" aria-live="polite"></div>
+
+    <section class="card" aria-label="Pending pairing requests">
+      <div class="section-header">
+        <h2>Pending Pairing Requests</h2>
+        <span id="pairing-count" class="chip">0</span>
+      </div>
+      <div id="pairings-container" class="empty">Enter the coordinator token and click Connect.</div>
+    </section>
+
+    <section class="card" aria-label="Paired devices">
+      <div class="section-header">
+        <h2>Paired Devices</h2>
+        <span id="nodes-count" class="chip">0</span>
+      </div>
+      <div id="nodes-container" class="empty">Enter the coordinator token and click Connect.</div>
+    </section>
+  </main>
+
+  <script nonce="{safe_nonce}">
+    (function () {{
+      "use strict";
+
+      let activeToken = "";
+      let busy = false;
+
+      const tokenInput = document.getElementById("admin-token");
+      const connectBtn = document.getElementById("connect-btn");
+      const refreshBtn = document.getElementById("refresh-btn");
+      const clearBtn = document.getElementById("clear-btn");
+      const statusBar = document.getElementById("status-bar");
+      const pairingsContainer = document.getElementById("pairings-container");
+      const nodesContainer = document.getElementById("nodes-container");
+      const pairingCount = document.getElementById("pairing-count");
+      const nodesCount = document.getElementById("nodes-count");
+
+      function setStatus(message, kind) {{
+        if (!message) {{
+          statusBar.textContent = "";
+          statusBar.className = "status-bar hidden";
+          return;
+        }}
+        statusBar.textContent = message;
+        statusBar.className = "status-bar" + (kind ? " " + kind : "");
+      }}
+
+      function clearChildren(node) {{
+        node.replaceChildren();
+      }}
+
+      function makeEl(tag, className, text) {{
+        const el = document.createElement(tag);
+        if (className) {{
+          el.className = className;
+        }}
+        if (text !== undefined && text !== null) {{
+          el.textContent = String(text);
+        }}
+        return el;
+      }}
+
+      function formatBytes(value) {{
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {{
+          return null;
+        }}
+        const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let num = value;
+        let idx = 0;
+        while (num >= 1024 && idx < units.length - 1) {{
+          num /= 1024;
+          idx += 1;
+        }}
+        return num.toFixed(idx === 0 ? 0 : 1) + " " + units[idx];
+      }}
+
+      function formatTimestamp(value) {{
+        if (!value) {{
+          return "never";
+        }}
+        const parsed = new Date(value);
+        if (Number.isNaN(parsed.getTime())) {{
+          return String(value);
+        }}
+        return parsed.toISOString();
+      }}
+
+      function setBusy(state) {{
+        busy = state;
+        const hasToken = activeToken.length > 0;
+        connectBtn.disabled = state;
+        refreshBtn.disabled = state || !hasToken;
+        clearBtn.disabled = state || !hasToken;
+      }}
+
+      async function apiFetch(path, options) {{
+        if (!activeToken) {{
+          throw new Error("Coordinator token is required.");
+        }}
+        const headers = Object.assign(
+          {{ "X-Coordinator-Token": activeToken }},
+          options && options.headers ? options.headers : {{}}
+        );
+        const init = Object.assign({{}}, options, {{
+          headers: headers,
+          cache: "no-store",
+          credentials: "same-origin"
+        }});
+        const response = await fetch(path, init);
+        let payload = null;
+        const contentType = response.headers.get("content-type") || "";
+        if (contentType.includes("application/json")) {{
+          try {{
+            payload = await response.json();
+          }} catch (_err) {{
+            payload = null;
+          }}
+        }}
+        if (!response.ok) {{
+          const apiErr = payload && payload.error ? payload.error : null;
+          const code = apiErr && apiErr.code ? apiErr.code : "http_" + response.status;
+          const msg = apiErr && apiErr.message ? apiErr.message : "Request failed";
+          throw new Error(msg + " (" + code + ", HTTP " + response.status + ")");
+        }}
+        return payload;
+      }}
+
+      function buildCapabilityCell(profile) {{
+        const td = document.createElement("td");
+        if (!profile || typeof profile !== "object") {{
+          td.appendChild(makeEl("span", "cap-line", "Not provided"));
+          return td;
+        }}
+        const osParts = [profile.os_name, profile.os_version].filter(Boolean);
+        if (osParts.length > 0) {{
+          td.appendChild(makeEl("div", "cap-line", "OS: " + osParts.join(" ")));
+        }}
+        const cpuBits = [];
+        if (profile.cpu_architecture) cpuBits.push(profile.cpu_architecture);
+        if (profile.logical_cores) cpuBits.push(profile.logical_cores + " logical cores");
+        if (profile.physical_cores) cpuBits.push(profile.physical_cores + " physical");
+        if (profile.cpu_model) cpuBits.push(profile.cpu_model);
+        if (cpuBits.length > 0) {{
+          td.appendChild(makeEl("div", "cap-line", "CPU: " + cpuBits.join(" · ")));
+        }}
+        const totalRam = formatBytes(profile.total_memory_bytes);
+        const availRam = formatBytes(profile.available_memory_bytes);
+        if (totalRam) {{
+          const ramText = availRam ? availRam + " free / " + totalRam : totalRam;
+          td.appendChild(makeEl("div", "cap-line", "RAM: " + ramText));
+        }}
+        const envBits = [];
+        if (typeof profile.battery_percent === "number") {{
+          const chargeLabel = profile.charging === true ? " charging" : (profile.charging === false ? " discharging" : "");
+          envBits.push("Battery " + Math.round(profile.battery_percent) + "%" + chargeLabel);
+        }}
+        if (profile.thermal_state) {{
+          envBits.push("Thermal " + profile.thermal_state);
+        }}
+        if (envBits.length > 0) {{
+          td.appendChild(makeEl("div", "cap-line", envBits.join(" · ")));
+        }}
+        if (!td.firstChild) {{
+          td.appendChild(makeEl("span", "cap-line", "Not provided"));
+        }}
+        return td;
+      }}
+
+      function renderPairings(requests) {{
+        clearChildren(pairingsContainer);
+        const items = Array.isArray(requests) ? requests : [];
+        pairingCount.textContent = String(items.length);
+        if (items.length === 0) {{
+          pairingsContainer.className = "empty";
+          pairingsContainer.textContent = "No pending pairing requests.";
+          return;
+        }}
+        pairingsContainer.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        ["Device", "Node ID", "Versions", "Status", "Expires", "Capabilities", "Actions"].forEach(function (label) {{
+          headRow.appendChild(makeEl("th", "", label));
+        }});
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        items.forEach(function (req) {{
+          const tr = document.createElement("tr");
+          tr.appendChild(makeEl("td", "", req.display_name || "Unknown device"));
+          tr.appendChild(makeEl("td", "mono", req.node_id || ""));
+
+          const verTd = document.createElement("td");
+          verTd.appendChild(makeEl("div", "", "Agent: " + (req.agent_version || "unknown")));
+          verTd.appendChild(makeEl("div", "cap-line", "Protocol: " + (req.protocol_version || "unknown")));
+          tr.appendChild(verTd);
+
+          const statusTd = document.createElement("td");
+          const statusClass = req.status === "approved" ? "chip ok" : (req.status === "pending" ? "chip warn" : "chip");
+          statusTd.appendChild(makeEl("span", statusClass, req.status || "unknown"));
+          tr.appendChild(statusTd);
+
+          tr.appendChild(makeEl("td", "mono", formatTimestamp(req.expires_at)));
+          tr.appendChild(buildCapabilityCell(req.capability_profile));
+
+          const actionsTd = document.createElement("td");
+          const actions = makeEl("div", "actions");
+          if (req.status === "pending") {{
+            const approveBtn = makeEl("button", "primary", "Approve");
+            approveBtn.type = "button";
+            approveBtn.addEventListener("click", function () {{
+              confirmPairing(req.request_id, req.node_id, true);
+            }});
+            const rejectBtn = makeEl("button", "danger", "Reject");
+            rejectBtn.type = "button";
+            rejectBtn.addEventListener("click", function () {{
+              confirmPairing(req.request_id, req.node_id, false);
+            }});
+            actions.appendChild(approveBtn);
+            actions.appendChild(rejectBtn);
+          }} else {{
+            actions.appendChild(makeEl("span", "cap-line", "Awaiting worker claim"));
+          }}
+          actionsTd.appendChild(actions);
+          tr.appendChild(actionsTd);
+
+          tbody.appendChild(tr);
+        }});
+        table.appendChild(tbody);
+        pairingsContainer.appendChild(table);
+      }}
+
+      function renderNodes(nodes) {{
+        clearChildren(nodesContainer);
+        const items = Array.isArray(nodes) ? nodes : [];
+        nodesCount.textContent = String(items.length);
+        if (items.length === 0) {{
+          nodesContainer.className = "empty";
+          nodesContainer.textContent = "No paired devices yet.";
+          return;
+        }}
+        nodesContainer.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        ["Device", "Node ID", "Status", "Session", "Last Seen", "Protocol", "Actions"].forEach(function (label) {{
+          headRow.appendChild(makeEl("th", "", label));
+        }});
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        items.forEach(function (node) {{
+          const tr = document.createElement("tr");
+          tr.appendChild(makeEl("td", "", node.display_name || "Unknown device"));
+          tr.appendChild(makeEl("td", "mono", node.node_id || ""));
+
+          const stateTd = document.createElement("td");
+          const connectedLabel = node.connected ? "connected" : "disconnected";
+          const connChip = makeEl("span", node.connected ? "chip ok" : "chip", connectedLabel);
+          stateTd.appendChild(connChip);
+          stateTd.appendChild(makeEl("div", "cap-line", "Worker status: " + (node.status || "unknown")));
+          tr.appendChild(stateTd);
+
+          const sessTd = document.createElement("td");
+          sessTd.appendChild(makeEl("span", node.session_active ? "chip ok" : "chip danger", node.session_active ? "active" : "inactive"));
+          tr.appendChild(sessTd);
+
+          tr.appendChild(makeEl("td", "mono", formatTimestamp(node.last_seen_at)));
+          tr.appendChild(makeEl("td", "mono", node.protocol_version || "unknown"));
+
+          const actionsTd = document.createElement("td");
+          const actions = makeEl("div", "actions");
+          const revokeBtn = makeEl("button", "", "Revoke Access");
+          revokeBtn.type = "button";
+          revokeBtn.addEventListener("click", function () {{
+            revokeNodeSessions(node.node_id);
+          }});
+          const unpairBtn = makeEl("button", "danger", "Unpair");
+          unpairBtn.type = "button";
+          unpairBtn.addEventListener("click", function () {{
+            unpairNode(node.node_id);
+          }});
+          actions.appendChild(revokeBtn);
+          actions.appendChild(unpairBtn);
+          actionsTd.appendChild(actions);
+          tr.appendChild(actionsTd);
+
+          tbody.appendChild(tr);
+        }});
+        table.appendChild(tbody);
+        nodesContainer.appendChild(table);
+      }}
+
+      async function refreshAll(silentSuccess) {{
+        if (busy || !activeToken) return;
+        setBusy(true);
+        try {{
+          const results = await Promise.all([
+            apiFetch("/api/v1/pair/requests", {{ method: "GET" }}),
+            apiFetch("/api/v1/nodes", {{ method: "GET" }})
+          ]);
+          renderPairings(results[0] && results[0].requests);
+          renderNodes(results[1] && results[1].nodes);
+          if (!silentSuccess) {{
+            setStatus("Refreshed pairing requests and paired devices.", "ok");
+          }}
+        }} catch (err) {{
+          setStatus(err && err.message ? err.message : "Failed to load coordinator state.", "error");
+        }} finally {{
+          setBusy(false);
+        }}
+      }}
+
+      async function confirmPairing(requestId, nodeId, approve) {{
+        if (busy || !activeToken) return;
+        setBusy(true);
+        try {{
+          await apiFetch("/api/v1/pair/confirm", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{
+              request_id: requestId,
+              node_id: nodeId,
+              approve: Boolean(approve)
+            }})
+          }});
+          setStatus((approve ? "Approved" : "Rejected") + " pairing request for " + nodeId + ".", "ok");
+        }} catch (err) {{
+          setStatus(err && err.message ? err.message : "Pairing confirmation failed.", "error");
+        }} finally {{
+          setBusy(false);
+        }}
+        await refreshAll(true);
+      }}
+
+      async function revokeNodeSessions(nodeId) {{
+        if (busy || !activeToken) return;
+        setBusy(true);
+        try {{
+          const res = await apiFetch("/api/v1/nodes/" + encodeURIComponent(nodeId) + "/sessions/revoke", {{
+            method: "POST"
+          }});
+          const count = res && typeof res.revoked_sessions === "number" ? res.revoked_sessions : 0;
+          setStatus("Revoked " + count + " session(s) for " + nodeId + ".", "ok");
+        }} catch (err) {{
+          setStatus(err && err.message ? err.message : "Failed to revoke sessions.", "error");
+        }} finally {{
+          setBusy(false);
+        }}
+        await refreshAll(true);
+      }}
+
+      async function unpairNode(nodeId) {{
+        if (busy || !activeToken) return;
+        if (!window.confirm("Unpair device " + nodeId + " and revoke all access?")) {{
+          return;
+        }}
+        setBusy(true);
+        try {{
+          await apiFetch("/api/v1/nodes/" + encodeURIComponent(nodeId), {{
+            method: "DELETE"
+          }});
+          setStatus("Unpaired device " + nodeId + ".", "ok");
+        }} catch (err) {{
+          setStatus(err && err.message ? err.message : "Failed to unpair device.", "error");
+        }} finally {{
+          setBusy(false);
+        }}
+        await refreshAll(true);
+      }}
+
+      connectBtn.addEventListener("click", function () {{
+        const candidate = tokenInput.value.trim();
+        if (!candidate) {{
+          setStatus("Enter a coordinator token first.", "error");
+          return;
+        }}
+        activeToken = candidate;
+        tokenInput.value = "";
+        setBusy(false);
+        refreshAll(false);
+      }});
+
+      tokenInput.addEventListener("keydown", function (ev) {{
+        if (ev.key === "Enter") {{
+          ev.preventDefault();
+          connectBtn.click();
+        }}
+      }});
+
+      refreshBtn.addEventListener("click", function () {{
+        refreshAll(false);
+      }});
+
+      clearBtn.addEventListener("click", function () {{
+        activeToken = "";
+        tokenInput.value = "";
+        pairingCount.textContent = "0";
+        nodesCount.textContent = "0";
+        pairingsContainer.className = "empty";
+        pairingsContainer.textContent = "Token cleared from memory.";
+        nodesContainer.className = "empty";
+        nodesContainer.textContent = "Token cleared from memory.";
+        setStatus("Coordinator token cleared from page memory.", "");
+        setBusy(false);
+      }});
+    }})();
+  </script>
+</body>
+</html>
+"""

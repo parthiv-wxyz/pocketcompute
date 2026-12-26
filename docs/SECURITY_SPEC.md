@@ -1,8 +1,9 @@
 # PocketCompute Initial-Release Security Specification
 
-Status: engineering specification for review. It defines mandatory controls
-for the Windows coordinator and Android worker; it does not claim all controls
-are implemented today.
+Status: engineering specification and control inventory. Mandatory controls
+listed below remain the target baseline; Stage 2 pairing & authentication
+controls implemented today are explicitly noted inline. Controls for task
+execution, bulk transfer, and LAN TLS remain future milestones.
 
 ## Threat model
 
@@ -30,11 +31,30 @@ identity and cannot select handlers, paths, resource limits, or other nodes.
 Use established cryptography such as Python `secrets` for random tokens and a
 standard cryptographic hash/HMAC comparison. Do not invent a protocol.
 
+> **Implemented in Stage 2:** `POST /api/v1/pair/request` accepts an optional
+> `capability_profile`; `POST /api/v1/pair/status` verifies `claim_token` via
+> constant-time comparison (`tokens_match`) before disclosing status;
+> `GET /api/v1/pair/requests` requires `X-Coordinator-Token` and never returns
+> `claim_token` or `token_hash`; `approve_pairing` persists capability profiles
+> and revokes prior sessions (`revoked_reason = 'repaired'`); bounded
+> in-memory `PairingRateLimiter` throttles pairing request/poll/claim endpoints
+> with HTTP `429` + `Retry-After`. The loopback-only `GET /admin` console uses
+> a per-request CSP nonce, `X-Content-Type-Options: nosniff`,
+> `Cache-Control: no-store`, an in-memory password input (no Web Storage, URL,
+> or cookies), and strict `textContent` DOM rendering (no `innerHTML` with API
+> data).
+
 ### Sessions
 
 Use scoped bearer sessions with expiry, hash-at-rest storage, per-request
 revocation checks, coordinator revocation, unpairing, and re-pairing rotation.
 Never place tokens in URLs, logs, filenames, or error messages.
+
+> **Implemented in Stage 2:** `GET /api/v1/sessions/me` and atomic
+> `POST /api/v1/sessions/renew` (`revoked_reason = 'renewed'`). Authentication
+> distinguishes `invalid_authentication`, `session_expired`, `session_revoked`,
+> and `access_revoked` (`401`). `sessions.revoked_reason` tracks `'expired'`,
+> `'revoked'`, `'renewed'`, and `'repaired'`.
 
 ### LAN transport
 
@@ -45,6 +65,12 @@ identity. Plain HTTP may exist only as explicitly documented development mode.
 
 Certificate enrollment and rotation require project-owner approval before
 Android integration.
+
+> **Current dev exception:** Stage 1–2 USB development uses plain HTTP over
+> `adb reverse` on loopback (`http://127.0.0.1:<port>`) with **no TLS**. The
+> Android client (`WorkerPairingClient`) enforces loopback-only URLs and the
+> coordinator restricts `/admin` and `/api/v1/connectivity/announce` to loopback
+> client addresses. LAN TLS remains mandatory prior to non-loopback deployment.
 
 ### Task and parameter authorization
 
@@ -69,6 +95,14 @@ Keystore-backed protection where available. Keep staging and caches private.
 Delete claim credentials after successful claim, clear temporary files after
 success/failure/cancellation, and revoke local sessions on sign-out/unpair.
 Cancellation must stop handlers safely and never promote partial results.
+
+> **Implemented in Stage 2:** `AndroidKeystoreCredentialStore` encrypts worker
+> credentials with an `AndroidKeyStore` `AES/GCM/NoPadding` 256-bit key
+> (`setRandomizedEncryptionRequired(true)`, 12-byte GCM IV in `MODE_PRIVATE`
+> SharedPreferences). Worker identity uses a `SecureRandom`-generated `node_id`
+> (`android-<32 hex>`) — never MAC, IMEI, or `ANDROID_ID`. `claim_token` is
+> deleted immediately upon successful claim. Secret-bearing Kotlin models
+> redact `toString()`, and `CancellationException` is always propagated.
 
 ### Logging
 

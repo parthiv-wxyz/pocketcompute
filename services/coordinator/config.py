@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,17 @@ class CoordinatorConfig:
     websocket_idle_timeout_seconds: int = 120
     protocol_version: str = "1.0.0"
     usb_auto_monitor: bool = False
+    pair_request_rate_limit: int = 20
+    pair_poll_rate_limit: int = 60
+    pair_rate_window_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.pair_request_rate_limit < 1:
+            raise ValueError("pair_request_rate_limit must be a positive integer")
+        if self.pair_poll_rate_limit < 1:
+            raise ValueError("pair_poll_rate_limit must be a positive integer")
+        if not math.isfinite(self.pair_rate_window_seconds) or self.pair_rate_window_seconds <= 0:
+            raise ValueError("pair_rate_window_seconds must be a positive finite number")
 
     @classmethod
     def from_environment(cls, database_path: Path | None = None) -> "CoordinatorConfig":
@@ -47,6 +59,26 @@ class CoordinatorConfig:
             raise ValueError("POCKETCOMPUTE_PORT must be between 1 and 65535")
         raw_auto_monitor = os.getenv("POCKETCOMPUTE_USB_AUTO_MONITOR", "true").strip().lower()
         usb_auto_monitor = raw_auto_monitor not in {"0", "false", "no", "off"}
+        try:
+            pair_request_rate_limit = int(os.getenv("POCKETCOMPUTE_PAIR_REQUEST_LIMIT", "20"))
+        except ValueError as exc:
+            raise ValueError("POCKETCOMPUTE_PAIR_REQUEST_LIMIT must be a positive integer") from exc
+        if pair_request_rate_limit < 1:
+            raise ValueError("POCKETCOMPUTE_PAIR_REQUEST_LIMIT must be a positive integer")
+        try:
+            pair_poll_rate_limit = int(os.getenv("POCKETCOMPUTE_PAIR_POLL_LIMIT", "60"))
+        except ValueError as exc:
+            raise ValueError("POCKETCOMPUTE_PAIR_POLL_LIMIT must be a positive integer") from exc
+        if pair_poll_rate_limit < 1:
+            raise ValueError("POCKETCOMPUTE_PAIR_POLL_LIMIT must be a positive integer")
+        try:
+            pair_rate_window_seconds = float(os.getenv("POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS", "60.0"))
+        except ValueError as exc:
+            raise ValueError(
+                "POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS must be a positive finite number"
+            ) from exc
+        if not math.isfinite(pair_rate_window_seconds) or pair_rate_window_seconds <= 0:
+            raise ValueError("POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS must be a positive finite number")
         return cls(
             database_path=database_path or Path(os.getenv("POCKETCOMPUTE_DATABASE", default_db)),
             admin_token=configured_token,
@@ -54,4 +86,7 @@ class CoordinatorConfig:
             host=host,
             port=port,
             usb_auto_monitor=usb_auto_monitor,
+            pair_request_rate_limit=pair_request_rate_limit,
+            pair_poll_rate_limit=pair_poll_rate_limit,
+            pair_rate_window_seconds=pair_rate_window_seconds,
         )

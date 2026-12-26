@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import secrets
 import sqlite3
 from collections.abc import AsyncIterator
@@ -18,8 +19,9 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import ValidationError
 
 from shared.protocol.models import (
     APIError,
@@ -37,10 +39,16 @@ from shared.protocol.models import (
     PairClaimResponse,
     PairConfirmRequest,
     PairConfirmResponse,
+    PairingListResponse,
     PairRequestCreate,
     PairRequestResponse,
+    PairStatusRequest,
+    PairStatusResponse,
+    PendingPairingSummary,
     SessionInfo,
+    SessionRenewResponse,
     SessionRevocationResponse,
+    SessionStatusResponse,
     UnpairResponse,
     WebSocketErrorMessage,
 )
@@ -55,12 +63,13 @@ from .adb import (
     UsbTransportManager,
     discover_adb_config,
 )
+from .admin_ui import admin_csp, render_admin_html
 from .config import CoordinatorConfig
 
 logger = logging.getLogger(__name__)
 from .connections import ActiveConnection, ConnectionRegistry, close_websocket
 from .db import Database, decode_time, utc_now
-from .security import SessionCleanupGate, new_token, token_hash, tokens_match
+from .security import PairingRateLimiter, SessionCleanupGate, new_token, token_hash, tokens_match
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -155,6 +164,24 @@ def create_app(
     app.state.database = database
     app.state.connections = ConnectionRegistry()
     app.state.session_cleanup = SessionCleanupGate()
+    app.state.pair_request_ip_limiter = PairingRateLimiter(
+        max_requests=runtime_config.pair_request_rate_limit,
+        window_seconds=runtime_config.pair_rate_window_seconds,
+    )
+    app.state.pair_request_node_limiter = PairingRateLimiter(
+        max_requests=runtime_config.pair_request_rate_limit,
+        window_seconds=runtime_config.pair_rate_window_seconds,
+    )
+    app.state.pair_poll_ip_limiter = PairingRateLimiter(
+        max_requests=runtime_config.pair_poll_rate_limit,
+        window_seconds=runtime_config.pair_rate_window_seconds,
+    )
+    app.state.pair_poll_node_limiter = PairingRateLimiter(
+        max_requests=runtime_config.pair_poll_rate_limit,
+        window_seconds=runtime_config.pair_rate_window_seconds,
+    )
+    app.state.pair_request_limiter = app.state.pair_request_ip_limiter
+    app.state.pair_poll_limiter = app.state.pair_poll_ip_limiter
     app.state.adb_discovery = discovery_result
     app.state.usb_monitor = managed_usb_monitor
     app.state.usb_transport = managed_usb_monitor.manager if managed_usb_monitor is not None else None
@@ -174,6 +201,21 @@ def create_app(
     def health() -> HealthResponse:
         return HealthResponse(protocol_version=runtime_config.protocol_version)
 
+    @app.get("/admin", response_class=HTMLResponse)
+    def admin_ui(request: Request) -> HTMLResponse:
+        if not is_loopback_request(request):
+            raise api_error(403, "admin_ui_requires_loopback", "Admin UI requires a loopback connection")
+        nonce = secrets.token_urlsafe(16)
+        return HTMLResponse(
+            content=render_admin_html(nonce),
+            headers={
+                "Content-Security-Policy": admin_csp(nonce),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     @app.get("/api/v1/handshake", response_model=HandshakeResponse)
     def handshake() -> HandshakeResponse:
         return HandshakeResponse(
@@ -181,7 +223,9 @@ def create_app(
             coordinator_id=runtime_config.coordinator_id,
             supported_endpoints=[
                 "GET /health", "GET /api/v1/handshake", "POST /api/v1/pair/request",
+                "POST /api/v1/pair/status", "GET /api/v1/pair/requests",
                 "POST /api/v1/pair/confirm", "POST /api/v1/pair/claim",
+                "GET /api/v1/sessions/me", "POST /api/v1/sessions/renew",
                 "PUT /api/v1/nodes/{node_id}/profile", "GET /api/v1/nodes",
                 "POST /api/v1/nodes/{node_id}/heartbeat",
                 "POST /api/v1/nodes/{node_id}/sessions/revoke", "DELETE /api/v1/nodes/{node_id}",
@@ -194,19 +238,20 @@ def create_app(
     def connectivity_announce(payload: ConnectivityAnnouncement, request: Request) -> ConnectivityResponse:
         # This endpoint is deliberately unauthenticated only for the local ADB
         # development transport. Pairing/session authentication remains separate.
-        client_host = request.client.host if request.client is not None else ""
-        try:
-            is_loopback = ipaddress.ip_address(client_host).is_loopback
-        except ValueError:
-            is_loopback = False
-        if not is_loopback:
+        if not is_loopback_request(request):
             raise api_error(403, "connectivity_requires_loopback", "USB connectivity announcement requires a loopback connection")
         if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_incompatible", "Connectivity protocol major version is not supported")
         return ConnectivityResponse(coordinator_id=runtime_config.coordinator_id, protocol_version=runtime_config.protocol_version)
 
     @app.post("/api/v1/pair/request", response_model=PairRequestResponse, status_code=status.HTTP_201_CREATED)
-    def pair_request(payload: PairRequestCreate) -> PairRequestResponse:
+    def pair_request(payload: PairRequestCreate, request: Request) -> PairRequestResponse:
+        _enforce_rate_limit(
+            app.state.pair_request_ip_limiter,
+            request,
+            payload.node.node_id,
+            node_limiter=app.state.pair_request_node_limiter,
+        )
         database.cleanup_expired_pairings(utc_now())
         if not protocol_major_compatible(payload.node.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_incompatible", "Node protocol major version is not supported")
@@ -218,11 +263,79 @@ def create_app(
         expires = now + timedelta(seconds=runtime_config.pairing_ttl_seconds)
         request_id_value = str(uuid4())
         claim_token = new_token()
+        capability_payload = (
+            payload.capability_profile.model_dump() if payload.capability_profile is not None else None
+        )
         try:
-            database.create_pairing_request(request_id_value, payload.node.node_id, payload.node.model_dump(), token_hash(claim_token), now, expires)
+            database.create_pairing_request(
+                request_id_value,
+                payload.node.node_id,
+                payload.node.model_dump(),
+                token_hash(claim_token),
+                now,
+                expires,
+                capability_profile=capability_payload,
+            )
         except sqlite3.IntegrityError as exc:
             raise api_error(409, "pairing_request_exists", "An active pairing request already exists for this node") from exc
         return PairRequestResponse(request_id=request_id_value, node_id=payload.node.node_id, status="pending", expires_at=expires, claim_token=claim_token)
+
+    @app.post("/api/v1/pair/status", response_model=PairStatusResponse)
+    def pair_status(payload: PairStatusRequest, request: Request) -> PairStatusResponse:
+        _enforce_rate_limit(
+            app.state.pair_poll_ip_limiter,
+            request,
+            payload.node_id,
+            node_limiter=app.state.pair_poll_node_limiter,
+        )
+        pairing = database.get_pairing_request(payload.request_id)
+        if pairing is None or pairing["node_id"] != payload.node_id:
+            raise api_error(404, "pairing_request_not_found", "Pairing request not found")
+        if not tokens_match(payload.claim_token, pairing["token_hash"]):
+            raise api_error(401, "invalid_pairing_credential", "Pairing credential is invalid")
+        current_status = pairing["status"]
+        if current_status in ("pending", "approved") and pairing_expired(pairing):
+            database.set_pairing_status(payload.request_id, "expired", utc_now())
+            refreshed = database.get_pairing_request(payload.request_id)
+            current_status = refreshed["status"] if refreshed is not None else "expired"
+        return PairStatusResponse(
+            request_id=pairing["request_id"],
+            node_id=pairing["node_id"],
+            status=current_status,
+            expires_at=decode_time(pairing["expires_at"]),
+        )
+
+    @app.get("/api/v1/pair/requests", response_model=PairingListResponse)
+    def list_pair_requests(
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> PairingListResponse:
+        require_admin(coordinator_token, runtime_config.admin_token)
+        database.cleanup_expired_pairings(utc_now())
+        summaries: list[PendingPairingSummary] = []
+        for row in database.list_pairing_requests():
+            node_data = json.loads(row["node_payload"])
+            raw_capability = row["capability_json"] if "capability_json" in row.keys() else None
+            parsed_capability: CapabilityProfile | None = None
+            if raw_capability:
+                try:
+                    parsed_capability = CapabilityProfile.model_validate(json.loads(raw_capability))
+                except (TypeError, ValueError, ValidationError):
+                    parsed_capability = None
+            summaries.append(
+                PendingPairingSummary(
+                    request_id=row["request_id"],
+                    node_id=row["node_id"],
+                    display_name=node_data["display_name"],
+                    role=node_data["role"],
+                    agent_version=node_data["agent_version"],
+                    protocol_version=node_data["protocol_version"],
+                    status=row["status"],
+                    created_at=decode_time(row["created_at"]),
+                    expires_at=decode_time(row["expires_at"]),
+                    capability_profile=parsed_capability,
+                )
+            )
+        return PairingListResponse(requests=summaries)
 
     @app.post("/api/v1/pair/confirm", response_model=PairConfirmResponse)
     async def pair_confirm(
@@ -250,7 +363,13 @@ def create_app(
         return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="approved")
 
     @app.post("/api/v1/pair/claim", response_model=PairClaimResponse)
-    def pair_claim(payload: PairClaimRequest) -> PairClaimResponse:
+    def pair_claim(payload: PairClaimRequest, request: Request) -> PairClaimResponse:
+        _enforce_rate_limit(
+            app.state.pair_poll_ip_limiter,
+            request,
+            payload.node_id,
+            node_limiter=app.state.pair_poll_node_limiter,
+        )
         pairing = database.get_pairing_request(payload.request_id)
         if pairing is None or pairing["node_id"] != payload.node_id:
             raise api_error(404, "pairing_request_not_found", "Pairing request not found")
@@ -281,6 +400,42 @@ def create_app(
             raise api_error(401, "invalid_pairing_credential", "Pairing credential is invalid")
         return PairClaimResponse(request_id=payload.request_id, node_id=payload.node_id, session=SessionInfo(session_id=session_id, expires_at=session_expires), access_token=session_token)
 
+    @app.get("/api/v1/sessions/me", response_model=SessionStatusResponse)
+    def session_me(principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)]) -> SessionStatusResponse:
+        return SessionStatusResponse(
+            session_id=principal.session_id,
+            node_id=principal.node["node_id"],
+            expires_at=principal.expires_at,
+            protocol_version=runtime_config.protocol_version,
+        )
+
+    @app.post("/api/v1/sessions/renew", response_model=SessionRenewResponse)
+    async def session_renew(principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)]) -> SessionRenewResponse:
+        now = utc_now()
+        node_id = principal.node["node_id"]
+        new_session_id = str(uuid4())
+        new_access_token = new_token()
+        new_expires_at = now + timedelta(seconds=runtime_config.session_ttl_seconds)
+        renewed = await asyncio.to_thread(
+            database.renew_session,
+            principal.session_id,
+            node_id,
+            new_session_id,
+            token_hash(new_access_token),
+            now,
+            new_expires_at,
+        )
+        if not renewed:
+            if principal.expires_at <= now:
+                raise api_error(401, "session_expired", "Worker session has expired")
+            raise api_error(401, "session_revoked", "Worker session has been revoked")
+        await app.state.connections.invalidate_node(node_id, "session renewed")
+        return SessionRenewResponse(
+            node_id=node_id,
+            session=SessionInfo(session_id=new_session_id, expires_at=new_expires_at),
+            access_token=new_access_token,
+        )
+
     @app.put("/api/v1/nodes/{node_id}/profile", response_model=NodeProfileResponse)
     def update_profile(node_id: str, profile: CapabilityProfile, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeProfileResponse:
         require_same_node(node_id, node)
@@ -290,7 +445,18 @@ def create_app(
     @app.get("/api/v1/nodes", response_model=NodeListResponse)
     def list_nodes(coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> NodeListResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        return NodeListResponse(nodes=[node_summary(row, database) for row in database.list_nodes()])
+        now = utc_now()
+        return NodeListResponse(
+            nodes=[
+                node_summary(
+                    row,
+                    database,
+                    connected=app.state.connections.has_current(row["node_id"]),
+                    session_active=database.has_active_session(row["node_id"], now),
+                )
+                for row in database.list_nodes()
+            ]
+        )
 
     @app.post("/api/v1/nodes/{node_id}/heartbeat", response_model=NodeSummary)
     def heartbeat(node_id: str, payload: HeartbeatMessage, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeSummary:
@@ -385,6 +551,40 @@ def request_id(request: Request) -> str:
     return value[:128] if value else secrets.token_hex(8)
 
 
+def is_loopback_request(request: Request) -> bool:
+    client_host = request.client.host if request.client is not None else ""
+    try:
+        return ipaddress.ip_address(client_host).is_loopback
+    except ValueError:
+        return False
+
+
+def _enforce_rate_limit(
+    limiter: PairingRateLimiter,
+    request: Request,
+    node_id: str | None = None,
+    *,
+    node_limiter: PairingRateLimiter | None = None,
+) -> None:
+    client_host = request.client.host if request.client is not None else "unknown"
+    allowed, retry_after = limiter.check(f"ip:{client_host}")
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "rate_limit_exceeded", "message": "Too many requests; retry later"},
+            headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+        )
+    if node_id is not None:
+        target_limiter = node_limiter if node_limiter is not None else limiter
+        allowed, retry_after = target_limiter.check(f"node:{node_id}")
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "rate_limit_exceeded", "message": "Too many requests; retry later"},
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+
+
 def api_error(code: int, error_code: str, message: str) -> HTTPException:
     return HTTPException(status_code=code, detail={"code": error_code, "message": message})
 
@@ -407,27 +607,53 @@ def pairing_expired(pairing) -> bool:
     return expires_at is None or expires_at <= datetime.now(timezone.utc)
 
 
-def authenticate_token(database: Database, token: str, cleanup_gate: SessionCleanupGate | None = None) -> AuthenticatedPrincipal | None:
+def authenticate_token_with_reason(
+    database: Database,
+    token: str,
+    cleanup_gate: SessionCleanupGate | None = None,
+) -> tuple[AuthenticatedPrincipal | None, str | None, str | None]:
     if not token:
-        return None
+        return None, "invalid_authentication", "A valid paired-node bearer token is required"
+    now = utc_now()
     if cleanup_gate is not None and cleanup_gate.claim():
-        database.revoke_expired_sessions(utc_now())
+        database.revoke_expired_sessions(now)
     session = database.get_session_by_hash(token_hash(token))
-    if session is None or session["revoked_at"] is not None:
-        return None
+    if session is None:
+        return None, "invalid_authentication", "A valid paired-node bearer token is required"
+    revoked_reason = session["revoked_reason"] if "revoked_reason" in session.keys() else None
     expires_at = decode_time(session["expires_at"])
-    if expires_at is None or expires_at <= utc_now():
-        return None
+    if revoked_reason == "expired" or (session["revoked_at"] is None and (expires_at is None or expires_at <= now)):
+        return None, "session_expired", "Worker session has expired"
+    if session["revoked_at"] is not None:
+        return None, "session_revoked", "Worker session has been revoked"
     node = database.get_node(session["node_id"])
     if node is None:
-        return None
-    return AuthenticatedPrincipal(session_id=session["session_id"], expires_at=expires_at, node=node)
+        return None, "access_revoked", "Worker access has been revoked"
+    return AuthenticatedPrincipal(session_id=session["session_id"], expires_at=expires_at, node=node), None, None
+
+
+def authenticate_token(database: Database, token: str, cleanup_gate: SessionCleanupGate | None = None) -> AuthenticatedPrincipal | None:
+    principal, _, _ = authenticate_token_with_reason(database, token, cleanup_gate)
+    return principal
+
+
+def authenticated_principal(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)], request: Request) -> AuthenticatedPrincipal:
+    principal, error_code, error_message = authenticate_token_with_reason(
+        request.app.state.database,
+        credentials.credentials if credentials else "",
+        request.app.state.session_cleanup,
+    )
+    if principal is None:
+        raise api_error(
+            401,
+            error_code or "invalid_authentication",
+            error_message or "A valid paired-node bearer token is required",
+        )
+    return principal
 
 
 def authenticated_node(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)], request: Request) -> NodeSummary:
-    principal = authenticate_token(request.app.state.database, credentials.credentials if credentials else "", request.app.state.session_cleanup)
-    if principal is None:
-        raise api_error(401, "invalid_authentication", "A valid paired-node bearer token is required")
+    principal = authenticated_principal(credentials, request)
     return node_summary(principal.node, request.app.state.database)
 
 
@@ -436,12 +662,24 @@ def require_same_node(path_node_id: str, authenticated: NodeSummary) -> None:
         raise api_error(403, "node_access_denied", "The session is not authorized for this node")
 
 
-def node_summary(row, database: Database) -> NodeSummary:
+def node_summary(row, database: Database, *, connected: bool = False, session_active: bool = False) -> NodeSummary:
     profile_updated_at = row["profile_updated_at"] if "profile_updated_at" in row.keys() else None
     if profile_updated_at is None:
         profile = database.get_profile(row["node_id"])
         profile_updated_at = profile["updated_at"] if profile else None
-    return NodeSummary(node_id=row["node_id"], display_name=row["display_name"], role=row["role"], agent_version=row["agent_version"], protocol_version=row["protocol_version"], status=row["status"], created_at=decode_time(row["created_at"]), last_seen_at=decode_time(row["last_seen_at"]), profile_updated_at=decode_time(profile_updated_at))
+    return NodeSummary(
+        node_id=row["node_id"],
+        display_name=row["display_name"],
+        role=row["role"],
+        agent_version=row["agent_version"],
+        protocol_version=row["protocol_version"],
+        status=row["status"],
+        created_at=decode_time(row["created_at"]),
+        last_seen_at=decode_time(row["last_seen_at"]),
+        profile_updated_at=decode_time(profile_updated_at),
+        connected=connected,
+        session_active=session_active,
+    )
 
 
 def node_profile_response(database: Database, node_id: str) -> NodeProfileResponse:

@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 1 and Milestone 2 Stage 1 USB connectivity foundations are implemented and verified. Android pairing, scheduling, workload execution, and bulk transfer are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
+> **Status:** Milestone 1, Milestone 2 Stage 1 USB connectivity, and Milestone 2 Stage 2 pairing & authentication are implemented and automated-test verified (physical-device Stage 2 verification pending). Task scheduling, workload execution, bulk transfer, Tauri desktop UI, and LAN TLS are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
 
 ## First-Release Scope
 
@@ -49,15 +49,18 @@ desktop UI, local compute worker, scheduler, and transfer service remain
 planned. The Android worker foundation shell exists; the Windows desktop
 directory remains a future application placeholder.
 
-Milestone 2 preparation now contains a native Android worker shell, a read-only
-capability profiler, and a Stage 1 USB/ADB connectivity foundation in
+Milestone 2 now includes a native Android worker shell, a read-only
+capability profiler, the Stage 1 USB/ADB connectivity foundation, and the
+Stage 2 pairing & authentication layer across `services/coordinator/` and
 `apps/android-worker`. The profiler measures Android/API version, CPU
 information, memory, storage, battery, thermal status, and graphics renderer
-metadata. ADB reverse forwarding reaches the coordinator's loopback endpoint;
-pairing, task execution, scheduling, transfer, and GPU compute remain out of
-scope.
+metadata. ADB reverse forwarding reaches the coordinator's loopback endpoint
+over plain HTTP (no TLS; ADB is not application trust). Explicit pairing
+approval via the loopback-only `/admin` console establishes application trust;
+task execution, scheduling, transfer, Tauri desktop UI, LAN TLS, and GPU
+compute remain out of scope.
 
-## Milestone 1 Backend
+## Coordinator Backend (Milestone 1 & Stage 2)
 
 Run the coordinator with the Python 3.15.2 environment:
 
@@ -69,25 +72,36 @@ Available endpoints:
 
 - `GET /health`
 - `GET /api/v1/handshake`
-- `POST /api/v1/pair/request`
-- `POST /api/v1/pair/confirm`
-- `POST /api/v1/pair/claim`
-- `PUT /api/v1/nodes/{node_id}/profile`
-- `GET /api/v1/nodes`
-- `POST /api/v1/nodes/{node_id}/heartbeat`
-- `POST /api/v1/nodes/{node_id}/sessions/revoke`
-- `DELETE /api/v1/nodes/{node_id}`
+- `GET /admin` (loopback-only self-contained pairing & device management console; strict CSP nonce, `textContent` rendering, in-memory admin token)
+- `POST /api/v1/pair/request` (rate-limited; accepts optional `capability_profile`)
+- `POST /api/v1/pair/status` (rate-limited; requires `claim_token`, never discloses approval state on mismatch)
+- `GET /api/v1/pair/requests` (requires `X-Coordinator-Token`; never exposes `claim_token` or `token_hash`)
+- `POST /api/v1/pair/confirm` (requires `X-Coordinator-Token`)
+- `POST /api/v1/pair/claim` (rate-limited; atomic single-use claim returning session bearer token)
+- `GET /api/v1/sessions/me` (bearer session auth)
+- `POST /api/v1/sessions/renew` (bearer session auth; atomic token rotation)
+- `PUT /api/v1/nodes/{node_id}/profile` (bearer session auth)
+- `GET /api/v1/nodes` (requires `X-Coordinator-Token`; includes `connected` and `session_active`)
+- `POST /api/v1/nodes/{node_id}/heartbeat` (bearer session auth)
+- `POST /api/v1/nodes/{node_id}/sessions/revoke` (requires `X-Coordinator-Token`)
+- `DELETE /api/v1/nodes/{node_id}` (requires `X-Coordinator-Token`)
 - `POST /api/v1/connectivity/announce` (loopback-only USB development validation)
 - `WS /api/v1/ws/worker/{node_id}` (connection infrastructure only)
 
-Pair confirmation and node listing require `X-Coordinator-Token`; paired-node
-profile and heartbeat operations require the node bearer session token. The
-worker obtains that token through `/pair/claim` using its one-time claim
-credential; the admin approval response never contains worker credentials. Set
+Pair confirmation, pending-request listing, and node management require
+`X-Coordinator-Token`; paired-node session status/renewal, profile, and
+heartbeat operations require the node bearer session token. The worker obtains
+that token through `/pair/claim` using its one-time claim credential (deleted
+on the Android worker immediately after claim); the admin approval response
+never contains worker credentials. On Android, credentials are stored via
+Android Keystore (`AES/GCM/NoPadding`) with a stable random `node_id` (no MAC,
+IMEI, or `ANDROID_ID` trust identity) and tracked through `WorkerAuthState`
+(`UNPAIRED`, `PAIRING_PENDING`, `PAIRING_REJECTED`, `PAIRED`, `AUTHENTICATING`,
+`AUTHENTICATED`, `SESSION_EXPIRED`, `ACCESS_REVOKED`). USB loopback HTTP has
+**no TLS**, and ADB authorization/forwarding is **not** application trust. Set
 `POCKETCOMPUTE_ADMIN_TOKEN` or `POCKETCOMPUTE_ADMIN_TOKEN_FILE` for a stable
-local management token. No
-scheduler, task execution, arbitrary remote code execution, or bulk data
-transfer is included in this milestone.
+local management token. No scheduler, task execution, arbitrary remote code
+execution, or bulk data transfer is included yet.
 
 Run backend tests with:
 
@@ -103,7 +117,7 @@ Measured on the Windows development machine (`Microsoft Windows 11 Home Single L
 |---|---|---|
 | Git | Installed | `2.51.0.windows.1` |
 | Python | Official runtime (verified) | `3.15.2` in `.venv` (`py -3.15 -m venv .venv`); verified package versions are documented in [docs/development.md](docs/development.md). On the audited machine, `py -3.15` is not registered with the Windows launcher, so the existing environment uses the direct Python 3.15.2 executable. |
-| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; 66 backend tests pass) |
+| `pytest` | Installed (`.venv`) | `9.2.0` in Python 3.15.2 `.venv` (`pip check` clean; updated Stage 2 test suite — see [PROGRESS.md](PROGRESS.md) for current verification status) |
 | Node.js / npm | Installed | Node `v24.14.1`, npm `11.12.1` |
 | Rust / Cargo / `rustup` | Missing | Not installed (needed for Tauri 2 desktop shell) |
 | MSVC Build Tools | Installed | VS 2019 BuildTools VC `14.29.30133` |

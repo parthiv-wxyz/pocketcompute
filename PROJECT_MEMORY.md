@@ -109,7 +109,7 @@ the latest repository state first, avoid concurrent edits to the same files,
 document lasting decisions, and have Antigravity findings reviewed before
 integration. Codex performs final integration and verification.
 
-## Milestone 1 implementation status
+## Milestone 1 & Milestone 2 (Stages 1–2) implementation status
 
 Implemented and verified: platform-neutral Pydantic v2 protocol models;
 FastAPI coordinator health/handshake, explicit-admin-approved pairing,
@@ -149,10 +149,30 @@ single shared bounded daemon dispatcher (`AbortPolicy`) so blocking
 `disconnect()` stays off the Android main thread. Connection attempts and health
 checks do not overlap, and lock-free lifecycle-generation snapshots ensure stale
 responses cannot overwrite newer connection state or deadlock with lifecycle
-transitions. This monitor does not add pairing, authentication, WebSockets, or
-task execution. The monitor owns the bounded reconnect policy and the client
-performs one connection transaction per attempt without internal HTTP retries.
-The Windows desktop application and all other listed features remain planned.
+transitions. This monitor does not add WebSockets or task execution. The monitor owns the
+bounded reconnect policy and the client performs one connection transaction per
+attempt without internal HTTP retries.
+
+Milestone 2 Stage 2 pairing and authentication are now implemented on both the
+coordinator and the Android worker: the coordinator adds `POST /api/v1/pair/status`,
+`GET /api/v1/pair/requests`, `GET /api/v1/sessions/me`, atomic
+`POST /api/v1/sessions/renew`, distinct `401` session error codes
+(`invalid_authentication`, `session_expired`, `session_revoked`,
+`access_revoked`), safe SQLite schema migrations
+(`pairing_requests.capability_json`, `sessions.revoked_reason`), bounded
+in-memory `PairingRateLimiter`, and a loopback-only `GET /admin` management
+console (CSP nonce, `textContent` rendering, in-memory admin token). The
+Android worker adds `WorkerCredentialStore` (`AndroidKeyStore` AES/GCM storage
+and stable random `node_id`), `WorkerPairingClient` (loopback-only, 64 KiB
+response cap, redacted `toString()`), `WorkerAuthCoordinator` (mutex-serialized
+state machine with auto-renewal and token preservation across transient errors
+and manual disconnect), and the **Application Trust & Auth** UI section in
+`MainActivity`. Physical-device Stage 2 verification remains pending. USB
+loopback HTTP has no TLS and ADB is not application trust.
+
+Planned and not yet implemented: task execution, rule-based scheduling, bulk
+binary transfer, compatibility engine, result aggregation, benchmarking, the
+Windows Tauri desktop UI, LAN TLS/certificate verification, and GPU compute.
 Do not treat planned features as complete.
 
 ## Authoritative reference
