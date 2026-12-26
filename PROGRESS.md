@@ -154,16 +154,56 @@ remains future work.
   port, command timeout, bounded retries, device-state parsing, authorized
   device selection, reverse forwarding, and cleanup.
 - Added a transport manager that tracks ADB availability and forwarding state
-  separately from worker pairing and application sessions.
+  separately from worker pairing and application sessions, plus `reconcile()` to
+  verify authorization, preserve valid mappings (leaving unrelated reverse
+  mappings untouched), replace stale mappings, and verify recreated rules before
+  marking `FORWARDED`.
+- Added automatic Windows ADB discovery (`resolve_adb_executable()` /
+  `discover_adb_config()`) checking `POCKETCOMPUTE_ADB_PATH` (fails loudly if
+  explicitly set and invalid), `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
+  `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`, and `PATH`, verifying the
+  candidate with a bounded `adb version` check (`shell=False`). Wired discovery
+  and safe startup diagnostics (never logging tokens) into FastAPI `lifespan`
+  and `services/coordinator/__main__.py`. Retained explicit
+  `POCKETCOMPUTE_ADMIN_TOKEN` / `POCKETCOMPUTE_ADMIN_TOKEN_FILE` requirement to
+  preserve Milestone 1 authentication policy and tests.
+- Added a lifecycle-aware Windows `UsbDeviceMonitor` (bounded polling via
+  `AdbClient` with `Event.wait` shutdown and bounded exponential backoff on
+  transient errors/ADB server restarts, wired into FastAPI `lifespan` when
+  `POCKETCOMPUTE_USB_AUTO_MONITOR` is enabled — default `true` in
+  `CoordinatorConfig.from_environment()`, opt-in `false` for unit-test app
+  creation). Supports explicit device selection via `POCKETCOMPUTE_ADB_SERIAL`,
+  never trusts unauthorized devices, prevents duplicate monitors or overlapping
+  reconciliations, and cleans up reverse forwarding on shutdown.
 - Added a loopback-only `POST /api/v1/connectivity/announce` contract. It
   accepts basic Android app/device identity for local development validation;
   it does not authenticate, pair, or register a worker session.
 - Added an Android HTTP client for the ADB-reversed localhost endpoint. It
-  checks health and handshake, announces identity, retries with bounded delays,
-  reports connection state, and disconnects on app disposal.
+  checks health and handshake, announces identity, performs one connection
+  transaction per attempt without internal HTTP retries, reports connection
+  state, uses a single shared bounded daemon cancellation dispatcher
+  (`AbortPolicy`, deduplicated bounded queue) to keep blocking `disconnect()`
+  cleanup off the main thread, and disconnects on backgrounding or ViewModel
+  disposal. Added a foreground-scoped lifecycle-aware monitor (no permanent
+  background service) that connects on foreground entry, polls health while
+  active, reconnects with bounded exponential backoff after coordinator or USB
+  failures, wakes immediately on foreground resume, prevents overlapping checks,
+  uses lock-free lifecycle-generation validation to prevent deadlocks and reject
+  stale state/error updates, preserves coroutine cancellation and real failure
+  messages, and surfaces useful failure details to the UI. Added manual
+  Connect/Disconnect/Retry controls through `CoordinatorConnectivityViewModel`
+  backed by an explicit monitoring-enabled flag (keeping `ConnectivityState` as
+  the single source of truth) so manual Disconnect cancels in-flight HTTP work,
+  pauses automatic reconnection across background/foreground transitions, and
+  leaves ADB reverse forwarding intact until the user explicitly reconnects.
+  The monitor owns the single reconnect policy; internal nested HTTP retries
+  were removed.
 - Added mocked ADB tests, connectivity endpoint tests, transport state tests,
   and Android JVM tests for endpoint validation, identity announcement,
-  retries, and disconnect behavior.
+  monitor-owned reconnect backoff, concurrent lifecycle races, cancellation
+  safety, dispatcher deduplication/bounds/rejection handling, connection
+  registration races, manual Connect/Disconnect controls, error
+  propagation/recovery, and disconnect behavior.
 - USB debugging, ADB authorization, reverse forwarding, and troubleshooting
   are documented in `README.md` and `docs/development.md`.
 - This stage has not implemented Wi-Fi discovery, TLS, pairing approval,

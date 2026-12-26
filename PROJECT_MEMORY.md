@@ -123,12 +123,37 @@ The Android worker foundation and Stage 1 USB/ADB connectivity are now
 implemented in `apps/android-worker`: a
 single-module Kotlin/Compose application with a launch activity, manifest,
 read-only capability profiler, loopback coordinator connectivity client,
-shared-protocol mapper, JVM tests, and Gradle Wrapper. The Windows coordinator
-has a controlled ADB adapter and loopback-only connectivity announcement. It
-has no pairing approval, full worker authentication, scheduler, workload
-execution, bulk transfer, compatibility engine, result aggregation, or
-benchmarking. The Windows desktop application and all other listed features
-remain planned. Do not treat planned features as complete.
+shared-protocol mapper, JVM tests, and Gradle Wrapper. The Windows coordinator has Milestone 1 pairing approval and session
+authentication endpoints plus a Stage 1 controlled ADB adapter with automatic
+Windows ADB discovery (`POCKETCOMPUTE_ADB_PATH` -> `ANDROID_HOME` ->
+`ANDROID_SDK_ROOT` -> `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` ->
+`PATH`, verified via bounded `adb version` check), lifecycle-aware
+`UsbDeviceMonitor` (bounded polling with automatic reverse-forward recovery,
+verification, backoff, and clean shutdown via FastAPI `lifespan`), safe startup
+diagnostics, and loopback-only connectivity announcement. Explicit
+`POCKETCOMPUTE_ADMIN_TOKEN` / `POCKETCOMPUTE_ADMIN_TOKEN_FILE` remains required
+for admin endpoints. The Android worker does not yet implement pairing
+approval, session authentication, WebSockets, task execution, scheduling, bulk
+transfer, compatibility engine, result aggregation, or benchmarking. Its Android
+connectivity monitor is foreground-scoped only (no permanent background
+service): it connects on foreground entry, polls health while active, reconnects
+with bounded exponential backoff after coordinator or USB failures, wakes
+immediately on foreground resume, disconnects on backgrounding, and cancels
+pending work when the ViewModel is cleared. Manual Connect/Disconnect controls
+in `CoordinatorConnectivityViewModel` pause and resume monitoring through an
+explicit user-controlled monitoring flag while keeping `ConnectivityState` as
+the single source of truth; manual Disconnect cancels in-flight HTTP work,
+suppresses automatic reconnection across foreground/background transitions, and
+does not remove ADB reverse forwarding. HTTP cancellation cleanup runs through a
+single shared bounded daemon dispatcher (`AbortPolicy`) so blocking
+`disconnect()` stays off the Android main thread. Connection attempts and health
+checks do not overlap, and lock-free lifecycle-generation snapshots ensure stale
+responses cannot overwrite newer connection state or deadlock with lifecycle
+transitions. This monitor does not add pairing, authentication, WebSockets, or
+task execution. The monitor owns the bounded reconnect policy and the client
+performs one connection transaction per attempt without internal HTTP retries.
+The Windows desktop application and all other listed features remain planned.
+Do not treat planned features as complete.
 
 ## Authoritative reference
 

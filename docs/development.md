@@ -72,8 +72,22 @@ work.
 
 ## USB / ADB connectivity foundation
 
-Install Android platform-tools and ensure `adb` is available on `PATH`, or set
-`POCKETCOMPUTE_ADB_PATH` to the executable. Enable USB debugging on the Android
+Install Android SDK Platform-Tools (the coordinator never downloads or installs
+ADB automatically). When starting `python -m services.coordinator`, ADB is
+discovered automatically and verified with a bounded `adb version` check
+(`shell=False`, fixed arguments) using this precedence:
+
+1. `POCKETCOMPUTE_ADB_PATH` (explicit override; if set and invalid, startup fails with a configuration error rather than silently falling back).
+2. `ANDROID_HOME\platform-tools\adb.exe`
+3. `ANDROID_SDK_ROOT\platform-tools\adb.exe`
+4. `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`
+5. `adb` on `PATH`
+
+If discovery finds no working executable and no explicit path was set, the
+coordinator logs the checked locations and starts its HTTP API with USB
+auto-monitoring disabled. Troubleshooting: confirm `platform-tools\adb.exe`
+exists, verify permissions, run `adb version` manually, or set
+`POCKETCOMPUTE_ADB_PATH` explicitly. Enable USB debugging on the Android
 device, connect it over USB, accept the RSA authorization prompt, and verify:
 
 ```powershell
@@ -85,14 +99,29 @@ multiple-authorized-device states are rejected or reported explicitly. Set
 `POCKETCOMPUTE_USB_PORT` to match `POCKETCOMPUTE_PORT` when the coordinator is
 not using port `8000`; ADB command timeout and retry settings are configurable
 with `POCKETCOMPUTE_ADB_TIMEOUT_SECONDS`, `POCKETCOMPUTE_ADB_MAX_RETRIES`, and
-`POCKETCOMPUTE_ADB_RETRY_DELAY_SECONDS`.
+`POCKETCOMPUTE_ADB_RETRY_DELAY_SECONDS`. Set `POCKETCOMPUTE_ADB_SERIAL` to
+select a specific Android device when multiple authorized devices are attached,
+and set `POCKETCOMPUTE_USB_AUTO_MONITOR=false` to disable automatic
+Windows-side reverse-forward monitoring.
 
 The coordinator stays on its safe loopback default (`127.0.0.1`). The Windows
-adapter establishes the development reverse rule:
+adapter establishes and automatically recovers the development reverse rule
+through `UsbDeviceMonitor` (bounded polling using `AdbClient`, chosen over
+`adb track-devices` for deterministic Windows shutdown and stale-mapping
+detection):
 
 ```text
 adb -s <serial> reverse tcp:<port> tcp:<port>
 ```
+
+On USB reconnect or ADB server restart, `UsbDeviceMonitor` verifies device
+authorization, inspects `adb reverse --list`, preserves an existing valid rule
+(and never removes unrelated rules), recreates missing or stale mappings,
+verifies the recreated mapping exists before reporting `FORWARDED`, and retries
+transient failures with bounded exponential backoff. Unauthorized, offline,
+unknown, and ambiguous multi-device states never receive automatic forwarding.
+Shutdown interrupts polling immediately and cleans up the monitor thread and
+reverse mapping cleanly.
 
 The Android app then checks `/health` and `/api/v1/handshake`, and posts its
 basic app/device identity to the loopback-only connectivity announcement. The
@@ -135,7 +164,7 @@ binary-only `torch` install (exit code `0`). `python -m pip check` passed with
 checks passed. Note: `starlette.testclient` logs a deprecation warning when
 using `httpx` instead of `httpx2`.
 
-Milestone 1 and Stage 1 currently have 66 Python tests. The full suite passes
+Milestone 1 and Stage 1 currently have 97 Python tests and 43 Android JVM tests. The full verification suites pass.
 under Python 3.15.2.
 HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
 `TestClient` emits a deprecation warning with the installed httpx stack. The

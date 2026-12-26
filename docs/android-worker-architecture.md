@@ -58,16 +58,51 @@ The Windows-side `services/coordinator/adb.py` adapter invokes only fixed ADB
 argument lists with `shell=False`. It parses `adb devices -l`, distinguishes
 authorized, unauthorized, offline, and unknown states, rejects ambiguous
 multiple-authorized-device selection, and manages `adb reverse` with bounded
-retries and cleanup. `UsbTransportManager` tracks USB availability and reverse
-forwarding independently from pairing and application registration.
+retries and cleanup. `UsbTransportManager` tracks USB availability and reverse forwarding
+independently from pairing and application registration. Its `reconcile()` path
+preserves valid existing mappings (leaving unrelated reverse mappings intact),
+replaces missing or stale mappings, and verifies the recreated rule before
+marking `FORWARDED`. `UsbDeviceMonitor` runs bounded polling inside the
+coordinator's FastAPI `lifespan` (when `POCKETCOMPUTE_USB_AUTO_MONITOR` is
+enabled, default `true` from environment) to recover automatically after USB
+disconnect/reconnect cycles and ADB server restarts, while honoring explicit
+`POCKETCOMPUTE_ADB_SERIAL` selection and refusing to trust unauthorized,
+offline, or ambiguous devices.
 
 The Android app uses a configurable loopback endpoint, defaulting to
 `http://127.0.0.1:8000`. It checks health and handshake, then posts app/device
 identity to `POST /api/v1/connectivity/announce`. The coordinator accepts this
 announcement only from a loopback client. The endpoint is intentionally not an
 authentication or pairing mechanism; ADB authorization and USB presence do not
-establish application trust. The Android client uses bounded retries, explicit
-timeouts, and disconnects when the activity is disposed.
+establish application trust. The Android client uses monitor-owned bounded reconnect delays, explicit
+timeouts, and a foreground-scoped, lifecycle-aware connectivity monitor (no
+permanent background service). It connects when the activity enters the
+foreground (while monitoring is enabled), polls `/health` while active, applies
+bounded exponential backoff after failures, and wakes immediately when the
+activity returns to the foreground. Manual Connect/Disconnect/Retry controls
+run through `CoordinatorConnectivityViewModel`, keeping `ConnectivityState` as
+the single source of truth alongside an explicit user-controlled
+`monitoringEnabled` flag. Manual Disconnect cancels in-flight HTTP work,
+disconnects the Android client, and suppresses automatic reconnection across
+Activity background/foreground transitions without removing ADB reverse
+forwarding; manual Connect re-enables monitoring, resets backoff, triggers an
+immediate connection attempt, and restores health polling. Backgrounding
+disconnects the development transport and stops polling; ViewModel clearing
+cancels pending requests. Blocking socket `disconnect()` cleanup is dispatched
+to a single shared bounded daemon worker (`AbortPolicy`, deduplicated 64-entry
+queue) so cancellation stays off the Android main thread, cleanup exceptions
+are safely contained, and rejected submissions cannot leave scheduling stuck.
+Connection operations are serialized, lifecycle generations are validated via
+lock-free snapshots (`foreground && monitoringEnabled`) to avoid lock-inversion
+deadlocks, and stale responses cannot publish `CONNECTING`/`CONNECTED` or
+replace newer state. The monitor owns the reconnect policy; the client performs
+one connection transaction per attempt with no internal retry loop, so nested
+retries cannot multiply network traffic. Backoff is reset after successful
+connection, foreground resume, and manual reconnect, remains bounded without
+overflow, and is not advanced while the activity is in the background or when a
+lifecycle generation changes. Coroutine cancellation is preserved and real
+failure details are surfaced to the connection UI without emitting spurious
+errors on background transitions.
 
 Loopback enforcement uses the direct request client address. A deployment must
 not place an untrusted reverse proxy in front of this development-only endpoint

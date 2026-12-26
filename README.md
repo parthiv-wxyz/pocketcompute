@@ -157,19 +157,58 @@ adb devices -l
 ```
 
 The only usable state is `device`; `unauthorized` requires accepting the device
-prompt and `offline` requires reconnecting or restarting ADB. Configure
-`POCKETCOMPUTE_ADB_PATH` when `adb` is not on `PATH`, and set
-`POCKETCOMPUTE_USB_PORT` to the coordinator port when it is not `8000`. The
-coordinator must remain bound to `127.0.0.1` for this unauthenticated local
-development announcement. The Windows ADB adapter runs the equivalent of:
+prompt and `offline` requires reconnecting or restarting ADB. ADB is discovered
+automatically in this order and verified with a bounded `adb version` check
+(`shell=False`, fixed arguments):
+
+1. Explicit `POCKETCOMPUTE_ADB_PATH` (if set and invalid, startup fails with a clear configuration error).
+2. `ANDROID_HOME/platform-tools/adb.exe`
+3. `ANDROID_SDK_ROOT/platform-tools/adb.exe`
+4. `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`
+5. `adb` on `PATH`
+
+If no SDK/ADB installation is found and no explicit override is set, the
+coordinator logs a warning and continues serving the HTTP API with USB
+auto-monitoring disabled. Set `POCKETCOMPUTE_USB_PORT` to the coordinator port
+when it is not `8000`. The coordinator must remain bound to `127.0.0.1` for this
+unauthenticated local development announcement. The Windows ADB adapter runs the equivalent of:
 
 ```text
 adb -s <serial> reverse tcp:<port> tcp:<port>
 ```
 
-The Android worker then checks `/health`, `/api/v1/handshake`, and announces
-its app/device identity through the loopback-only connectivity endpoint. ADB
-forwarding is not pairing or authentication and is not a production transport.
+When the coordinator runs from environment configuration
+(`python -m services.coordinator`), its lifecycle-aware `UsbDeviceMonitor`
+automatically monitors ADB devices via bounded polling (`shell=False`, fixed
+argument lists), tracks `device`/`unauthorized`/`offline`/`unknown` states,
+preserves explicit device selection (`POCKETCOMPUTE_ADB_SERIAL`), replaces
+missing or stale reverse mappings without touching unrelated mappings, verifies
+the mapping exists before marking the transport forwarded, retries transient
+failures and ADB server restarts with bounded exponential backoff, and stops
+cleanly on coordinator shutdown. Set `POCKETCOMPUTE_USB_AUTO_MONITOR=false` to
+disable automatic monitoring.
+
+When USB is reconnected, Windows recreates the reverse rule automatically and
+the Android worker reconnects automatically as long as in-app monitoring is
+enabled; if the user manually pressed Disconnect in the Android app, that choice
+is preserved.
+
+The Android worker checks `/health`, `/api/v1/handshake`, and announces its
+app/device identity through the loopback-only connectivity endpoint. Monitoring
+is foreground-scoped only (no permanent background service): while the activity
+is in the foreground and monitoring is enabled, it automatically polls health,
+reconnects with bounded exponential backoff owned by the monitor (with no
+internal client retry loop), and performs an immediate check on foreground
+resume. Manual Connect/Disconnect/Retry controls in the UI let the user pause
+monitoring (cancelling active HTTP work and suppressing automatic reconnection
+even across background/foreground transitions, without removing ADB reverse
+forwarding) or resume monitoring with an immediate connection attempt.
+Backgrounding stops polling and disconnects the development transport,
+offloading blocking socket cleanup to a single shared bounded daemon dispatcher
+(`AbortPolicy`). Connection attempts are lifecycle-generation gated so stale
+responses cannot publish `CONNECTING` or `CONNECTED` or overwrite newer
+connection state. ADB forwarding is not pairing or authentication and is not a
+production transport.
 
 ## Connectivity & Benchmark Status
 

@@ -19,6 +19,7 @@ class CoordinatorConfig:
     max_pending_pairings: int = 100
     websocket_idle_timeout_seconds: int = 120
     protocol_version: str = "1.0.0"
+    usb_auto_monitor: bool = False
 
     @classmethod
     def from_environment(cls, database_path: Path | None = None) -> "CoordinatorConfig":
@@ -44,10 +45,13 @@ class CoordinatorConfig:
             raise ValueError("POCKETCOMPUTE_PORT must be an integer between 1 and 65535") from exc
         if not 1 <= port <= 65535:
             raise ValueError("POCKETCOMPUTE_PORT must be between 1 and 65535")
+        raw_auto_monitor = os.getenv("POCKETCOMPUTE_USB_AUTO_MONITOR", "true").strip().lower()
+        usb_auto_monitor = raw_auto_monitor not in {"0", "false", "no", "off"}
         return cls(
             database_path=database_path or Path(os.getenv("POCKETCOMPUTE_DATABASE", default_db)),
             admin_token=configured_token,
             coordinator_id=os.getenv("POCKETCOMPUTE_COORDINATOR_ID", "windows-coordinator"),
             host=host,
             port=port,
+            usb_auto_monitor=usb_auto_monitor,
         )

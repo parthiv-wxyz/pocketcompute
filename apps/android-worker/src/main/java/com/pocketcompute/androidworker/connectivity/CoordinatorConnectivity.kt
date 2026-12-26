@@ -8,17 +8,26 @@ import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 
 const val MAX_RESPONSE_BODY_BYTES = 64 * 1024
 
@@ -42,11 +51,31 @@ enum class ConnectivityState { DISCONNECTED, CONNECTING, RETRYING, CONNECTED, FA
 
 data class ConnectivityResult(val state: ConnectivityState, val attempts: Int, val error: String? = null)
 
+data class ConnectivityMonitorConfig(
+    val healthPollIntervalMillis: Long = 15_000L,
+    val initialBackoffMillis: Long = 1_000L,
+    val maxBackoffMillis: Long = 30_000L,
+) {
+    init {
+        require(healthPollIntervalMillis > 0) { "healthPollIntervalMillis must be positive" }
+        require(initialBackoffMillis > 0) { "initialBackoffMillis must be positive" }
+        require(maxBackoffMillis >= initialBackoffMillis) { "maxBackoffMillis must not be less than initialBackoffMillis" }
+    }
+}
+
 data class HttpResponse(val statusCode: Int, val body: String)
 
 class HttpStatusException(val statusCode: Int) : IOException("coordinator returned HTTP $statusCode")
 
 class InvalidResponseException(message: String) : IOException(message)
+
+interface ConnectivitySession {
+    val state: ConnectivityState
+    val lastError: String?
+    suspend fun connect(canStart: () -> Boolean = { true }): ConnectivityResult
+    suspend fun checkHealth(canContinue: () -> Boolean = { true }): Boolean
+    fun disconnect()
+}
 
 fun interface HttpTransport {
     suspend fun request(method: String, url: String, body: String?, connectTimeoutMillis: Int, readTimeoutMillis: Int): HttpResponse
@@ -54,15 +83,114 @@ fun interface HttpTransport {
 
 interface CancellableHttpTransport : HttpTransport {
     fun cancel()
+    fun close()
 }
 
-class UrlConnectionTransport : CancellableHttpTransport {
+internal class CancellationDispatcher(
+    private val maxPendingCancellations: Int = DEFAULT_MAX_PENDING_CANCELLATIONS,
+    internal val executor: ThreadPoolExecutor = defaultExecutor(),
+) {
+    init {
+        require(maxPendingCancellations > 0) { "maxPendingCancellations must be positive" }
+    }
+
+    private val lock = Any()
+    private val pending = ArrayDeque<HttpURLConnection>()
+    private val scheduled = AtomicBoolean(false)
+
+    fun submit(connection: HttpURLConnection) {
+        synchronized(lock) {
+            if (pending.none { it === connection }) {
+                if (pending.size >= maxPendingCancellations) {
+                    pending.removeFirst()
+                }
+                pending.addLast(connection)
+            }
+        }
+        schedule()
+    }
+
+    internal fun pendingCount(): Int = synchronized(lock) { pending.size }
+
+    internal fun isScheduled(): Boolean = scheduled.get()
+
+    private fun schedule() {
+        if (!scheduled.compareAndSet(false, true)) return
+        var submitted = false
+        try {
+            executor.execute {
+                try {
+                    while (true) {
+                        val connection = synchronized(lock) {
+                            pending.removeFirstOrNull()
+                        } ?: break
+                        safelyDisconnect(connection)
+                    }
+                } finally {
+                    scheduled.set(false)
+                    val hasMore = synchronized(lock) { pending.isNotEmpty() }
+                    if (hasMore) schedule()
+                }
+            }
+            submitted = true
+        } catch (_: Exception) {
+            // Cancellation is best effort; request timeouts remain the final boundary.
+        } finally {
+            if (!submitted) scheduled.set(false)
+        }
+    }
+
+    fun safelyDisconnect(connection: HttpURLConnection) {
+        try {
+            connection.disconnect()
+        } catch (_: Exception) {
+            // Cancellation is best effort; the request's timeout remains the
+            // final cleanup boundary if the platform rejects disconnect().
+        }
+    }
+
+    companion object {
+        internal const val DEFAULT_MAX_PENDING_CANCELLATIONS = 64
+
+        internal fun defaultExecutor(): ThreadPoolExecutor = ThreadPoolExecutor(
+            1,
+            1,
+            1L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(1),
+            { runnable -> Thread(runnable, "pocketcompute-http-cancel").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy(),
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+}
+
+internal val HttpCancellationDispatcher = CancellationDispatcher()
+
+class UrlConnectionTransport internal constructor(
+    private val connectionFactory: (String) -> HttpURLConnection = { url -> URL(url).openConnection() as HttpURLConnection },
+) : CancellableHttpTransport {
+    constructor() : this({ url -> URL(url).openConnection() as HttpURLConnection })
+
     private val activeLock = Any()
     @Volatile private var activeConnection: HttpURLConnection? = null
+    private var cancellationEpoch = 0L
 
     override suspend fun request(method: String, url: String, body: String?, connectTimeoutMillis: Int, readTimeoutMillis: Int): HttpResponse {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        synchronized(activeLock) { activeConnection = connection }
+        currentCoroutineContext().ensureActive()
+        val requestEpoch = synchronized(activeLock) { cancellationEpoch }
+        val connection = connectionFactory(url)
+        val cancelBeforeRegistration = synchronized(activeLock) {
+            if (requestEpoch != cancellationEpoch) {
+                true
+            } else {
+                activeConnection = connection
+                false
+            }
+        }
+        if (cancelBeforeRegistration) {
+            HttpCancellationDispatcher.safelyDisconnect(connection)
+            throw CancellationException("HTTP request cancelled before registration")
+        }
         return try {
             connection.requestMethod = method
             connection.instanceFollowRedirects = false
@@ -76,25 +204,40 @@ class UrlConnectionTransport : CancellableHttpTransport {
             }
             val status = connection.responseCode
             val stream = if (status in 200..399) connection.inputStream else connection.errorStream
-            val responseBody = stream?.use { readLimited(it) }.orEmpty()
+            val responseBody = stream?.use {
+                readLimited(it) { synchronized(activeLock) { cancellationEpoch != requestEpoch } }
+            }.orEmpty()
             HttpResponse(status, responseBody)
         } finally {
             synchronized(activeLock) {
                 if (activeConnection === connection) activeConnection = null
             }
-            connection.disconnect()
+            HttpCancellationDispatcher.safelyDisconnect(connection)
         }
     }
 
     override fun cancel() {
-        synchronized(activeLock) { activeConnection?.disconnect() }
+        val connection = synchronized(activeLock) {
+            cancellationEpoch += 1
+            activeConnection
+        }
+        if (connection != null) {
+            HttpCancellationDispatcher.submit(connection)
+        }
     }
 
-    private fun readLimited(stream: java.io.InputStream): String {
+    override fun close() {
+        cancel()
+    }
+
+    internal fun hasActiveConnection(): Boolean = synchronized(activeLock) { activeConnection != null }
+
+    private fun readLimited(stream: java.io.InputStream, isCancelled: () -> Boolean): String {
         val output = java.io.ByteArrayOutputStream()
         val buffer = ByteArray(4096)
         var total = 0
         while (true) {
+            if (isCancelled()) throw CancellationException("HTTP request cancelled")
             val count = stream.read(buffer)
             if (count < 0) break
             total += count
@@ -109,85 +252,168 @@ class CoordinatorConnectivityClient(
     private val endpoint: CoordinatorEndpoint,
     private val identity: WorkerIdentity,
     private val transport: HttpTransport = UrlConnectionTransport(),
-    private val maxRetries: Int = 2,
     private val connectTimeoutMillis: Int = 3_000,
     private val readTimeoutMillis: Int = 3_000,
     private val onStateChanged: (ConnectivityState) -> Unit = {},
-) {
-    @Volatile var state: ConnectivityState = ConnectivityState.DISCONNECTED
+) : ConnectivitySession {
+    @Volatile override var state: ConnectivityState = ConnectivityState.DISCONNECTED
         private set
-    private val connecting = AtomicBoolean(false)
-    @Volatile private var disconnected = true
+    @Volatile override var lastError: String? = null
+        private set
+    private val operationLock = Mutex()
+    private val stateLock = Any()
+    private var operationSequence = 0L
+    private var disconnected = true
 
     init {
-        require(maxRetries in 0..5) { "maxRetries must be between 0 and 5" }
         require(connectTimeoutMillis > 0 && readTimeoutMillis > 0) { "timeouts must be positive" }
     }
 
-    suspend fun connect(): ConnectivityResult {
-        if (!connecting.compareAndSet(false, true)) return ConnectivityResult(state, 0, "connection attempt already in progress")
-        disconnected = false
-        var lastError = "coordinator unavailable"
-        try {
-            for (attempt in 1..(maxRetries + 1)) {
-                ensureConnected()
-                setState(if (attempt == 1) ConnectivityState.CONNECTING else ConnectivityState.RETRYING)
-                try {
-                    ensureConnected()
-                    validateHealth(request("GET", endpoint.url("/health")))
-                    ensureConnected()
-                    validateHandshake(request("GET", endpoint.url("/api/v1/handshake")))
-                    ensureConnected()
-                    validateAnnouncement(request("POST", endpoint.url("/api/v1/connectivity/announce"), JsonCodec.announcement(identity)))
-                    ensureConnected()
-                    setState(ConnectivityState.CONNECTED)
-                    return ConnectivityResult(state, attempt)
-                } catch (error: HttpStatusException) {
-                    lastError = error.message ?: "coordinator returned an HTTP error"
-                    if (!isRetryableStatus(error.statusCode)) return failure(attempt, lastError)
-                } catch (error: InvalidResponseException) {
-                    return failure(attempt, error.message ?: "invalid coordinator response")
-                } catch (error: IOException) {
-                    lastError = error.message ?: "coordinator connection failed"
+    override suspend fun connect(canStart: () -> Boolean): ConnectivityResult {
+        currentCoroutineContext().ensureActive()
+        if (!canStart()) return ConnectivityResult(ConnectivityState.DISCONNECTED, 0, "monitor is inactive")
+        if (!operationLock.tryLock()) return ConnectivityResult(currentState(), 0, "connection operation already in progress")
+        return try {
+            val operation = synchronized(stateLock) {
+                if (!canStart()) {
+                    return ConnectivityResult(ConnectivityState.DISCONNECTED, 0, "monitor is inactive")
                 }
-                if (attempt <= maxRetries) delay((attempt * 250L).coerceAtMost(1_000L))
+                if (!disconnected && state == ConnectivityState.CONNECTED) {
+                    return ConnectivityResult(state, 0)
+                }
+                disconnected = false
+                operationSequence += 1
+                val retrying = state == ConnectivityState.FAILED || lastError != null
+                lastError = null
+                publishStateLocked(if (retrying) ConnectivityState.RETRYING else ConnectivityState.CONNECTING)
+                operationSequence
             }
-            return failure(maxRetries + 1, lastError)
-        } catch (_: CancellationException) {
-            if (!disconnected) setState(ConnectivityState.FAILED)
-            throw CancellationException("connection attempt cancelled")
+            try {
+                validateHealth(request("GET", endpoint.url("/health"), operation = operation, canContinue = canStart))
+                validateHandshake(request("GET", endpoint.url("/api/v1/handshake"), operation = operation, canContinue = canStart))
+                validateAnnouncement(request("POST", endpoint.url("/api/v1/connectivity/announce"), JsonCodec.announcement(identity), operation = operation, canContinue = canStart))
+                synchronized(stateLock) {
+                    if (!canStart()) throw CancellationException("monitor lifecycle is stale")
+                    ensureCurrentLocked(operation)
+                    lastError = null
+                    publishStateLocked(ConnectivityState.CONNECTED)
+                    ConnectivityResult(ConnectivityState.CONNECTED, 1)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: HttpStatusException) {
+                failure(error.message ?: "coordinator returned HTTP ${error.statusCode}", operation)
+            } catch (error: InvalidResponseException) {
+                failure(error.message ?: "invalid coordinator response", operation)
+            } catch (error: IOException) {
+                failure(error.message ?: "coordinator connection failed", operation)
+            }
         } finally {
-            connecting.set(false)
+            operationLock.unlock()
         }
     }
 
-    fun disconnect() {
-        disconnected = true
-        setState(ConnectivityState.DISCONNECTED)
+    override fun disconnect() {
+        synchronized(stateLock) {
+            operationSequence += 1
+            disconnected = true
+            lastError = null
+            publishStateLocked(ConnectivityState.DISCONNECTED)
+        }
         (transport as? CancellableHttpTransport)?.cancel()
     }
 
-    private suspend fun request(method: String, url: String, body: String? = null): HttpResponse {
-        ensureConnected()
+    override suspend fun checkHealth(canContinue: () -> Boolean): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!canContinue()) return false
+        if (!operationLock.tryLock()) return false
+        return try {
+            val operation = synchronized(stateLock) {
+                if (!canContinue() || disconnected || state != ConnectivityState.CONNECTED) {
+                    return false
+                }
+                operationSequence
+            }
+            try {
+                validateHealth(request("GET", endpoint.url("/health"), operation = operation, canContinue = canContinue))
+                ensureCurrent(operation, canContinue)
+                true
+            } catch (error: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw error
+                false
+            } catch (error: HttpStatusException) {
+                healthFailure(error.message ?: "coordinator health check failed", operation)
+                false
+            } catch (error: InvalidResponseException) {
+                healthFailure(error.message ?: "invalid health response", operation)
+                false
+            } catch (error: IOException) {
+                healthFailure(error.message ?: "coordinator health check failed", operation)
+                false
+            }
+        } finally {
+            operationLock.unlock()
+        }
+    }
+
+    private suspend fun request(method: String, url: String, body: String? = null, operation: Long, canContinue: () -> Boolean): HttpResponse {
+        ensureCurrent(operation, canContinue)
         val response = transport.request(method, url, body, connectTimeoutMillis, readTimeoutMillis)
-        ensureConnected()
+        ensureCurrent(operation, canContinue)
         if (response.statusCode !in 200..299) throw HttpStatusException(response.statusCode)
         return response
     }
 
-    private suspend fun ensureConnected() {
+    private suspend fun ensureCurrent(operation: Long, canContinue: () -> Boolean) {
         currentCoroutineContext().ensureActive()
-        if (disconnected) throw CancellationException("connection was disconnected")
+        if (!canContinue()) throw CancellationException("monitor lifecycle is stale")
+        synchronized(stateLock) { ensureCurrentLocked(operation) }
     }
 
-    private fun failure(attempts: Int, error: String): ConnectivityResult {
-        if (!disconnected) setState(ConnectivityState.FAILED)
-        return ConnectivityResult(state, attempts, error)
+    private fun ensureCurrentLocked(operation: Long) {
+        if (disconnected || operationSequence != operation) throw CancellationException("connection operation is stale")
     }
 
-    private fun setState(value: ConnectivityState) {
+    private fun failure(error: String, operation: Long): ConnectivityResult = synchronized(stateLock) {
+        if (operationSequence == operation && !disconnected) {
+            lastError = error
+            publishStateLocked(ConnectivityState.FAILED)
+            ConnectivityResult(ConnectivityState.FAILED, 1, error)
+        } else {
+            ConnectivityResult(state, 1, error)
+        }
+    }
+
+    private fun healthFailure(error: String, operation: Long) {
+        var invalidate = false
+        synchronized(stateLock) {
+            if (operationSequence == operation && !disconnected) {
+                operationSequence += 1
+                disconnected = true
+                lastError = error
+                publishStateLocked(ConnectivityState.DISCONNECTED)
+                invalidate = true
+            }
+        }
+        if (invalidate) (transport as? CancellableHttpTransport)?.cancel()
+    }
+
+    private fun currentState(): ConnectivityState = synchronized(stateLock) { state }
+
+    private fun publishStateLocked(value: ConnectivityState) {
         state = value
-        onStateChanged(value)
+        try {
+            onStateChanged(value)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Listener exceptions must not corrupt connectivity state transitions.
+        }
+    }
+
+    fun close() {
+        disconnect()
+        (transport as? CancellableHttpTransport)?.close()
     }
 
     private fun validateHealth(response: HttpResponse) {
@@ -227,7 +453,6 @@ class CoordinatorConnectivityClient(
         if (json.opt(field) !is String || json.getString(field) != expected) throw InvalidResponseException("invalid coordinator response field: $field")
     }
 
-    private fun isRetryableStatus(status: Int): Boolean = status == 408 || status == 429 || status >= 500
 }
 
 internal object JsonCodec {
@@ -250,30 +475,343 @@ internal object JsonCodec {
     }
 }
 
-class CoordinatorConnectivityViewModel(application: Application) : AndroidViewModel(application) {
-    val state = MutableStateFlow(ConnectivityState.DISCONNECTED)
-    val error = MutableStateFlow<String?>(null)
-    @Volatile private var cleared = false
-    private val client = CoordinatorConnectivityClient(
-        endpoint = CoordinatorEndpointPreferences.load(application),
-        identity = AndroidWorkerIdentity.from(application),
-        onStateChanged = { if (!cleared) state.value = it },
-    )
+class CoordinatorConnectivityMonitor(
+    private val session: ConnectivitySession,
+    private val config: ConnectivityMonitorConfig = ConnectivityMonitorConfig(),
+    private val onError: (String?) -> Unit = {},
+) {
+    private data class LifecycleState(
+        val foreground: Boolean,
+        val monitoringEnabled: Boolean,
+        val generation: Long,
+    ) {
+        val active: Boolean get() = foreground && monitoringEnabled
+    }
 
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
+    private val wakeRequests = Channel<Unit>(Channel.CONFLATED)
+    private val monitorLock = Any()
+    private val resetBackoff = AtomicBoolean(false)
+    // Lifecycle snapshots are mutated exclusively under monitorLock and read
+    // lock-free so session.connect()/checkHealth() callbacks never create a
+    // stateLock -> monitorLock inversion with setActive()/setMonitoringEnabled()/stop().
+    private val lifecycleState = AtomicReference(
+        LifecycleState(foreground = false, monitoringEnabled = true, generation = 0L),
+    )
+    private var monitorJob: Job? = null
+
+    fun start(scope: CoroutineScope) {
+        synchronized(monitorLock) {
+            if (monitorJob?.isActive == true) return
+            monitorJob = scope.launch(Dispatchers.IO) { runLoop() }
+        }
+    }
+
+    fun setActive(value: Boolean) {
+        var shouldWake = false
+        synchronized(monitorLock) {
+            val current = lifecycleState.get()
+            val nextActive = value && current.monitoringEnabled
+            val nextGeneration = if (current.active != nextActive) {
+                current.generation + 1
+            } else {
+                current.generation
+            }
+            val next = current.copy(foreground = value, generation = nextGeneration)
+            lifecycleState.set(next)
+            if (next.active) {
+                resetBackoff.set(true)
+                shouldWake = true
+            }
+            if (!next.active) {
+                try {
+                    session.disconnect()
+                } catch (_: Exception) {
+                    // Best-effort disconnect on background transition.
+                }
+                if (current.active) shouldWake = true
+            }
+        }
+        if (shouldWake) wakeRequests.trySend(Unit)
+    }
+
+    fun setMonitoringEnabled(enabled: Boolean) {
+        var shouldWake = false
+        synchronized(monitorLock) {
+            val current = lifecycleState.get()
+            val nextGeneration = if (current.monitoringEnabled != enabled) {
+                current.generation + 1
+            } else {
+                current.generation
+            }
+            val next = current.copy(monitoringEnabled = enabled, generation = nextGeneration)
+            lifecycleState.set(next)
+            if (enabled) {
+                resetBackoff.set(true)
+                shouldWake = next.active && (
+                    !current.monitoringEnabled ||
+                        session.state == ConnectivityState.DISCONNECTED ||
+                        session.state == ConnectivityState.FAILED
+                    )
+            } else {
+                try {
+                    session.disconnect()
+                } catch (_: Exception) {
+                    // Best-effort disconnect on manual pause.
+                }
+                shouldWake = true
+            }
+        }
+        if (shouldWake) wakeRequests.trySend(Unit)
+    }
+
+    fun isMonitoringEnabled(): Boolean = lifecycleState.get().monitoringEnabled
+
+    fun requestImmediateCheck() {
+        if (isActive()) wakeRequests.trySend(Unit)
+    }
+
+    fun stop() {
+        synchronized(monitorLock) {
+            val current = lifecycleState.get()
+            lifecycleState.set(current.copy(foreground = false, generation = current.generation + 1))
             try {
-                val result = client.connect()
-                if (!cleared) error.value = result.error
+                session.disconnect()
+            } catch (_: Exception) {
+                // Best-effort disconnect on monitor stop.
+            } finally {
+                monitorJob?.cancel()
+                monitorJob = null
+            }
+        }
+        // The channel deliberately remains open for the lifetime of the monitor
+        // object. Cancellation of the job is the lifecycle boundary; closing a
+        // channel here races with a later foreground transition and can throw
+        // ClosedReceiveChannelException.
+    }
+
+    private suspend fun runLoop() {
+        var backoff = config.initialBackoffMillis
+        while (currentCoroutineContext().isActive) {
+            var activeGeneration: Long? = null
+            try {
+                val snapshot = lifecycleState.get()
+                if (!snapshot.active) {
+                    wakeRequests.receive()
+                    continue
+                }
+                activeGeneration = snapshot.generation
+                drainWakeRequests()
+                if (resetBackoff.compareAndSet(true, false)) backoff = config.initialBackoffMillis
+                if (!isGenerationCurrent(activeGeneration)) continue
+                if (session.state != ConnectivityState.CONNECTED) {
+                    val result = session.connect { isGenerationCurrent(activeGeneration) }
+                    if (!isGenerationCurrent(activeGeneration)) continue
+                    if (result.state == ConnectivityState.CONNECTED) {
+                        backoff = config.initialBackoffMillis
+                        reportError(activeGeneration, null)
+                        waitForNextCheck(config.healthPollIntervalMillis)
+                    } else {
+                        reportError(activeGeneration, result.error ?: session.lastError)
+                        backoff = waitAndAdvanceBackoff(backoff, activeGeneration)
+                    }
+                } else if (session.checkHealth { isGenerationCurrent(activeGeneration) }) {
+                    if (!isGenerationCurrent(activeGeneration)) continue
+                    backoff = config.initialBackoffMillis
+                    reportError(activeGeneration, null)
+                    waitForNextCheck(config.healthPollIntervalMillis)
+                } else {
+                    if (!isGenerationCurrent(activeGeneration)) continue
+                    reportError(activeGeneration, session.lastError ?: "coordinator health check failed")
+                    backoff = waitAndAdvanceBackoff(backoff, activeGeneration)
+                }
             } catch (_: CancellationException) {
-                // Expected during lifecycle teardown.
+                if (!currentCoroutineContext().isActive) return
+                val generation = activeGeneration
+                // A lifecycle disconnect can cancel an in-flight request just as
+                // foreground resumes. Never let that race terminate monitoring,
+                // and do not back off when the lifecycle generation has changed.
+                if (generation != null && isGenerationCurrent(generation)) {
+                    backoff = waitAndAdvanceBackoff(backoff, generation)
+                }
+            } catch (error: Exception) {
+                if (!currentCoroutineContext().isActive) return
+                val generation = activeGeneration
+                if (generation != null && !isGenerationCurrent(generation)) continue
+                if (generation == null && !isActive()) continue
+                try {
+                    session.disconnect()
+                } catch (_: Exception) {
+                    // Best-effort cleanup after unexpected failure.
+                }
+                reportError(generation, error.message ?: "unexpected connectivity monitor failure")
+                if (generation != null && isGenerationCurrent(generation)) {
+                    backoff = waitAndAdvanceBackoff(backoff, generation)
+                }
             }
         }
     }
 
+    private fun isActive(): Boolean = lifecycleState.get().active
+
+    private fun isGenerationCurrent(generation: Long): Boolean {
+        val snapshot = lifecycleState.get()
+        return snapshot.active && snapshot.generation == generation
+    }
+
+    private fun drainWakeRequests() {
+        while (wakeRequests.tryReceive().isSuccess) {
+            // Consume stale wake signals accumulated prior to starting this cycle.
+        }
+    }
+
+    private fun reportError(generation: Long?, message: String?) {
+        synchronized(monitorLock) {
+            val snapshot = lifecycleState.get()
+            if (!snapshot.active || (generation != null && snapshot.generation != generation)) return
+            try {
+                onError(message)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Error listener failures must not terminate monitoring.
+            }
+        }
+    }
+
+    private fun nextBackoff(current: Long): Long =
+        if (current >= config.maxBackoffMillis || current > config.maxBackoffMillis / 2) {
+            config.maxBackoffMillis
+        } else {
+            current * 2
+        }
+
+    private suspend fun waitAndAdvanceBackoff(current: Long, generation: Long): Long {
+        waitForNextCheck(current)
+        return if (isGenerationCurrent(generation)) nextBackoff(current) else config.initialBackoffMillis
+    }
+
+    private suspend fun waitForNextCheck(timeoutMillis: Long) {
+        withTimeoutOrNull(timeoutMillis) { wakeRequests.receive() }
+    }
+}
+
+internal class CoordinatorConnectivityController(
+    private val monitor: CoordinatorConnectivityMonitor,
+    val state: MutableStateFlow<ConnectivityState>,
+    val error: MutableStateFlow<String?>,
+    val monitoringEnabled: MutableStateFlow<Boolean>,
+    scope: CoroutineScope,
+    private val onDispose: () -> Unit = {},
+) {
+    private val controlLock = Any()
+    @Volatile private var cleared = false
+
+    init {
+        monitor.start(scope)
+    }
+
+    fun onForeground() {
+        synchronized(controlLock) {
+            if (!cleared) monitor.setActive(true)
+        }
+    }
+
+    fun onBackground() {
+        synchronized(controlLock) {
+            if (!cleared) {
+                monitor.setActive(false)
+                error.value = null
+            }
+        }
+    }
+
+    fun connect() {
+        synchronized(controlLock) {
+            if (cleared) return
+            val currentState = state.value
+            if (monitoringEnabled.value && (
+                    currentState == ConnectivityState.CONNECTING ||
+                        currentState == ConnectivityState.RETRYING ||
+                        currentState == ConnectivityState.CONNECTED
+                    )
+            ) {
+                return
+            }
+            error.value = null
+            monitoringEnabled.value = true
+            monitor.setMonitoringEnabled(true)
+        }
+    }
+
+    fun disconnect() {
+        synchronized(controlLock) {
+            if (cleared) return
+            monitoringEnabled.value = false
+            monitor.setMonitoringEnabled(false)
+            error.value = null
+        }
+    }
+
+    fun dispose() {
+        synchronized(controlLock) {
+            if (cleared) return
+            cleared = true
+            monitor.stop()
+            onDispose()
+        }
+    }
+}
+
+class CoordinatorConnectivityViewModel(application: Application) : AndroidViewModel(application) {
+    val state = MutableStateFlow(ConnectivityState.DISCONNECTED)
+    val error = MutableStateFlow<String?>(null)
+    val monitoringEnabled = MutableStateFlow(true)
+    @Volatile private var cleared = false
+    private val client = CoordinatorConnectivityClient(
+        endpoint = CoordinatorEndpointPreferences.load(application),
+        identity = AndroidWorkerIdentity.from(application),
+        onStateChanged = {
+            if (!cleared) {
+                state.value = it
+                if (it == ConnectivityState.CONNECTED) error.value = null
+            }
+        },
+    )
+    private val monitor = CoordinatorConnectivityMonitor(
+        client,
+        onError = { if (!cleared) error.value = it },
+    )
+    private val controller = CoordinatorConnectivityController(
+        monitor = monitor,
+        state = state,
+        error = error,
+        monitoringEnabled = monitoringEnabled,
+        scope = viewModelScope,
+        onDispose = {
+            cleared = true
+            client.close()
+        },
+    )
+
+    fun onForeground() {
+        controller.onForeground()
+    }
+
+    fun onBackground() {
+        controller.onBackground()
+    }
+
+    fun connect() {
+        controller.connect()
+    }
+
+    fun disconnect() {
+        controller.disconnect()
+    }
+
     override fun onCleared() {
         cleared = true
-        client.disconnect()
+        controller.dispose()
         super.onCleared()
     }
 }
@@ -298,13 +836,15 @@ object CoordinatorEndpointPreferences {
 
     fun load(context: Context): CoordinatorEndpoint {
         val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return runCatching {
+        return try {
             CoordinatorEndpoint(
                 preferences.getString(HOST, "127.0.0.1") ?: "127.0.0.1",
                 preferences.getInt(PORT, 8000),
                 preferences.getString(COORDINATOR_ID, "windows-coordinator") ?: "windows-coordinator",
             )
-        }.getOrDefault(CoordinatorEndpoint())
+        } catch (_: Exception) {
+            CoordinatorEndpoint()
+        }
     }
 
     fun save(context: Context, endpoint: CoordinatorEndpoint) {

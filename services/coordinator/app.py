@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import secrets
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -43,7 +46,18 @@ from shared.protocol.models import (
 )
 from shared.protocol.connectivity import ConnectivityAnnouncement, ConnectivityResponse
 
+from .adb import (
+    AdbClient,
+    AdbConfigurationError,
+    AdbDiscoveryResult,
+    AdbError,
+    UsbDeviceMonitor,
+    UsbTransportManager,
+    discover_adb_config,
+)
 from .config import CoordinatorConfig
+
+logger = logging.getLogger(__name__)
 from .connections import ActiveConnection, ConnectionRegistry, close_websocket
 from .db import Database, decode_time, utc_now
 from .security import SessionCleanupGate, new_token, token_hash, tokens_match
@@ -58,7 +72,14 @@ class AuthenticatedPrincipal:
     node: object
 
 
-def create_app(database_path: Path | None = None, *, admin_token: str | None = None, config: CoordinatorConfig | None = None) -> FastAPI:
+def create_app(
+    database_path: Path | None = None,
+    *,
+    admin_token: str | None = None,
+    config: CoordinatorConfig | None = None,
+    usb_monitor: UsbDeviceMonitor | None = None,
+    adb_config_resolver=discover_adb_config,
+) -> FastAPI:
     """Build an app and initialize its database explicitly; no import-time app exists."""
     if config is not None:
         runtime_config = config
@@ -72,11 +93,71 @@ def create_app(database_path: Path | None = None, *, admin_token: str | None = N
     else:
         runtime_config = CoordinatorConfig.from_environment(database_path)
     database = Database(runtime_config.database_path)
-    app = FastAPI(title="PocketCompute Coordinator", version=runtime_config.protocol_version)
+    initial_usb_monitor = usb_monitor
+    managed_usb_monitor: UsbDeviceMonitor | None = initial_usb_monitor
+    discovery_result: AdbDiscoveryResult | None = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal managed_usb_monitor, discovery_result
+        logger.info(
+            "Starting PocketCompute coordinator on %s:%d (usb_auto_monitor=%s)",
+            runtime_config.host,
+            runtime_config.port,
+            runtime_config.usb_auto_monitor or initial_usb_monitor is not None,
+        )
+        if managed_usb_monitor is None and runtime_config.usb_auto_monitor:
+            try:
+                adb_config, discovery_result = await asyncio.to_thread(
+                    adb_config_resolver,
+                    default_port=runtime_config.port,
+                )
+            except AdbConfigurationError as exc:
+                logger.error("ADB discovery failed due to invalid explicit configuration: %s", exc)
+                raise
+            except AdbError as exc:
+                logger.warning("ADB discovery failed; USB auto-monitoring disabled: %s", exc)
+                _app.state.adb_discovery = None
+                _app.state.usb_monitor = None
+                _app.state.usb_transport = None
+            else:
+                logger.info(
+                    "ADB discovered: %s (source=%s, version=%s)",
+                    discovery_result.executable,
+                    discovery_result.source,
+                    discovery_result.version,
+                )
+                managed_usb_monitor = UsbDeviceMonitor(UsbTransportManager(AdbClient(adb_config)))
+                _app.state.adb_discovery = discovery_result
+                _app.state.usb_monitor = managed_usb_monitor
+                _app.state.usb_transport = managed_usb_monitor.manager
+
+        if managed_usb_monitor is not None:
+            started = managed_usb_monitor.start()
+            snapshot = managed_usb_monitor.manager.snapshot()
+            logger.info(
+                "USB monitor %s (state=%s, forwarded=%s, selected_serial=%s)",
+                "started" if started else "already running",
+                snapshot["state"],
+                snapshot["forwarded"],
+                snapshot["selected_serial"] or "auto",
+            )
+        try:
+            yield
+        finally:
+            if managed_usb_monitor is not None:
+                await asyncio.to_thread(managed_usb_monitor.stop, remove_forward=True)
+                snapshot = managed_usb_monitor.manager.snapshot()
+                logger.info("USB monitor stopped (state=%s, forwarded=%s)", snapshot["state"], snapshot["forwarded"])
+
+    app = FastAPI(title="PocketCompute Coordinator", version=runtime_config.protocol_version, lifespan=lifespan)
     app.state.config = runtime_config
     app.state.database = database
     app.state.connections = ConnectionRegistry()
     app.state.session_cleanup = SessionCleanupGate()
+    app.state.adb_discovery = discovery_result
+    app.state.usb_monitor = managed_usb_monitor
+    app.state.usb_transport = managed_usb_monitor.manager if managed_usb_monitor is not None else None
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from unittest.mock import Mock
 
 import pytest
@@ -8,10 +10,13 @@ from services.coordinator.adb import (
     AdbClient,
     AdbCommandError,
     AdbConfig,
+    AdbConfigurationError,
     AdbDeviceState,
     AdbTimeoutError,
     AdbUnavailableError,
+    discover_adb_config,
     is_valid_serial,
+    resolve_adb_executable,
 )
 
 
@@ -146,3 +151,163 @@ def test_adb_unavailable_is_explicit():
 def test_adb_configuration_boundaries(kwargs):
     with pytest.raises(ValueError):
         AdbConfig(**kwargs)
+
+
+def test_resolve_adb_prefers_explicit_configuration():
+    explicit = os.path.join("C:\\custom", "platform-tools", "adb.exe")
+    runner = Mock(return_value=completed("Android Debug Bridge version 1.0.41\nVersion 35.0.0\n"))
+
+    result = resolve_adb_executable(
+        env={
+            "POCKETCOMPUTE_ADB_PATH": explicit,
+            "ANDROID_HOME": "C:\\android-home",
+            "ANDROID_SDK_ROOT": "C:\\sdk-root",
+            "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local",
+        },
+        is_file=lambda p: p == explicit,
+        path_lookup=lambda _name: "C:\\path\\adb.exe",
+        runner=runner,
+    )
+
+    assert result.executable == explicit
+    assert result.source == "explicit"
+    assert result.version == "Android Debug Bridge version 1.0.41"
+    assert runner.call_args.args[0] == [explicit, "version"]
+    assert runner.call_args.kwargs["shell"] is False
+
+
+def test_resolve_adb_from_android_home():
+    expected = os.path.join("C:\\android-home", "platform-tools", "adb.exe")
+    runner = Mock(return_value=completed("Android Debug Bridge version 1.0.41\n"))
+
+    result = resolve_adb_executable(
+        env={
+            "ANDROID_HOME": "C:\\android-home",
+            "ANDROID_SDK_ROOT": "C:\\sdk-root",
+            "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local",
+        },
+        is_file=lambda p: p == expected,
+        path_lookup=lambda _name: "C:\\path\\adb.exe",
+        runner=runner,
+    )
+
+    assert result.executable == expected
+    assert result.source == "ANDROID_HOME"
+
+
+def test_resolve_adb_from_android_sdk_root():
+    expected = os.path.join("C:\\sdk-root", "platform-tools", "adb.exe")
+    runner = Mock(return_value=completed("Android Debug Bridge version 1.0.41\n"))
+
+    result = resolve_adb_executable(
+        env={
+            "ANDROID_HOME": "C:\\missing-home",
+            "ANDROID_SDK_ROOT": "C:\\sdk-root",
+            "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local",
+        },
+        is_file=lambda p: p == expected,
+        path_lookup=lambda _name: "C:\\path\\adb.exe",
+        runner=runner,
+    )
+
+    assert result.executable == expected
+    assert result.source == "ANDROID_SDK_ROOT"
+
+
+def test_resolve_adb_from_windows_default_localappdata():
+    local_app_data = "C:\\Users\\test\\AppData\\Local"
+    expected = os.path.join(local_app_data, "Android", "Sdk", "platform-tools", "adb.exe")
+    runner = Mock(return_value=completed("Android Debug Bridge version 1.0.41\n"))
+
+    result = resolve_adb_executable(
+        env={"LOCALAPPDATA": local_app_data},
+        is_file=lambda p: p == expected,
+        path_lookup=lambda _name: "C:\\path\\adb.exe",
+        runner=runner,
+    )
+
+    assert result.executable == expected
+    assert result.source == "LOCALAPPDATA"
+
+
+def test_resolve_adb_from_path_fallback():
+    path_adb = "C:\\platform-tools\\adb.exe"
+    runner = Mock(return_value=completed("Android Debug Bridge version 1.0.41\n"))
+
+    result = resolve_adb_executable(
+        env={"LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local"},
+        is_file=lambda p: p == path_adb,
+        path_lookup=lambda name: path_adb if name == "adb" else None,
+        runner=runner,
+    )
+
+    assert result.executable == path_adb
+    assert result.source == "PATH"
+
+
+@pytest.mark.parametrize("bad_value", ["", "   ", "-adb", "C:\\missing\\adb.exe"])
+def test_resolve_adb_rejects_invalid_explicit_path(bad_value):
+    valid_fallback = os.path.join("C:\\android-home", "platform-tools", "adb.exe")
+    with pytest.raises(AdbConfigurationError):
+        resolve_adb_executable(
+            env={"POCKETCOMPUTE_ADB_PATH": bad_value, "ANDROID_HOME": "C:\\android-home"},
+            is_file=lambda p: p == valid_fallback,
+            path_lookup=lambda _name: valid_fallback,
+            runner=Mock(return_value=completed("Android Debug Bridge version 1.0.41\n")),
+        )
+
+
+def test_resolve_adb_raises_when_no_installation_found():
+    with pytest.raises(AdbUnavailableError, match="Install Android SDK Platform-Tools"):
+        resolve_adb_executable(
+            env={"ANDROID_HOME": "C:\\missing-sdk", "LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local"},
+            is_file=lambda _p: False,
+            path_lookup=lambda _name: None,
+            runner=Mock(),
+        )
+
+
+def test_resolve_adb_skips_failing_version_check_and_raises_when_all_fail():
+    home_adb = os.path.join("C:\\android-home", "platform-tools", "adb.exe")
+    sdk_adb = os.path.join("C:\\sdk-root", "platform-tools", "adb.exe")
+
+    def fake_runner(cmd, **kwargs):
+        assert kwargs["shell"] is False
+        if cmd[0] == home_adb:
+            return completed(stderr="broken binary", returncode=1)
+        if cmd[0] == sdk_adb:
+            return completed("Android Debug Bridge version 1.0.41\n")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    result = resolve_adb_executable(
+        env={"ANDROID_HOME": "C:\\android-home", "ANDROID_SDK_ROOT": "C:\\sdk-root"},
+        is_file=lambda p: p in {home_adb, sdk_adb},
+        path_lookup=lambda _name: None,
+        runner=fake_runner,
+    )
+    assert result.executable == sdk_adb
+    assert result.source == "ANDROID_SDK_ROOT"
+
+    # When version probe times out on the only candidate, raises AdbUnavailableError.
+    with pytest.raises(AdbUnavailableError, match="timed out"):
+        resolve_adb_executable(
+            env={"ANDROID_HOME": "C:\\android-home"},
+            is_file=lambda p: p == home_adb,
+            path_lookup=lambda _name: None,
+            runner=Mock(side_effect=subprocess.TimeoutExpired("adb", 5)),
+        )
+
+
+def test_discover_adb_config_preserves_port_and_serial():
+    home_adb = os.path.join("C:\\android-home", "platform-tools", "adb.exe")
+    config, discovery = discover_adb_config(
+        default_port=8123,
+        env={"ANDROID_HOME": "C:\\android-home", "POCKETCOMPUTE_ADB_SERIAL": "phone-42"},
+        is_file=lambda p: p == home_adb,
+        path_lookup=lambda _name: None,
+        runner=Mock(return_value=completed("Android Debug Bridge version 1.0.41\n")),
+    )
+    assert config.executable == home_adb
+    assert config.reverse_port == 8123
+    assert config.selected_serial == "phone-42"
+    assert discovery.source == "ANDROID_HOME"
