@@ -2,13 +2,15 @@
 
 ## Current status
 
-Milestone 1 backend and shared-protocol foundation, Milestone 2 Stage 1
-USB/ADB connectivity, and Milestone 2 Stage 2 pairing & authentication
-(coordinator endpoints, loopback `/admin` console, rate limiting, and Android
-Keystore-backed pairing/session client & UI) are implemented. Physical-device
-Stage 2 verification remains pending. Task execution, scheduling, bulk
-transfer, LAN TLS, and the Windows Tauri desktop application remain future
-work.
+Milestone 1 backend and shared-protocol foundation and Milestone 2 Stages 1–3
+(USB/ADB connectivity, Keystore-backed pairing & authentication, loopback
+`/admin` console, and hardened authenticated WebSocket control channel) are
+implemented and validated on a real **Infinix X6815B** (`0788731237162842`,
+Android 12, ARM64) over USB loopback (no TLS). Physical USB unplug/replug and
+device-side ADB RSA revocation remain pending human checks. LAN TLS is
+proposal-only (`docs/LAN_TLS_PROPOSAL.md`, not implemented). Task execution,
+scheduling, bulk transfer, and the Windows Tauri desktop application remain
+future work.
 
 ## Repository state verified on 2026-12-17
 
@@ -267,6 +269,57 @@ work.
     `BUILD SUCCESSFUL`; **57 passed, 0 failed, 0 errors, 0 skipped**
     (`WorkerAuthTest`: 14, `CoordinatorConnectivityTest`: 39,
     `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
-- **Remaining / pending:** Physical-device Stage 2 pairing & auth verification
-  is still pending. Task execution, scheduling, bulk transfer, Tauri desktop
-  UI, LAN TLS/certificate pinning, and GPU compute remain unimplemented.
+- **Remaining / pending:** Task execution, scheduling, bulk transfer, Tauri
+  desktop UI, LAN TLS/certificate pinning, and GPU compute remain
+  unimplemented.
+
+## Milestone 2 Stage 3 — Authenticated WebSocket hardening & physical-device validation
+
+- **Coordinator WebSocket hardening (`services/coordinator/app.py`,
+  `connections.py`, `config.py`):** Added config defaults
+  (`websocket_heartbeat_interval_seconds=20`,
+  `websocket_max_message_bytes=65536`, `websocket_message_rate_limit=30`,
+  `websocket_rate_window_seconds=60.0`), pre-accept query-param token rejection
+  (`4401 token_in_query_forbidden`), header-only `Authorization: Bearer` auth
+  with distinct `4401` reasons (`invalid_authentication`, `session_expired`,
+  `session_revoked`, `access_revoked`, `node_access_denied`), per-connection
+  rate limiting (`1008 rate_limit_exceeded`), 64 KiB frame cap (`1009
+  message_too_large`), bounded 128-entry duplicate `message_id` tracker
+  (`duplicate_message`), per-heartbeat session re-validation, `connection.ready`
+  intervals, `heartbeat.ack` echoing `ack_message_id`, and `4001 superseded`
+  replacement handling. Legacy Milestone 1 close reasons (`"session expired"`,
+  `"idle timeout"`, `"protocol version mismatch"`) are preserved on their
+  original paths.
+- **Android RFC 6455 WebSocket client & manager (`apps/android-worker/.../ws/`):**
+  Added pure-JDK `WorkerWebSocketClient` (loopback-only `ws://`, header-only
+  auth, query rejection, masked client frames, 64 KiB cap, Ping->Pong,
+  `MessageDigest.isEqual` accept verification) and `WorkerWebSocketManager`
+  (single-flight loop, aligned heartbeat interval, bounded exponential backoff,
+  distinct `EXPIRED`/`REVOKED`/`AUTH_FAILED` states), wired into
+  `CoordinatorConnectivityViewModel` and `MainActivity` (**WebSocket Control
+  Channel** status lines).
+- **Real-hardware bug caught & fixed:** Live device E2E caught a 1-hex-digit
+  RFC 6455 `WS_MAGIC_GUID` typo in `WorkerWebSocketClient.kt:35` (`95AB` ->
+  `C5AB`). Fixed and covered by the RFC 6455 §1.3 test vector in
+  `WorkerWebSocketTest.kt`.
+- **Tests & physical-device validation (`docs/STAGE_3_VALIDATION.md`):**
+  - Added `tests/test_stage3_websocket.py` (24/24 passed alongside 34/34 in
+    `tests/test_coordinator.py` in owner run; final full-suite Python total
+    full Python 3.15.2 suite verified `137 passed, 1 warning` in `22.56s`;
+    `compileall`, `pip check`, and `git diff --check` passed; independent
+    audit verdict: **PASS**, 0 Critical / 0 High / 0 Medium / 2 Low). Updated
+    `heartbeat_payload()` in
+    `tests/test_coordinator.py` to emit unique `message_id` values.
+  - Android `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug` —
+    `BUILD SUCCESSFUL`; **64/64 passed** (`WorkerWebSocketTest`: 7,
+    `WorkerAuthTest`: 14, `CoordinatorConnectivityTest`: 39,
+    `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+  - Real-device E2E via `scripts/validate_stage3_device.py` on **Infinix X6815B**
+    (`0788731237162842`, Android 12, ARM64) passed all 16 automated checks
+    (auto ADB discovery/reverse, headers, reachability, pairing, claim, live WS
+    heartbeat ack, Keystore restart persistence, session renewal, coordinator
+    restart recovery, mid-connection revocation, unpair, clean logcat with 0
+    leaked tokens / 0 fatal crashes). Physical USB unplug/replug and
+    device-side ADB RSA prompt revocation remain pending human tests.
+- **Design-only proposal:** Added `docs/LAN_TLS_PROPOSAL.md` (**PROPOSAL ONLY —
+  NOT IMPLEMENTED**). USB loopback transport uses plain HTTP/WS (no TLS).

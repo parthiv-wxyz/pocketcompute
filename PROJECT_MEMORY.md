@@ -109,7 +109,7 @@ the latest repository state first, avoid concurrent edits to the same files,
 document lasting decisions, and have Antigravity findings reviewed before
 integration. Codex performs final integration and verification.
 
-## Milestone 1 & Milestone 2 (Stages 1–2) implementation status
+## Milestone 1 & Milestone 2 (Stages 1–3) implementation status
 
 Implemented and verified: platform-neutral Pydantic v2 protocol models;
 FastAPI coordinator health/handshake, explicit-admin-approved pairing,
@@ -167,8 +167,22 @@ and stable random `node_id`), `WorkerPairingClient` (loopback-only, 64 KiB
 response cap, redacted `toString()`), `WorkerAuthCoordinator` (mutex-serialized
 state machine with auto-renewal and token preservation across transient errors
 and manual disconnect), and the **Application Trust & Auth** UI section in
-`MainActivity`. Physical-device Stage 2 verification remains pending. USB
-loopback HTTP has no TLS and ADB is not application trust.
+`MainActivity`. USB loopback HTTP/WS has no TLS and ADB is not application
+trust.
+
+Milestone 2 Stage 3 hardens the authenticated WebSocket control channel
+(`WS /api/v1/ws/worker/{node_id}`): query-param token rejection (`4401`),
+header-only Bearer auth with distinct close reasons, per-connection rate
+limiting (`1008`), bounded duplicate `message_id` rejection, 64 KiB payload cap
+(`1009`), per-heartbeat session re-validation, `4001 superseded` replacement,
+and session-renewal invalidation. The Android worker adds a pure-JDK RFC 6455
+loopback client (`WorkerWebSocketClient`) and single-flight manager
+(`WorkerWebSocketManager`) integrated into `CoordinatorConnectivityViewModel`
+and `MainActivity`. Stage 1–3 automated E2E checks passed on a physical
+Infinix X6815B (`0788731237162842`, Android 12, ARM64) via
+`scripts/validate_stage3_device.py`; physical USB unplug/replug and device-side
+ADB RSA revocation remain pending human tests. `docs/LAN_TLS_PROPOSAL.md` is a
+design proposal only (NOT implemented).
 
 Planned and not yet implemented: task execution, rule-based scheduling, bulk
 binary transfer, compatibility engine, result aggregation, benchmarking, the

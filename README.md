@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 1, Milestone 2 Stage 1 USB connectivity, and Milestone 2 Stage 2 pairing & authentication are implemented and automated-test verified (physical-device Stage 2 verification pending). Task scheduling, workload execution, bulk transfer, Tauri desktop UI, and LAN TLS are not implemented. See [PROGRESS.md](PROGRESS.md) for current verified status and [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md) for the authoritative specification.
+> **Status:** Milestone 1 and Milestone 2 Stages 1–3 (USB connectivity, pairing & authentication, and authenticated WebSocket control channel) are implemented and validated on a real Infinix X6815B device over USB loopback (`adb reverse`, no TLS). Physical USB unplug/replug and device-side RSA revocation checks remain pending human testing. LAN TLS is design-only ([docs/LAN_TLS_PROPOSAL.md](docs/LAN_TLS_PROPOSAL.md)); task scheduling, workload execution, bulk transfer, and Tauri desktop UI are not implemented. See [PROGRESS.md](PROGRESS.md) and [docs/STAGE_3_VALIDATION.md](docs/STAGE_3_VALIDATION.md).
 
 ## First-Release Scope
 
@@ -50,15 +50,17 @@ planned. The Android worker foundation shell exists; the Windows desktop
 directory remains a future application placeholder.
 
 Milestone 2 now includes a native Android worker shell, a read-only
-capability profiler, the Stage 1 USB/ADB connectivity foundation, and the
-Stage 2 pairing & authentication layer across `services/coordinator/` and
-`apps/android-worker`. The profiler measures Android/API version, CPU
-information, memory, storage, battery, thermal status, and graphics renderer
-metadata. ADB reverse forwarding reaches the coordinator's loopback endpoint
-over plain HTTP (no TLS; ADB is not application trust). Explicit pairing
-approval via the loopback-only `/admin` console establishes application trust;
-task execution, scheduling, transfer, Tauri desktop UI, LAN TLS, and GPU
-compute remain out of scope.
+capability profiler, the Stage 1 USB/ADB connectivity foundation, Stage 2
+pairing & authentication, and the Stage 3 hardened authenticated WebSocket
+control channel (`WS /api/v1/ws/worker/{node_id}`) across
+`services/coordinator/` and `apps/android-worker`. The profiler measures
+Android/API version, CPU information, memory, storage, battery, thermal status,
+and graphics renderer metadata. ADB reverse forwarding reaches the coordinator's
+loopback endpoint over plain HTTP/WS (no TLS; ADB is not application trust).
+Explicit pairing approval via the loopback-only `/admin` console establishes
+application trust; LAN TLS is proposal-only ([docs/LAN_TLS_PROPOSAL.md](docs/LAN_TLS_PROPOSAL.md)).
+Task execution, scheduling, transfer, Tauri desktop UI, and GPU compute remain
+out of scope.
 
 ## Coordinator Backend (Milestone 1 & Stage 2)
 
@@ -86,7 +88,7 @@ Available endpoints:
 - `POST /api/v1/nodes/{node_id}/sessions/revoke` (requires `X-Coordinator-Token`)
 - `DELETE /api/v1/nodes/{node_id}` (requires `X-Coordinator-Token`)
 - `POST /api/v1/connectivity/announce` (loopback-only USB development validation)
-- `WS /api/v1/ws/worker/{node_id}` (connection infrastructure only)
+- `WS /api/v1/ws/worker/{node_id}` (hardened authenticated control channel: `Authorization: Bearer` header only, query-param token rejection, `connection.ready`/`heartbeat`/`heartbeat.ack`, rate limiting, duplicate `message_id` rejection, 64 KiB cap, mid-connection session re-auth)
 
 Pair confirmation, pending-request listing, and node management require
 `X-Coordinator-Token`; paired-node session status/renewal, profile, and
@@ -226,7 +228,7 @@ production transport.
 
 ## Connectivity & Benchmark Status
 
-- **ADB / USB:** APK installation and launch were previously verified on a connected Infinix X6815B. Stage 1 connectivity is automated-test verified; live reverse forwarding requires an attached device.
+- **ADB / USB:** Stage 1–3 physical-device E2E validation passed on Infinix X6815B (`0788731237162842`, Android 12, ARM64) via `scripts/validate_stage3_device.py` (auto ADB discovery/reverse, pairing, claim, live WS heartbeat ack, Keystore restart persistence, session renewal, coordinator restart recovery, mid-connection revocation, unpair, clean logcat). Physical USB unplug/replug and device-side RSA revocation remain pending human checks. See [docs/STAGE_3_VALIDATION.md](docs/STAGE_3_VALIDATION.md).
 - **Wi-Fi LAN:** PC-to-Android reachability and throughput have not been measured.
 
 ## Collaboration Rules (Codex & Antigravity)

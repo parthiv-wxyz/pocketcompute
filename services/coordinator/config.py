@@ -19,6 +19,10 @@ class CoordinatorConfig:
     session_ttl_seconds: int = 86_400
     max_pending_pairings: int = 100
     websocket_idle_timeout_seconds: int = 120
+    websocket_heartbeat_interval_seconds: int = 20
+    websocket_max_message_bytes: int = 64 * 1024
+    websocket_message_rate_limit: int = 30
+    websocket_rate_window_seconds: float = 60.0
     protocol_version: str = "1.0.0"
     usb_auto_monitor: bool = False
     pair_request_rate_limit: int = 20
@@ -32,6 +36,14 @@ class CoordinatorConfig:
             raise ValueError("pair_poll_rate_limit must be a positive integer")
         if not math.isfinite(self.pair_rate_window_seconds) or self.pair_rate_window_seconds <= 0:
             raise ValueError("pair_rate_window_seconds must be a positive finite number")
+        if self.websocket_heartbeat_interval_seconds < 1:
+            raise ValueError("websocket_heartbeat_interval_seconds must be a positive integer")
+        if self.websocket_max_message_bytes < 1:
+            raise ValueError("websocket_max_message_bytes must be a positive integer")
+        if self.websocket_message_rate_limit < 1:
+            raise ValueError("websocket_message_rate_limit must be a positive integer")
+        if not math.isfinite(self.websocket_rate_window_seconds) or self.websocket_rate_window_seconds <= 0:
+            raise ValueError("websocket_rate_window_seconds must be a positive finite number")
 
     @classmethod
     def from_environment(cls, database_path: Path | None = None) -> "CoordinatorConfig":

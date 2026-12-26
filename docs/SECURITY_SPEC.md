@@ -50,11 +50,19 @@ Use scoped bearer sessions with expiry, hash-at-rest storage, per-request
 revocation checks, coordinator revocation, unpairing, and re-pairing rotation.
 Never place tokens in URLs, logs, filenames, or error messages.
 
-> **Implemented in Stage 2:** `GET /api/v1/sessions/me` and atomic
-> `POST /api/v1/sessions/renew` (`revoked_reason = 'renewed'`). Authentication
-> distinguishes `invalid_authentication`, `session_expired`, `session_revoked`,
-> and `access_revoked` (`401`). `sessions.revoked_reason` tracks `'expired'`,
-> `'revoked'`, `'renewed'`, and `'repaired'`.
+> **Implemented in Stage 2–3:** `GET /api/v1/sessions/me` and atomic
+> `POST /api/v1/sessions/renew` (`revoked_reason = 'renewed'`, invalidates open
+> WebSockets). Authentication distinguishes `invalid_authentication`,
+> `session_expired`, `session_revoked`, and `access_revoked` (`401` HTTP /
+> `4401` WS). `sessions.revoked_reason` tracks `'expired'`, `'revoked'`,
+> `'renewed'`, and `'repaired'`. On `WS /api/v1/ws/worker/{node_id}`, tokens in
+> URL query parameters are rejected before accept (`4401
+> token_in_query_forbidden`), sessions are re-validated on every heartbeat,
+> `message_id` duplicates are rejected (bounded 128-entry tracker), frames are
+> capped at 64 KiB (`1009 message_too_large`), and messages are rate-limited
+> (`1008 rate_limit_exceeded`). The Android client uses RFC 6455 with strict
+> `Sec-WebSocket-Accept` verification (`MessageDigest.isEqual`) and never places
+> tokens in URLs.
 
 ### LAN transport
 
@@ -66,11 +74,14 @@ identity. Plain HTTP may exist only as explicitly documented development mode.
 Certificate enrollment and rotation require project-owner approval before
 Android integration.
 
-> **Current dev exception:** Stage 1–2 USB development uses plain HTTP over
-> `adb reverse` on loopback (`http://127.0.0.1:<port>`) with **no TLS**. The
-> Android client (`WorkerPairingClient`) enforces loopback-only URLs and the
-> coordinator restricts `/admin` and `/api/v1/connectivity/announce` to loopback
-> client addresses. LAN TLS remains mandatory prior to non-loopback deployment.
+> **Current dev exception:** Stage 1–3 USB development uses plain HTTP/WS over
+> `adb reverse` on loopback (`http://127.0.0.1:<port>`, `ws://127.0.0.1:<port>`)
+> with **no TLS**. The Android clients (`WorkerPairingClient`,
+> `WorkerWebSocketClient`) enforce loopback-only URLs and the coordinator
+> restricts `/admin` and `/api/v1/connectivity/announce` to loopback client
+> addresses. LAN TLS ([LAN_TLS_PROPOSAL.md](LAN_TLS_PROPOSAL.md)) is a design
+> proposal only (not implemented) and remains mandatory prior to non-loopback
+> deployment.
 
 ### Task and parameter authorization
 

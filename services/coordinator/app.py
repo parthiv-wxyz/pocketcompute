@@ -9,6 +9,7 @@ import logging
 import math
 import secrets
 import sqlite3
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -72,6 +73,8 @@ from .db import Database, decode_time, utc_now
 from .security import PairingRateLimiter, SessionCleanupGate, new_token, token_hash, tokens_match
 
 bearer = HTTPBearer(auto_error=False)
+_FORBIDDEN_WS_QUERY_KEYS = frozenset({"token", "access_token", "authorization", "auth", "bearer"})
+_MAX_WS_DEDUPE_IDS = 128
 
 
 @dataclass(frozen=True)
@@ -489,11 +492,19 @@ def create_app(
 
     @app.websocket("/api/v1/ws/worker/{node_id}")
     async def worker_socket(websocket: WebSocket, node_id: str) -> None:
+        if any(key.lower() in _FORBIDDEN_WS_QUERY_KEYS for key in websocket.query_params.keys()):
+            await close_websocket(websocket, code=4401, reason="token_in_query_forbidden")
+            return
         authorization = websocket.headers.get("authorization", "")
         token = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
-        principal = await asyncio.to_thread(authenticate_token, database, token, app.state.session_cleanup)
-        if principal is None or principal.node["node_id"] != node_id:
-            await close_websocket(websocket, code=4401, reason="unauthorized")
+        principal, error_code, _ = await asyncio.to_thread(
+            authenticate_token_with_reason, database, token, app.state.session_cleanup
+        )
+        if principal is None:
+            await close_websocket(websocket, code=4401, reason=error_code or "invalid_authentication")
+            return
+        if principal.node["node_id"] != node_id:
+            await close_websocket(websocket, code=4401, reason="node_access_denied")
             return
         await websocket.accept()
         connection = ActiveConnection(
@@ -504,13 +515,38 @@ def create_app(
         )
         await app.state.connections.register(connection)
         try:
-            refreshed = await asyncio.to_thread(authenticate_token, database, token, app.state.session_cleanup)
-            if refreshed is None or refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
+            refreshed, refresh_error_code, _ = await asyncio.to_thread(
+                authenticate_token_with_reason, database, token, app.state.session_cleanup
+            )
+            if refreshed is None:
                 if app.state.connections.remove_if_current(connection.connection_id, node_id):
                     await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
-                await close_websocket(websocket, code=4401, reason="session is no longer valid")
+                await close_websocket(websocket, code=4401, reason=refresh_error_code or "invalid_authentication")
                 return
-            await websocket.send_json(ConnectionReadyMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now(), payload={"node_id": node_id, "connection_id": connection.connection_id}).model_dump(mode="json"))
+            if refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
+                if app.state.connections.remove_if_current(connection.connection_id, node_id):
+                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                await close_websocket(websocket, code=4401, reason="session_revoked")
+                return
+            await asyncio.to_thread(database.update_heartbeat, node_id, "available", utc_now())
+            await websocket.send_json(
+                ConnectionReadyMessage(
+                    message_id=str(uuid4()),
+                    protocol_version=runtime_config.protocol_version,
+                    timestamp_utc=utc_now(),
+                    payload={
+                        "node_id": node_id,
+                        "connection_id": connection.connection_id,
+                        "heartbeat_interval_seconds": str(runtime_config.websocket_heartbeat_interval_seconds),
+                        "idle_timeout_seconds": str(runtime_config.websocket_idle_timeout_seconds),
+                    },
+                ).model_dump(mode="json")
+            )
+            msg_limiter = PairingRateLimiter(
+                max_requests=runtime_config.websocket_message_rate_limit,
+                window_seconds=runtime_config.websocket_rate_window_seconds,
+            )
+            seen_message_ids: OrderedDict[str, None] = OrderedDict()
             while True:
                 remaining = (refreshed.expires_at - utc_now()).total_seconds()
                 if remaining <= 0:
@@ -520,16 +556,83 @@ def create_app(
                     websocket.receive_text(),
                     timeout=min(runtime_config.websocket_idle_timeout_seconds, remaining),
                 )
+                allowed, _ = msg_limiter.check("conn")
+                if not allowed:
+                    await websocket.send_json(
+                        WebSocketErrorMessage(
+                            message_id=str(uuid4()),
+                            protocol_version=runtime_config.protocol_version,
+                            timestamp_utc=utc_now(),
+                            payload={"code": "rate_limit_exceeded", "message": "Message rate limit exceeded"},
+                        ).model_dump(mode="json")
+                    )
+                    await close_websocket(websocket, code=1008, reason="rate_limit_exceeded")
+                    return
+                if len(raw.encode("utf-8")) > runtime_config.websocket_max_message_bytes:
+                    await websocket.send_json(
+                        WebSocketErrorMessage(
+                            message_id=str(uuid4()),
+                            protocol_version=runtime_config.protocol_version,
+                            timestamp_utc=utc_now(),
+                            payload={
+                                "code": "message_too_large",
+                                "message": "WebSocket message exceeds maximum allowed size",
+                            },
+                        ).model_dump(mode="json")
+                    )
+                    await close_websocket(websocket, code=1009, reason="message_too_large")
+                    return
                 try:
                     message = HeartbeatMessage.model_validate(json.loads(raw))
-                except (ValueError, TypeError):
-                    await websocket.send_json(WebSocketErrorMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now(), payload={"code": "invalid_message", "message": "Expected a typed heartbeat envelope"}).model_dump(mode="json"))
+                except (ValueError, TypeError, ValidationError):
+                    await websocket.send_json(
+                        WebSocketErrorMessage(
+                            message_id=str(uuid4()),
+                            protocol_version=runtime_config.protocol_version,
+                            timestamp_utc=utc_now(),
+                            payload={"code": "invalid_message", "message": "Expected a typed heartbeat envelope"},
+                        ).model_dump(mode="json")
+                    )
                     continue
                 if not protocol_major_compatible(message.protocol_version, runtime_config.protocol_version):
                     await close_websocket(websocket, code=4406, reason="protocol version mismatch")
                     return
+                current_principal, current_error_code, _ = await asyncio.to_thread(
+                    authenticate_token_with_reason, database, token, app.state.session_cleanup
+                )
+                if current_principal is None:
+                    if app.state.connections.remove_if_current(connection.connection_id, node_id):
+                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                    await close_websocket(websocket, code=4401, reason=current_error_code or "invalid_authentication")
+                    return
+                if current_principal.session_id != principal.session_id or current_principal.node["node_id"] != node_id:
+                    if app.state.connections.remove_if_current(connection.connection_id, node_id):
+                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                    await close_websocket(websocket, code=4401, reason="session_revoked")
+                    return
+                refreshed = current_principal
+                if message.message_id in seen_message_ids:
+                    await websocket.send_json(
+                        WebSocketErrorMessage(
+                            message_id=str(uuid4()),
+                            protocol_version=runtime_config.protocol_version,
+                            timestamp_utc=utc_now(),
+                            payload={"code": "duplicate_message", "message": "Duplicate message_id ignored"},
+                        ).model_dump(mode="json")
+                    )
+                    continue
+                seen_message_ids[message.message_id] = None
+                while len(seen_message_ids) > _MAX_WS_DEDUPE_IDS:
+                    seen_message_ids.popitem(last=False)
                 await asyncio.to_thread(database.update_heartbeat, node_id, message.payload.status, utc_now())
-                await websocket.send_json(HeartbeatAckMessage(message_id=str(uuid4()), protocol_version=runtime_config.protocol_version, timestamp_utc=utc_now()).model_dump(mode="json"))
+                await websocket.send_json(
+                    HeartbeatAckMessage(
+                        message_id=str(uuid4()),
+                        protocol_version=runtime_config.protocol_version,
+                        timestamp_utc=utc_now(),
+                        payload={"ack_message_id": message.message_id, "status": message.payload.status},
+                    ).model_dump(mode="json")
+                )
         except asyncio.TimeoutError:
             if utc_now() >= refreshed.expires_at:
                 await close_websocket(websocket, code=4401, reason="session expired")

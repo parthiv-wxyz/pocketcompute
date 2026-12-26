@@ -30,7 +30,7 @@ class ConnectionRegistry:
             previous = self._current_by_node.get(connection.node_id)
             self._current_by_node[connection.node_id] = connection
         if previous is not None and previous.connection_id != connection.connection_id:
-            await close_websocket(previous.websocket, reason="superseded by a newer connection")
+            await close_websocket(previous.websocket, code=4001, reason="superseded")
 
     async def invalidate_node(self, node_id: str, reason: str) -> ActiveConnection | None:
         with self._lock:

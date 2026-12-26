@@ -66,9 +66,10 @@ documented wrapper build works when either the environment variables are set or
 the local file supplies `sdk.dir`.
 
 The initial Android architecture is CPU-only. OpenGL ES renderer metadata is not
-GPU compute support. No GPU compute dependency or backend is included. Stage 2
-adds Keystore-backed pairing and session authentication; task execution,
-scheduling, transfer, and LAN TLS remain future work.
+GPU compute support. No GPU compute dependency or backend is included. Stage 2–3
+add Keystore-backed pairing, session authentication, and the loopback RFC 6455
+WebSocket control channel; task execution, scheduling, transfer, and LAN TLS
+([LAN_TLS_PROPOSAL.md](LAN_TLS_PROPOSAL.md), proposal only) remain future work.
 
 ## USB / ADB connectivity foundation
 
@@ -169,6 +170,17 @@ window must be finite):
 - `POCKETCOMPUTE_PAIR_RATE_WINDOW_SECONDS` (default `60.0`): sliding-window
   duration in seconds.
 
+Optional Stage 3 WebSocket defaults (configured on `CoordinatorConfig`):
+
+- `websocket_heartbeat_interval_seconds`: `20`
+- `websocket_max_message_bytes`: `65536` (64 KiB)
+- `websocket_message_rate_limit`: `30`
+- `websocket_rate_window_seconds`: `60.0`
+
+Physical-device Stage 1–3 validation can be reproduced with
+`scripts/validate_stage3_device.py` (uses a temporary SQLite DB and in-memory
+random admin token). See [STAGE_3_VALIDATION.md](STAGE_3_VALIDATION.md).
+
 ## Verification recorded 2026-12-16
 
 The `.venv` interpreter reported Python 3.15.2. PyPI resolution found compatible
@@ -212,6 +224,20 @@ UI, and Android auth tests, verified as:
 - Android JVM `testDebugUnitTest`: **57 passed, 0 failed, 0 errors, 0 skipped**
   (`WorkerAuthTest`: 14, `CoordinatorConnectivityTest`: 39,
   `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+- Android `:app:assembleDebug`: `BUILD SUCCESSFUL`.
+
+Stage 3 adds authenticated WebSocket hardening, pure-JDK RFC 6455 Android
+client/manager, and physical-device E2E validation (see
+[STAGE_3_VALIDATION.md](STAGE_3_VALIDATION.md)):
+
+- Python 3.15.2 full suite (`pytest -v`): **137 passed, 1 warning**
+  (`22.56s`, exit 0; includes 24/24 `tests/test_stage3_websocket.py` + 34/34
+  `tests/test_coordinator.py`; `compileall`, `pip check`, and `git diff --check`
+  passed; independent audit verdict **PASS**).
+- Android JVM `testDebugUnitTest`: **64 passed, 0 failed, 0 errors, 0 skipped**
+  (`WorkerWebSocketTest`: 7, `WorkerAuthTest`: 14,
+  `CoordinatorConnectivityTest`: 39, `CapabilityProfileTest`: 3,
+  `ProtocolCapabilityMapperTest`: 1).
 - Android `:app:assembleDebug`: `BUILD SUCCESSFUL`.
 HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
 `TestClient` emits a deprecation warning with the installed httpx stack. The

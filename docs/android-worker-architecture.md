@@ -4,9 +4,10 @@
 
 Milestone 2 preparation establishes a minimal native Kotlin/Jetpack Compose
 application in `apps/android-worker`. Stage 1 adds development-only USB/ADB
-connectivity validation, and Stage 2 adds Keystore-backed pairing and session
-authentication. WebSocket communication, task execution, scheduling, transfer,
-and result aggregation remain future milestones.
+connectivity validation, Stage 2 adds Keystore-backed pairing and session
+authentication, and Stage 3 adds the loopback RFC 6455 authenticated WebSocket
+control channel. Task execution, scheduling, transfer, and result aggregation
+remain future milestones.
 
 ## CPU-first execution policy
 
@@ -152,4 +153,35 @@ Stage 2 separates application trust from USB transport under
   section with contextual `Request Pairing`, `Check Status`, `Renew Session`,
   and `Clear Pairing` buttons plus an explicit no-TLS loopback notice.
 
-Physical-device verification of the Stage 2 pairing flow remains pending.
+Stage 2 and Stage 3 automated E2E flows passed on the physical Infinix X6815B
+(`0788731237162842`, Android 12, ARM64); physical USB unplug/replug and
+device-side ADB RSA revocation remain pending human tests.
+
+## Stage 3 authenticated WebSocket control channel
+
+Under `com.pocketcompute.androidworker.ws`:
+
+- **`WorkerWebSocketClient.kt`:** Pure-JDK `java.net.Socket` RFC 6455 client
+  for loopback `ws://127.0.0.1|localhost:<port>/api/v1/ws/worker/<nodeId>`.
+  Rejects `wss://`, non-loopback hosts, userInfo/fragments, mismatched
+  `nodeId`, and ANY query parameters (no tokens in URLs). Sends
+  `Authorization: Bearer <token>` header only, verifies `Sec-WebSocket-Accept`
+  with `MessageDigest.isEqual` (RFC 6455 GUID
+  `258EAFA5-E914-47DA-95CA-C5AB0DC85B11`), enforces masked client frames,
+  unmasked server frames, 64 KiB payload cap, Ping->Pong replies, and
+  non-blocking off-thread socket close. Catches `Exception` only, rethrows
+  `CancellationException`, and never logs tokens/headers.
+- **`WorkerWebSocketManager.kt`:** Single-flight lifecycle (`start`/`stop`)
+  exposing `StateFlow`s (`state`, `message`, `lastHeartbeatAckAt`). Aligns
+  heartbeat interval to `connection.ready`'s `heartbeat_interval_seconds`
+  (`5s..60s`), uses bounded exponential backoff (`1s..30s`) while `canConnect()`
+  holds, and classifies close codes cleanly: `4401` expiry -> `EXPIRED`, other
+  `4401` auth/revocation codes -> `REVOKED` (stops auto-reconnect and signals
+  `WorkerAuthCoordinator`), `4406`/`1008`/`1009` -> `AUTH_FAILED`, and
+  `1000`/`4001`/transient errors -> bounded reconnect.
+- **Integration (`CoordinatorConnectivity.kt`, `MainActivity.kt`):**
+  `CoordinatorConnectivityViewModel` starts the WebSocket only when foreground,
+  not cleared, `monitoringEnabled`, `state == CONNECTED`, and
+  `authState == AUTHENTICATED`. Restarts cleanly with the rotated token after
+  session renewal, stops on disconnect/background/unpair, and surfaces safe
+  **WebSocket Control Channel** status lines inside `AuthTrustSection`.

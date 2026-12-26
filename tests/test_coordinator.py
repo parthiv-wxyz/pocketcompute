@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -47,7 +48,7 @@ def node_payload(node_id: str = "android-1", protocol_version: str = "1.0.0") ->
 
 def heartbeat_payload(status: str = "available", protocol_version: str = "1.0.0") -> dict:
     now = datetime.now(timezone.utc).isoformat()
-    return {"type": "heartbeat", "message_id": "heartbeat-test", "protocol_version": protocol_version, "timestamp_utc": now, "payload": {"status": status, "sent_at": now}}
+    return {"type": "heartbeat", "message_id": f"heartbeat-{uuid4().hex}", "protocol_version": protocol_version, "timestamp_utc": now, "payload": {"status": status, "sent_at": now}}
 
 
 def profile_payload() -> dict:

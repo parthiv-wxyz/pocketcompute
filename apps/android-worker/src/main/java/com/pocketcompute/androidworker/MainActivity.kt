@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import com.pocketcompute.androidworker.auth.WorkerAuthState
 import com.pocketcompute.androidworker.connectivity.ConnectivityState
 import com.pocketcompute.androidworker.connectivity.CoordinatorConnectivityViewModel
+import com.pocketcompute.androidworker.ws.WorkerWebSocketState
 import com.pocketcompute.androidworker.profile.AndroidCapabilityProfile
 import com.pocketcompute.androidworker.profile.AndroidHardwareProfiler
 
@@ -67,6 +68,9 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
     val authMessage by connectivityViewModel.authMessage.collectAsState()
     val workerNodeId by connectivityViewModel.workerNodeId.collectAsState()
     val sessionExpiresAt by connectivityViewModel.sessionExpiresAt.collectAsState()
+    val wsState by connectivityViewModel.wsState.collectAsState()
+    val wsMessage by connectivityViewModel.wsMessage.collectAsState()
+    val wsLastHeartbeatAckAt by connectivityViewModel.wsLastHeartbeatAckAt.collectAsState()
     val statusSuffix = if (connectionState == ConnectivityState.DISCONNECTED && !monitoringEnabled) " (paused)" else ""
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
@@ -110,6 +114,9 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
                     workerNodeId = workerNodeId,
                     sessionExpiresAt = sessionExpiresAt,
                     authMessage = authMessage,
+                    wsState = wsState,
+                    wsMessage = wsMessage,
+                    wsLastHeartbeatAckAt = wsLastHeartbeatAckAt,
                     isConnected = connectionState == ConnectivityState.CONNECTED,
                     onRequestPairing = connectivityViewModel::requestPairing,
                     onCheckStatus = connectivityViewModel::checkPairingStatus,
@@ -185,6 +192,9 @@ private fun AuthTrustSection(
     workerNodeId: String,
     sessionExpiresAt: String?,
     authMessage: String?,
+    wsState: WorkerWebSocketState,
+    wsMessage: String?,
+    wsLastHeartbeatAckAt: String?,
     isConnected: Boolean,
     onRequestPairing: () -> Unit,
     onCheckStatus: () -> Unit,
@@ -201,6 +211,15 @@ private fun AuthTrustSection(
     if (authMessage != null) {
         Spacer(modifier = Modifier.height(2.dp))
         Text(text = authMessage, style = MaterialTheme.typography.bodySmall)
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(text = "WebSocket Control Channel", style = MaterialTheme.typography.titleSmall)
+    ProfileRow("Control channel", wsState.name)
+    if (wsLastHeartbeatAckAt != null) {
+        ProfileRow("Last heartbeat ack", wsLastHeartbeatAckAt)
+    }
+    if (wsMessage != null) {
+        Text(text = wsMessage, style = MaterialTheme.typography.bodySmall)
     }
     Spacer(modifier = Modifier.height(8.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
