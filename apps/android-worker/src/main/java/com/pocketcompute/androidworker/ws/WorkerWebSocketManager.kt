@@ -21,6 +21,7 @@ class WorkerWebSocketManager(
     private val expectedNodeIdProvider: () -> String,
     private val canConnect: () -> Boolean,
     private val onAuthSignal: (WorkerWebSocketState, String?) -> Unit = { _, _ -> },
+    private val onStateEvent: (WsStateEvent) -> Unit = { _ -> },
     private val initialBackoffMillis: Long = 1_000L,
     private val maxBackoffMillis: Long = 30_000L,
     private val defaultHeartbeatIntervalMillis: Long = 20_000L,
@@ -43,6 +44,8 @@ class WorkerWebSocketManager(
     private var activeConnection: WebSocketConnection? = null
     private var generation = 0L
     private var stopped = true
+    private var lastEventInstanceId: String? = null
+    private var lastEventSequence = 0L
 
     private val _state = MutableStateFlow(WorkerWebSocketState.DISCONNECTED)
     private val _message = MutableStateFlow<String?>(null)
@@ -216,6 +219,16 @@ class WorkerWebSocketManager(
                             _lastHeartbeatAckAt.value = clock().toString()
                         }
                     }
+                    is WsServerEvent.StateEvent -> {
+                        if (isGenerationCurrent(gen)) {
+                            val stateEvent = event.event
+                            val expectedNodeId = expectedNodeIdProvider()
+                            val matchesNode = stateEvent.nodeId == null || stateEvent.nodeId == expectedNodeId
+                            if (matchesNode && recordStateEventIfNew(stateEvent)) {
+                                onStateEvent(stateEvent)
+                            }
+                        }
+                    }
                     is WsServerEvent.Error -> {
                         if (isGenerationCurrent(gen)) {
                             _message.value = sanitizeWsMessage(event.error.message, accessToken)
@@ -233,6 +246,21 @@ class WorkerWebSocketManager(
         }
     }
 
+    private fun recordStateEventIfNew(event: WsStateEvent): Boolean = synchronized(lock) {
+        if (event.instanceId != null && lastEventInstanceId != null && event.instanceId != lastEventInstanceId) {
+            lastEventInstanceId = event.instanceId
+            lastEventSequence = 0L
+        }
+        if (event.sequence <= lastEventSequence) {
+            return false
+        }
+        if (event.instanceId != null) {
+            lastEventInstanceId = event.instanceId
+        }
+        lastEventSequence = event.sequence
+        true
+    }
+
     private fun handleDisconnect(
         gen: Long,
         disconnect: WsDisconnect,
@@ -248,8 +276,17 @@ class WorkerWebSocketManager(
                 false
             }
             code == 4401 && (
+                reason == "node unpaired" ||
+                    reason == "node_unpaired" ||
+                    reason == "access_revoked"
+                ) -> {
+                publishIfCurrent(gen, WorkerWebSocketState.REVOKED, "Worker removed by coordinator")
+                onAuthSignal(WorkerWebSocketState.REVOKED, "access_revoked")
+                false
+            }
+            code == 4401 && (
                 reason == "session_revoked" ||
-                    reason == "access_revoked" ||
+                    reason == "session revoked" ||
                     reason == "invalid_authentication" ||
                     reason == "node_access_denied" ||
                     reason == "token_in_query_forbidden"

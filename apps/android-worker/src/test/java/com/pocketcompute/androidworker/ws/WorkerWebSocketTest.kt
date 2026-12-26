@@ -386,6 +386,117 @@ class WorkerWebSocketTest {
         manager.stop()
     }
 
+    @Test
+    fun managerDeduplicatesStateEventsFiltersOtherNodesAndHandlesCoordinatorRestart(): Unit = runBlocking {
+        val received = CopyOnWriteArrayList<WsStateEvent>()
+        val events = ArrayDeque(
+            listOf(
+                WsServerEvent.StateEvent(WsStateEvent("worker.capabilities.updated", "inst-1", testNodeId, 2L, "e2")),
+                WsServerEvent.StateEvent(WsStateEvent("worker.capabilities.updated", "inst-1", testNodeId, 2L, "e2-dup")),
+                WsServerEvent.StateEvent(WsStateEvent("worker.capabilities.updated", "inst-1", testNodeId, 1L, "e1-stale")),
+                WsServerEvent.StateEvent(WsStateEvent("worker.removed", "inst-1", "other-node-id", 3L, "e3-other")),
+                WsServerEvent.StateEvent(WsStateEvent("worker.session.renewed", "inst-2", testNodeId, 1L, "e1-restart")),
+                WsServerEvent.Closed(WsDisconnect(4401, "node unpaired")),
+            ),
+        )
+        val authSignals = CopyOnWriteArrayList<Pair<WorkerWebSocketState, String?>>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                object : WebSocketConnection {
+                    override val ready = WsReadyInfo(testNodeId, "conn-ev", heartbeatIntervalSeconds = 20)
+                    override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                    override suspend fun readEvent(): WsServerEvent = events.removeFirst()
+                    override fun close(code: Int, reason: String) = Unit
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            onAuthSignal = { state, reason -> authSignals += state to reason },
+            onStateEvent = { received += it },
+            delayFn = { delay(5) },
+        )
+
+        manager.start(this)
+        withTimeout(1_000) { while (manager.state.value != WorkerWebSocketState.REVOKED) delay(5) }
+        assertEquals(listOf("e2", "e1-restart"), received.map { it.eventId })
+        assertEquals("Worker removed by coordinator", manager.message.value)
+        assertEquals(WorkerWebSocketState.REVOKED to "access_revoked", authSignals.single())
+    }
+
+    @Test
+    fun loopbackServerParsesStateEventFrame(): Unit = runBlocking {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val serverJob = launch(Dispatchers.IO) {
+            server.accept().use { socket ->
+                val headers = readHttpHeaders(socket.getInputStream())
+                val accept = computeWebSocketAccept(headers.second["sec-websocket-key"]!!)
+                val out = socket.getOutputStream()
+                out.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+                writeUnmaskedFrame(
+                    out,
+                    0x1,
+                    JSONObject().apply {
+                        put("message_id", "ready-1")
+                        put("protocol_version", "1.0.0")
+                        put("timestamp_utc", "2026-12-26T10:00:00Z")
+                        put("type", "connection.ready")
+                        put("payload", JSONObject().apply {
+                            put("node_id", testNodeId)
+                            put("connection_id", "conn-1")
+                        })
+                    }.toString().toByteArray(Charsets.UTF_8),
+                )
+                writeUnmaskedFrame(
+                    out,
+                    0x1,
+                    JSONObject().apply {
+                        put("message_id", "ev-msg-1")
+                        put("protocol_version", "1.0.0")
+                        put("timestamp_utc", "2026-12-26T10:00:01Z")
+                        put("type", "state.event")
+                        put("payload", JSONObject().apply {
+                            put("event_id", "evt-42")
+                            put("event_type", "worker.capabilities.updated")
+                            put("instance_id", "inst-abc")
+                            put("node_id", testNodeId)
+                            put("sequence", 7)
+                        })
+                    }.toString().toByteArray(Charsets.UTF_8),
+                )
+                writeCloseFrame(out, 1000, "done")
+            }
+        }
+        try {
+            val client = WorkerWebSocketClient()
+            val conn = client.connect(
+                "ws://127.0.0.1:${server.localPort}/api/v1/ws/worker/$testNodeId",
+                testToken,
+                testNodeId,
+            )
+            val event = conn.readEvent()
+            assertTrue(event is WsServerEvent.StateEvent)
+            assertEquals("worker.capabilities.updated", event.event.eventType)
+            assertEquals("inst-abc", event.event.instanceId)
+            assertEquals(testNodeId, event.event.nodeId)
+            assertEquals(7L, event.event.sequence)
+            assertEquals("evt-42", event.event.eventId)
+            conn.close()
+        } finally {
+            server.close()
+            serverJob.join()
+        }
+    }
+
     private fun readHttpHeaders(input: InputStream): Pair<String, Map<String, String>> {
         val out = ByteArrayOutputStream()
         var matched = 0

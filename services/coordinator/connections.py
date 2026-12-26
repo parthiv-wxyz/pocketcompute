@@ -39,6 +39,18 @@ class ConnectionRegistry:
             await close_websocket(connection.websocket, reason=reason)
         return connection
 
+    async def send_json_to_node(self, node_id: str, message: dict[str, Any], *, timeout_seconds: float = 0.3) -> bool:
+        """Best-effort typed event push to the owning node's active WebSocket."""
+        with self._lock:
+            connection = self._current_by_node.get(node_id)
+        if connection is None:
+            return False
+        try:
+            await asyncio.wait_for(connection.websocket.send_json(message), timeout=timeout_seconds)
+            return True
+        except (asyncio.TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+            return False
+
     def remove_if_current(self, connection_id: str, node_id: str) -> bool:
         with self._lock:
             current = self._current_by_node.get(node_id)

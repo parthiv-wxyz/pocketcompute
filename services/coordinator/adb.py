@@ -282,7 +282,7 @@ class AdbClient:
 class UsbTransportManager:
     """Tracks ADB availability independently from worker pairing or sessions."""
 
-    def __init__(self, client: AdbClient) -> None:
+    def __init__(self, client: AdbClient, *, on_state_change=None) -> None:
         self.client = client
         self.state = UsbTransportState.DISCONNECTED
         self.device: AdbDevice | None = None
@@ -290,6 +290,40 @@ class UsbTransportManager:
         self.last_error: str | None = None
         self.last_cleanup_error: str | None = None
         self._lock = threading.RLock()
+        self._on_state_change = on_state_change
+        self._last_emitted_forwarded: bool = False
+        self._last_emitted_serial: str | None = None
+
+    def set_state_change_callback(self, callback) -> None:
+        with self._lock:
+            self._on_state_change = callback
+
+    def _emit_transition_if_changed(self) -> None:
+        with self._lock:
+            callback = self._on_state_change
+            forwarded = self.state is UsbTransportState.FORWARDED and self.forwarded_serial is not None
+            serial = self.forwarded_serial or (self.device.serial if self.device is not None else None)
+            if callback is None:
+                self._last_emitted_forwarded = forwarded
+                self._last_emitted_serial = serial
+                return
+            if forwarded == self._last_emitted_forwarded and serial == self._last_emitted_serial:
+                return
+            self._last_emitted_forwarded = forwarded
+            self._last_emitted_serial = serial
+            snap = {
+                "state": self.state.value,
+                "serial": serial,
+                "device_state": self.device.state.value if self.device is not None else None,
+                "forwarded": forwarded,
+                "forwarded_serial": self.forwarded_serial,
+                "selected_serial": getattr(self.client.config, "selected_serial", None),
+                "last_error": self.last_error,
+            }
+        try:
+            callback(forwarded, snap)
+        except Exception:
+            logger.debug("USB transport state callback failed", exc_info=True)
 
     def discover(self) -> list[AdbDevice]:
         with self._lock:
@@ -333,65 +367,68 @@ class UsbTransportManager:
 
         Preserves an existing valid mapping and never removes unrelated mappings.
         """
-        with self._lock:
-            expected_local = f"tcp:{self.client.config.reverse_port}"
-            expected_remote = expected_local
-            try:
-                candidates = devices if devices is not None else self.client.list_devices()
-                target = self.client.authorized_device(candidates)
-            except AdbError as exc:
-                self.device = None
-                self.forwarded_serial = None
-                self.last_error = str(exc)
-                message = str(exc).lower()
-                if "no authorized android device is connected" in message or "is not connected" in message:
-                    self.state = UsbTransportState.DISCONNECTED
-                else:
-                    self.state = UsbTransportState.ERROR
-                raise
+        try:
+            with self._lock:
+                expected_local = f"tcp:{self.client.config.reverse_port}"
+                expected_remote = expected_local
+                try:
+                    candidates = devices if devices is not None else self.client.list_devices()
+                    target = self.client.authorized_device(candidates)
+                except AdbError as exc:
+                    self.device = None
+                    self.forwarded_serial = None
+                    self.last_error = str(exc)
+                    message = str(exc).lower()
+                    if "no authorized android device is connected" in message or "is not connected" in message:
+                        self.state = UsbTransportState.DISCONNECTED
+                    else:
+                        self.state = UsbTransportState.ERROR
+                    raise
 
-            if self.forwarded_serial is not None and self.forwarded_serial != target.serial:
-                self.forwarded_serial = None
+                if self.forwarded_serial is not None and self.forwarded_serial != target.serial:
+                    self.forwarded_serial = None
 
-            serial = target.serial
-            self.last_cleanup_error = None
-            attempted_establish = False
-            try:
-                mappings = self.client.list_reverses(serial)
-                matching_local = [(local, remote) for local, remote in mappings if local == expected_local]
-                if matching_local == [(expected_local, expected_remote)]:
+                serial = target.serial
+                self.last_cleanup_error = None
+                attempted_establish = False
+                try:
+                    mappings = self.client.list_reverses(serial)
+                    matching_local = [(local, remote) for local, remote in mappings if local == expected_local]
+                    if matching_local == [(expected_local, expected_remote)]:
+                        self.device = target
+                        self.forwarded_serial = serial
+                        self.state = UsbTransportState.FORWARDED
+                        self.last_error = None
+                        return target
+
+                    if matching_local:
+                        self.client.remove_reverse(serial)
+
+                    attempted_establish = True
+                    self.client.establish_reverse(serial)
+
+                    verified = self.client.list_reverses(serial)
+                    verified_local = [(local, remote) for local, remote in verified if local == expected_local]
+                    if verified_local != [(expected_local, expected_remote)]:
+                        raise AdbCommandError(
+                            f"ADB reverse mapping verification failed for {expected_local}"
+                        )
+
                     self.device = target
                     self.forwarded_serial = serial
                     self.state = UsbTransportState.FORWARDED
                     self.last_error = None
                     return target
-
-                if matching_local:
-                    self.client.remove_reverse(serial)
-
-                attempted_establish = True
-                self.client.establish_reverse(serial)
-
-                verified = self.client.list_reverses(serial)
-                verified_local = [(local, remote) for local, remote in verified if local == expected_local]
-                if verified_local != [(expected_local, expected_remote)]:
-                    raise AdbCommandError(
-                        f"ADB reverse mapping verification failed for {expected_local}"
-                    )
-
-                self.device = target
-                self.forwarded_serial = serial
-                self.state = UsbTransportState.FORWARDED
-                self.last_error = None
-                return target
-            except AdbError as exc:
-                self.device = None
-                self.forwarded_serial = None
-                self.state = UsbTransportState.ERROR
-                self.last_error = str(exc)
-                if attempted_establish:
-                    self._remove_forward_best_effort(serial, primary_error=exc)
-                raise
+                except AdbError as exc:
+                    self.device = None
+                    self.forwarded_serial = None
+                    self.state = UsbTransportState.ERROR
+                    self.last_error = str(exc)
+                    if attempted_establish:
+                        self._remove_forward_best_effort(serial, primary_error=exc)
+                    raise
+        finally:
+            self._emit_transition_if_changed()
 
     def mark_disconnected(self, *, reason: str | None = None) -> None:
         with self._lock:
@@ -399,6 +436,7 @@ class UsbTransportManager:
             self.forwarded_serial = None
             self.state = UsbTransportState.DISCONNECTED
             self.last_error = reason
+        self._emit_transition_if_changed()
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:
@@ -419,6 +457,7 @@ class UsbTransportManager:
             self.device = None
             self.forwarded_serial = None
             self.state = UsbTransportState.DISCONNECTED
+        self._emit_transition_if_changed()
 
     def _remove_forward_best_effort(self, serial: str | None, *, primary_error: AdbError | None = None) -> None:
         if serial is None:

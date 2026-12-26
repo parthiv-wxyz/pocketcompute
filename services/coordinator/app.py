@@ -20,10 +20,16 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import ValidationError
 
+from shared.protocol.events import (
+    AdminSnapshotResponse,
+    RecentEventsResponse,
+    TransportSnapshot,
+    WorkerStateEventMessage,
+)
 from shared.protocol.models import (
     APIError,
     CapabilityProfile,
@@ -69,12 +75,14 @@ from .config import CoordinatorConfig, default_database_path
 
 logger = logging.getLogger(__name__)
 from .connections import ActiveConnection, ConnectionRegistry, close_websocket
-from .db import Database, decode_time, utc_now
+from .db import Database, decode_time, encode_time, utc_now
+from .events import CoordinatorEventHub
 from .security import PairingRateLimiter, SessionCleanupGate, new_token, token_hash, tokens_match
 
 bearer = HTTPBearer(auto_error=False)
 _FORBIDDEN_WS_QUERY_KEYS = frozenset({"token", "access_token", "authorization", "auth", "bearer"})
 _MAX_WS_DEDUPE_IDS = 128
+_SSE_KEEPALIVE_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -104,19 +112,77 @@ def create_app(
     else:
         runtime_config = CoordinatorConfig.from_environment(database_path)
     database = Database(runtime_config.database_path)
+    event_hub = CoordinatorEventHub()
     initial_usb_monitor = usb_monitor
     managed_usb_monitor: UsbDeviceMonitor | None = initial_usb_monitor
     discovery_result: AdbDiscoveryResult | None = None
 
+    def _on_transport_change(forwarded: bool, snapshot: dict[str, object]) -> None:
+        event_hub.publish(
+            "worker.transport.connected" if forwarded else "worker.transport.disconnected",
+            payload={
+                "state": snapshot.get("state"),
+                "serial": snapshot.get("serial"),
+                "device_state": snapshot.get("device_state"),
+                "forwarded": forwarded,
+                "reason": snapshot.get("last_error"),
+            },
+        )
+
+    def _transport_snapshot() -> TransportSnapshot:
+        monitor = app.state.usb_transport
+        if monitor is None:
+            return TransportSnapshot()
+        snap = monitor.snapshot()
+        return TransportSnapshot(
+            state=str(snap.get("state") or "disconnected"),
+            serial=snap.get("serial") if isinstance(snap.get("serial"), str) else None,
+            device_state=snap.get("device_state") if isinstance(snap.get("device_state"), str) else None,
+            forwarded=bool(snap.get("forwarded")),
+            forwarded_serial=snap.get("forwarded_serial") if isinstance(snap.get("forwarded_serial"), str) else None,
+            selected_serial=snap.get("selected_serial") if isinstance(snap.get("selected_serial"), str) else None,
+            last_error=snap.get("last_error") if isinstance(snap.get("last_error"), str) else None,
+        )
+
+    async def _push_worker_event(node_id: str, event) -> None:
+        envelope = WorkerStateEventMessage(
+            protocol_version=runtime_config.protocol_version,
+            timestamp_utc=event.occurred_at,
+            payload={
+                "event_id": event.event_id,
+                "event_type": event.event_type,
+                "schema_version": event.schema_version,
+                "instance_id": event.instance_id,
+                "node_id": event.node_id,
+                "sequence": event.sequence,
+                "occurred_at": encode_time(event.occurred_at),
+                "payload": event.payload,
+            },
+        ).model_dump(mode="json")
+        await app.state.connections.send_json_to_node(node_id, envelope)
+
+    if managed_usb_monitor is not None:
+        managed_usb_monitor.manager.set_state_change_callback(_on_transport_change)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         nonlocal managed_usb_monitor, discovery_result
+        event_hub.attach_loop(asyncio.get_running_loop())
         logger.info(
             "Starting PocketCompute coordinator on %s:%d (usb_auto_monitor=%s, db=%s)",
             runtime_config.host,
             runtime_config.port,
             runtime_config.usb_auto_monitor or initial_usb_monitor is not None,
             runtime_config.database_path,
+        )
+        event_hub.publish(
+            "coordinator.started",
+            payload={
+                "coordinator_id": runtime_config.coordinator_id,
+                "protocol_version": runtime_config.protocol_version,
+                "host": runtime_config.host,
+                "port": runtime_config.port,
+            },
         )
         if managed_usb_monitor is None and runtime_config.usb_auto_monitor:
             try:
@@ -126,6 +192,8 @@ def create_app(
                 )
             except AdbConfigurationError as exc:
                 logger.error("ADB discovery failed due to invalid explicit configuration: %s", exc)
+                event_hub.publish("coordinator.stopped", payload={"reason": "adb_configuration_error"})
+                event_hub.shutdown()
                 raise
             except AdbError as exc:
                 logger.warning("ADB discovery failed; USB auto-monitoring disabled: %s", exc)
@@ -139,12 +207,15 @@ def create_app(
                     discovery_result.source,
                     discovery_result.version,
                 )
-                managed_usb_monitor = UsbDeviceMonitor(UsbTransportManager(AdbClient(adb_config)))
+                managed_usb_monitor = UsbDeviceMonitor(
+                    UsbTransportManager(AdbClient(adb_config), on_state_change=_on_transport_change)
+                )
                 _app.state.adb_discovery = discovery_result
                 _app.state.usb_monitor = managed_usb_monitor
                 _app.state.usb_transport = managed_usb_monitor.manager
 
         if managed_usb_monitor is not None:
+            managed_usb_monitor.manager.set_state_change_callback(_on_transport_change)
             started = managed_usb_monitor.start()
             snapshot = managed_usb_monitor.manager.snapshot()
             logger.info(
@@ -161,10 +232,13 @@ def create_app(
                 await asyncio.to_thread(managed_usb_monitor.stop, remove_forward=True)
                 snapshot = managed_usb_monitor.manager.snapshot()
                 logger.info("USB monitor stopped (state=%s, forwarded=%s)", snapshot["state"], snapshot["forwarded"])
+            event_hub.publish("coordinator.stopped", payload={"coordinator_id": runtime_config.coordinator_id})
+            event_hub.shutdown()
 
     app = FastAPI(title="PocketCompute Coordinator", version=runtime_config.protocol_version, lifespan=lifespan)
     app.state.config = runtime_config
     app.state.database = database
+    app.state.events = event_hub
     app.state.connections = ConnectionRegistry()
     app.state.session_cleanup = SessionCleanupGate()
     app.state.pair_request_ip_limiter = PairingRateLimiter(
@@ -233,8 +307,146 @@ def create_app(
                 "POST /api/v1/nodes/{node_id}/heartbeat",
                 "POST /api/v1/nodes/{node_id}/sessions/revoke", "DELETE /api/v1/nodes/{node_id}",
                 "POST /api/v1/connectivity/announce",
+                "GET /api/v1/admin/snapshot",
+                "GET /api/v1/events/stream",
+                "GET /api/v1/events/recent",
                 "WS /api/v1/ws/worker/{node_id}",
             ],
+        )
+
+    def _build_pairing_summaries(now: datetime) -> list[PendingPairingSummary]:
+        database.cleanup_expired_pairings(now)
+        summaries: list[PendingPairingSummary] = []
+        for row in database.list_pairing_requests(now=now):
+            try:
+                node_data = json.loads(row["node_payload"])
+                display_name = node_data["display_name"]
+                role = node_data["role"]
+                agent_version = node_data["agent_version"]
+                protocol_version = node_data["protocol_version"]
+            except (TypeError, ValueError, KeyError):
+                logger.warning("Skipping corrupt pairing request payload for request_id=%s", row["request_id"])
+                continue
+            raw_capability = row["capability_json"] if "capability_json" in row.keys() else None
+            parsed_capability: CapabilityProfile | None = None
+            if raw_capability:
+                try:
+                    parsed_capability = CapabilityProfile.model_validate(json.loads(raw_capability))
+                except (TypeError, ValueError, ValidationError):
+                    parsed_capability = None
+            summaries.append(
+                PendingPairingSummary(
+                    request_id=row["request_id"],
+                    node_id=row["node_id"],
+                    display_name=display_name,
+                    role=role,
+                    agent_version=agent_version,
+                    protocol_version=protocol_version,
+                    status=row["status"],
+                    created_at=decode_time(row["created_at"]),
+                    expires_at=decode_time(row["expires_at"]),
+                    capability_profile=parsed_capability,
+                )
+            )
+        return summaries
+
+    def _build_node_summaries(now: datetime) -> list[NodeSummary]:
+        return [
+            node_summary(
+                row,
+                database,
+                connected=app.state.connections.has_current(row["node_id"]),
+                session_active=database.has_active_session(row["node_id"], now),
+            )
+            for row in database.list_nodes()
+        ]
+
+    @app.get("/api/v1/admin/snapshot", response_model=AdminSnapshotResponse)
+    def admin_snapshot(
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> AdminSnapshotResponse:
+        if not is_loopback_request(request):
+            raise api_error(403, "admin_ui_requires_loopback", "Admin snapshot requires a loopback connection")
+        require_admin(coordinator_token, runtime_config.admin_token)
+        now = utc_now()
+        seq = event_hub.sequence
+        return AdminSnapshotResponse(
+            instance_id=event_hub.instance_id,
+            sequence=seq,
+            coordinator_id=runtime_config.coordinator_id,
+            protocol_version=runtime_config.protocol_version,
+            transport=_transport_snapshot(),
+            requests=_build_pairing_summaries(now),
+            nodes=_build_node_summaries(now),
+        )
+
+    @app.get("/api/v1/events/recent", response_model=RecentEventsResponse)
+    def recent_events(
+        request: Request,
+        limit: int = 50,
+        since_sequence: int = 0,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> RecentEventsResponse:
+        if not is_loopback_request(request):
+            raise api_error(403, "admin_ui_requires_loopback", "Events endpoint requires a loopback connection")
+        require_admin(coordinator_token, runtime_config.admin_token)
+        bounded = max(1, min(limit, event_hub.max_history))
+        return RecentEventsResponse(
+            instance_id=event_hub.instance_id,
+            sequence=event_hub.sequence,
+            events=event_hub.recent_events(limit=bounded, since_sequence=max(0, since_sequence)),
+        )
+
+    @app.get("/api/v1/events/stream")
+    async def events_stream(
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> StreamingResponse:
+        if any(key.lower() in _FORBIDDEN_WS_QUERY_KEYS for key in request.query_params.keys()):
+            raise api_error(401, "token_in_query_forbidden", "Tokens in query parameters are forbidden")
+        if not is_loopback_request(request):
+            raise api_error(403, "admin_ui_requires_loopback", "Event stream requires a loopback connection")
+        require_admin(coordinator_token, runtime_config.admin_token)
+        subscriber = event_hub.subscribe(asyncio.get_running_loop())
+        if subscriber is None:
+            raise api_error(503, "event_stream_unavailable", "Event stream subscriber limit reached or shutting down")
+
+        async def _sse_generator() -> AsyncIterator[str]:
+            def _format(event_name: str, data: dict) -> str:
+                return f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+            try:
+                yield _format(
+                    "stream.ready",
+                    {
+                        "instance_id": event_hub.instance_id,
+                        "sequence": event_hub.sequence,
+                        "snapshot_required": True,
+                    },
+                )
+                while not await request.is_disconnected():
+                    try:
+                        frame = await asyncio.wait_for(subscriber.queue.get(), timeout=_SSE_KEEPALIVE_SECONDS)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    event_name = frame["event"]
+                    yield _format(event_name, frame["data"])
+                    if event_name in ("resync.required", "stream.closed"):
+                        break
+            finally:
+                event_hub.unsubscribe(subscriber)
+
+        return StreamingResponse(
+            _sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Accel-Buffering": "no",
+                "Referrer-Policy": "no-referrer",
+            },
         )
 
     @app.post("/api/v1/connectivity/announce", response_model=ConnectivityResponse)
@@ -296,6 +508,18 @@ def create_app(
                 "pairing_request_exists",
                 "An active pairing request already exists for this node; approve or cancel it in the coordinator admin console, or wait for it to expire.",
             )
+        event_hub.publish(
+            "worker.pairing.requested",
+            node_id=payload.node.node_id,
+            payload={
+                "request_id": request_id_value,
+                "display_name": payload.node.display_name,
+                "status": "pending",
+                "expires_at": encode_time(expires),
+                "has_capability_profile": capability_payload is not None,
+            },
+            occurred_at=now,
+        )
         return PairRequestResponse(request_id=request_id_value, node_id=payload.node.node_id, status="pending", expires_at=expires, claim_token=claim_token)
 
     @app.post("/api/v1/pair/status", response_model=PairStatusResponse)
@@ -328,41 +552,7 @@ def create_app(
         coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
     ) -> PairingListResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        now = utc_now()
-        database.cleanup_expired_pairings(now)
-        summaries: list[PendingPairingSummary] = []
-        for row in database.list_pairing_requests(now=now):
-            try:
-                node_data = json.loads(row["node_payload"])
-                display_name = node_data["display_name"]
-                role = node_data["role"]
-                agent_version = node_data["agent_version"]
-                protocol_version = node_data["protocol_version"]
-            except (TypeError, ValueError, KeyError):
-                logger.warning("Skipping corrupt pairing request payload for request_id=%s", row["request_id"])
-                continue
-            raw_capability = row["capability_json"] if "capability_json" in row.keys() else None
-            parsed_capability: CapabilityProfile | None = None
-            if raw_capability:
-                try:
-                    parsed_capability = CapabilityProfile.model_validate(json.loads(raw_capability))
-                except (TypeError, ValueError, ValidationError):
-                    parsed_capability = None
-            summaries.append(
-                PendingPairingSummary(
-                    request_id=row["request_id"],
-                    node_id=row["node_id"],
-                    display_name=display_name,
-                    role=role,
-                    agent_version=agent_version,
-                    protocol_version=protocol_version,
-                    status=row["status"],
-                    created_at=decode_time(row["created_at"]),
-                    expires_at=decode_time(row["expires_at"]),
-                    capability_profile=parsed_capability,
-                )
-            )
-        return PairingListResponse(requests=summaries)
+        return PairingListResponse(requests=_build_pairing_summaries(utc_now()))
 
     @app.post("/api/v1/pair/confirm", response_model=PairConfirmResponse)
     async def pair_confirm(
@@ -382,15 +572,30 @@ def create_app(
             await asyncio.to_thread(database.set_pairing_status, payload.request_id, "expired", utc_now())
             raise api_error(410, "pairing_request_expired", "Pairing request has expired")
         if not payload.approve:
+            previous_status = pairing["status"]
             rejected = await asyncio.to_thread(database.set_pairing_status, payload.request_id, "rejected")
             if not rejected:
                 raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
+            event_hub.publish(
+                "worker.pairing.rejected",
+                node_id=payload.node_id,
+                payload={
+                    "request_id": payload.request_id,
+                    "status": "rejected",
+                    "previous_status": previous_status,
+                },
+            )
             return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="rejected")
         approved = await asyncio.to_thread(
             database.approve_pairing, payload.request_id, json.loads(pairing["node_payload"]), utc_now()
         )
         if not approved:
             raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
+        event_hub.publish(
+            "worker.pairing.approved",
+            node_id=payload.node_id,
+            payload={"request_id": payload.request_id, "status": "approved"},
+        )
         await app.state.connections.invalidate_node(payload.node_id, "session rotated by re-pairing")
         return PairConfirmResponse(request_id=payload.request_id, node_id=payload.node_id, status="approved")
 
@@ -430,6 +635,16 @@ def create_app(
             if current is not None and current["status"] == "claimed":
                 raise api_error(409, "pairing_claim_replayed", "Pairing credential has already been used")
             raise api_error(401, "invalid_pairing_credential", "Pairing credential is invalid")
+        event_hub.publish(
+            "worker.authenticated",
+            node_id=payload.node_id,
+            payload={
+                "request_id": payload.request_id,
+                "session_id": session_id,
+                "expires_at": encode_time(session_expires),
+            },
+            occurred_at=now,
+        )
         return PairClaimResponse(request_id=payload.request_id, node_id=payload.node_id, session=SessionInfo(session_id=session_id, expires_at=session_expires), access_token=session_token)
 
     @app.get("/api/v1/sessions/me", response_model=SessionStatusResponse)
@@ -461,7 +676,22 @@ def create_app(
             if principal.expires_at <= now:
                 raise api_error(401, "session_expired", "Worker session has expired")
             raise api_error(401, "session_revoked", "Worker session has been revoked")
-        await app.state.connections.invalidate_node(node_id, "session renewed")
+        event_hub.publish(
+            "worker.session.renewed",
+            node_id=node_id,
+            payload={
+                "session_id": new_session_id,
+                "expires_at": encode_time(new_expires_at),
+            },
+            occurred_at=now,
+        )
+        invalidated = await app.state.connections.invalidate_node(node_id, "session renewed")
+        if invalidated is not None and not app.state.connections.has_current(node_id):
+            event_hub.publish(
+                "worker.websocket.disconnected",
+                node_id=node_id,
+                payload={"connection_id": invalidated.connection_id, "reason": "session_renewed"},
+            )
         return SessionRenewResponse(
             node_id=node_id,
             session=SessionInfo(session_id=new_session_id, expires_at=new_expires_at),
@@ -469,33 +699,52 @@ def create_app(
         )
 
     @app.put("/api/v1/nodes/{node_id}/profile", response_model=NodeProfileResponse)
-    def update_profile(node_id: str, profile: CapabilityProfile, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeProfileResponse:
+    async def update_profile(node_id: str, profile: CapabilityProfile, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeProfileResponse:
         require_same_node(node_id, node)
-        database.update_profile(node_id, profile.model_dump(), utc_now())
-        return node_profile_response(database, node_id)
+        now = utc_now()
+        await asyncio.to_thread(database.update_profile, node_id, profile.model_dump(), now)
+        profile_event = event_hub.publish(
+            "worker.capabilities.updated",
+            node_id=node_id,
+            payload={
+                "os_name": profile.os_name,
+                "os_version": profile.os_version,
+                "cpu_architecture": profile.cpu_architecture,
+                "logical_cores": profile.logical_cores,
+                "total_memory_bytes": profile.total_memory_bytes,
+                "available_memory_bytes": profile.available_memory_bytes,
+                "battery_percent": profile.battery_percent,
+                "charging": profile.charging,
+                "thermal_state": profile.thermal_state,
+                "updated_at": encode_time(now),
+            },
+            occurred_at=now,
+        )
+        await _push_worker_event(node_id, profile_event)
+        return await asyncio.to_thread(node_profile_response, database, node_id)
 
     @app.get("/api/v1/nodes", response_model=NodeListResponse)
     def list_nodes(coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None) -> NodeListResponse:
         require_admin(coordinator_token, runtime_config.admin_token)
-        now = utc_now()
-        return NodeListResponse(
-            nodes=[
-                node_summary(
-                    row,
-                    database,
-                    connected=app.state.connections.has_current(row["node_id"]),
-                    session_active=database.has_active_session(row["node_id"], now),
-                )
-                for row in database.list_nodes()
-            ]
-        )
+        return NodeListResponse(nodes=_build_node_summaries(utc_now()))
 
     @app.post("/api/v1/nodes/{node_id}/heartbeat", response_model=NodeSummary)
     def heartbeat(node_id: str, payload: HeartbeatMessage, node: Annotated[NodeSummary, Depends(authenticated_node)]) -> NodeSummary:
         require_same_node(node_id, node)
         if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_incompatible", "Node protocol major version is not supported")
-        database.update_heartbeat(node_id, payload.payload.status, utc_now())
+        now = utc_now()
+        database.update_heartbeat(node_id, payload.payload.status, now)
+        event_hub.publish(
+            "worker.heartbeat.updated",
+            node_id=node_id,
+            payload={
+                "status": payload.payload.status,
+                "last_seen_at": encode_time(now),
+                "source": "http",
+            },
+            occurred_at=now,
+        )
         row = database.get_node(node_id)
         assert row is not None
         return node_summary(row, database)
@@ -505,10 +754,24 @@ def create_app(
         require_admin(coordinator_token, runtime_config.admin_token)
         if await asyncio.to_thread(database.get_node, node_id) is None:
             raise api_error(404, "node_not_found", "Node not found")
-        revoked = await asyncio.to_thread(database.revoke_sessions, node_id, utc_now())
+        now = utc_now()
+        revoked = await asyncio.to_thread(database.revoke_sessions, node_id, now)
+        event_hub.publish(
+            "worker.session.revoked",
+            node_id=node_id,
+            payload={"revoked_sessions": revoked, "reason": "revoked"},
+            occurred_at=now,
+        )
         invalidated = await app.state.connections.invalidate_node(node_id, "session revoked")
         if invalidated is not None and not app.state.connections.has_current(node_id):
-            await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+            disconnect_time = utc_now()
+            event_hub.publish(
+                "worker.websocket.disconnected",
+                node_id=node_id,
+                payload={"connection_id": invalidated.connection_id, "status": "offline", "reason": "session_revoked"},
+                occurred_at=disconnect_time,
+            )
+            await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
         return SessionRevocationResponse(node_id=node_id, revoked_sessions=revoked)
 
     @app.delete("/api/v1/nodes/{node_id}", response_model=UnpairResponse)
@@ -516,7 +779,18 @@ def create_app(
         require_admin(coordinator_token, runtime_config.admin_token)
         if not await asyncio.to_thread(database.unpair_node, node_id):
             raise api_error(404, "node_not_found", "Node not found")
-        await app.state.connections.invalidate_node(node_id, "node unpaired")
+        event_hub.publish(
+            "worker.removed",
+            node_id=node_id,
+            payload={"status": "unpaired", "reason": "node_unpaired"},
+        )
+        invalidated = await app.state.connections.invalidate_node(node_id, "node unpaired")
+        if invalidated is not None:
+            event_hub.publish(
+                "worker.websocket.disconnected",
+                node_id=node_id,
+                payload={"connection_id": invalidated.connection_id, "reason": "node_unpaired"},
+            )
         return UnpairResponse(node_id=node_id)
 
     @app.websocket("/api/v1/ws/worker/{node_id}")
@@ -543,6 +817,7 @@ def create_app(
             websocket=websocket,
         )
         await app.state.connections.register(connection)
+        ws_connected_published = False
         try:
             refreshed, refresh_error_code, _ = await asyncio.to_thread(
                 authenticate_token_with_reason, database, token, app.state.session_cleanup
@@ -558,6 +833,12 @@ def create_app(
                 await close_websocket(websocket, code=4401, reason="session_revoked")
                 return
             await asyncio.to_thread(database.update_heartbeat, node_id, "available", utc_now())
+            ws_connected_published = True
+            event_hub.publish(
+                "worker.websocket.connected",
+                node_id=node_id,
+                payload={"connection_id": connection.connection_id, "session_id": principal.session_id},
+            )
             await websocket.send_json(
                 ConnectionReadyMessage(
                     message_id=str(uuid4()),
@@ -653,7 +934,18 @@ def create_app(
                 seen_message_ids[message.message_id] = None
                 while len(seen_message_ids) > _MAX_WS_DEDUPE_IDS:
                     seen_message_ids.popitem(last=False)
-                await asyncio.to_thread(database.update_heartbeat, node_id, message.payload.status, utc_now())
+                hb_time = utc_now()
+                await asyncio.to_thread(database.update_heartbeat, node_id, message.payload.status, hb_time)
+                event_hub.publish(
+                    "worker.heartbeat.updated",
+                    node_id=node_id,
+                    payload={
+                        "status": message.payload.status,
+                        "last_seen_at": encode_time(hb_time),
+                        "source": "websocket",
+                    },
+                    occurred_at=hb_time,
+                )
                 await websocket.send_json(
                     HeartbeatAckMessage(
                         message_id=str(uuid4()),
@@ -673,7 +965,15 @@ def create_app(
             pass
         finally:
             if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                await asyncio.to_thread(database.update_heartbeat, node_id, "offline", utc_now())
+                disconnect_time = utc_now()
+                if ws_connected_published:
+                    event_hub.publish(
+                        "worker.websocket.disconnected",
+                        node_id=node_id,
+                        payload={"connection_id": connection.connection_id, "status": "offline"},
+                        occurred_at=disconnect_time,
+                    )
+                await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
 
     return app
 

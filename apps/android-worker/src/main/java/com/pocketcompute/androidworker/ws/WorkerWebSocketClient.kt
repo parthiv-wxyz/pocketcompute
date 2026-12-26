@@ -76,9 +76,18 @@ data class WsProtocolError(
     val message: String,
 )
 
+data class WsStateEvent(
+    val eventType: String,
+    val instanceId: String?,
+    val nodeId: String?,
+    val sequence: Long,
+    val eventId: String?,
+)
+
 sealed class WsServerEvent {
     data class Ready(val info: WsReadyInfo) : WsServerEvent()
     data class HeartbeatAck(val ack: WsHeartbeatAck) : WsServerEvent()
+    data class StateEvent(val event: WsStateEvent) : WsServerEvent()
     data class Error(val error: WsProtocolError) : WsServerEvent()
     data class Closed(val disconnect: WsDisconnect) : WsServerEvent()
 }
@@ -296,6 +305,10 @@ class WorkerWebSocketClient(
                 is WsServerEvent.HeartbeatAck -> {
                     tempConnection.close(1002, "unexpected_ack_before_ready")
                     throw WsProtocolException(1002, "Unexpected heartbeat.ack before connection.ready")
+                }
+                is WsServerEvent.StateEvent -> {
+                    tempConnection.close(1002, "unexpected_event_before_ready")
+                    throw WsProtocolException(1002, "Unexpected state.event before connection.ready")
                 }
             }
 
@@ -539,6 +552,32 @@ private class SocketWebSocketConnection(
                         messageId = messageId,
                         ackMessageId = payload?.opt("ack_message_id") as? String,
                         status = payload?.opt("status") as? String,
+                    ),
+                )
+            }
+            "state.event" -> {
+                val payload = json.optJSONObject("payload")
+                    ?: return WsServerEvent.Error(WsProtocolError("invalid_message", "Missing state event payload"))
+                val eventType = (payload.opt("event_type") as? String)?.takeIf { it.isNotBlank() }
+                    ?: return WsServerEvent.Error(WsProtocolError("invalid_message", "Invalid state event type"))
+                val sequence = when (val rawSeq = payload.opt("sequence")) {
+                    is Number -> rawSeq.toLong()
+                    is String -> rawSeq.toLongOrNull() ?: 0L
+                    else -> 0L
+                }
+                if (sequence <= 0L) {
+                    return WsServerEvent.Error(WsProtocolError("invalid_message", "Invalid state event sequence"))
+                }
+                val instanceId = (payload.opt("instance_id") as? String)?.takeIf { it.isNotBlank() }
+                val nodeId = (payload.opt("node_id") as? String)?.takeIf { it.isNotBlank() }
+                val eventId = (payload.opt("event_id") as? String)?.takeIf { it.isNotBlank() }
+                WsServerEvent.StateEvent(
+                    WsStateEvent(
+                        eventType = sanitizeWsMessage(eventType, accessToken),
+                        instanceId = instanceId?.let { sanitizeWsMessage(it, accessToken) },
+                        nodeId = nodeId?.let { sanitizeWsMessage(it, accessToken) },
+                        sequence = sequence,
+                        eventId = eventId?.let { sanitizeWsMessage(it, accessToken) },
                     ),
                 )
             }

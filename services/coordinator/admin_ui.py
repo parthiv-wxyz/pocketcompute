@@ -318,6 +318,14 @@ def render_admin_html(nonce: str) -> str:
 
     <div id="status-bar" class="status-bar hidden" role="status" aria-live="polite"></div>
 
+    <section class="card" aria-label="Realtime sync and USB transport">
+      <div class="section-header">
+        <h2>Realtime Sync &amp; USB Transport</h2>
+        <span id="stream-state" class="chip">Disconnected</span>
+      </div>
+      <div id="transport-summary" class="empty">Connect to view live USB transport state.</div>
+    </section>
+
     <section class="card" aria-label="Pending pairing requests">
       <div class="section-header">
         <h2>Pending Pairing Requests</h2>
@@ -341,16 +349,242 @@ def render_admin_html(nonce: str) -> str:
 
       let activeToken = "";
       let busy = false;
+      let streamAbort = null;
+      let reconnectTimer = null;
+      let reconnectAttempt = 0;
+      let snapshotTimer = null;
+      let lastInstanceId = null;
+      let lastSequence = 0;
+      let streamGeneration = 0;
+      const MAX_RECONNECT_MS = 15000;
+      const BASE_RECONNECT_MS = 1000;
 
       const tokenInput = document.getElementById("admin-token");
       const connectBtn = document.getElementById("connect-btn");
       const refreshBtn = document.getElementById("refresh-btn");
       const clearBtn = document.getElementById("clear-btn");
       const statusBar = document.getElementById("status-bar");
+      const streamStateEl = document.getElementById("stream-state");
+      const transportSummary = document.getElementById("transport-summary");
       const pairingsContainer = document.getElementById("pairings-container");
       const nodesContainer = document.getElementById("nodes-container");
       const pairingCount = document.getElementById("pairing-count");
       const nodesCount = document.getElementById("nodes-count");
+
+      function setStreamBadge(label, kind) {{
+        streamStateEl.textContent = label;
+        streamStateEl.className = "chip" + (kind ? " " + kind : "");
+      }}
+
+      function renderTransport(transport) {{
+        clearChildren(transportSummary);
+        if (!transport || typeof transport !== "object") {{
+          transportSummary.className = "empty";
+          transportSummary.textContent = "Transport telemetry unavailable.";
+          return;
+        }}
+        transportSummary.className = "";
+        const line = document.createElement("div");
+        const stateText = transport.state || "disconnected";
+        const chipClass = transport.forwarded ? "chip ok" : (stateText === "error" ? "chip danger" : "chip");
+        line.appendChild(makeEl("span", chipClass, transport.forwarded ? "forwarded" : stateText));
+        const parts = [];
+        if (transport.serial) parts.push("Serial: " + transport.serial);
+        if (transport.device_state) parts.push("ADB: " + transport.device_state);
+        if (transport.selected_serial) parts.push("Selected: " + transport.selected_serial);
+        if (parts.length > 0) {{
+          line.appendChild(makeEl("span", "cap-line", "  " + parts.join(" · ")));
+        }}
+        transportSummary.appendChild(line);
+        if (transport.last_error) {{
+          transportSummary.appendChild(makeEl("div", "cap-line", "Note: " + transport.last_error));
+        }}
+      }}
+
+      function cancelStreamTimers() {{
+        if (reconnectTimer !== null) {{
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }}
+        if (snapshotTimer !== null) {{
+          clearTimeout(snapshotTimer);
+          snapshotTimer = null;
+        }}
+      }}
+
+      function stopEventStream(resetBadge) {{
+        streamGeneration += 1;
+        cancelStreamTimers();
+        if (streamAbort) {{
+          try {{
+            streamAbort.abort();
+          }} catch (_err) {{}}
+          streamAbort = null;
+        }}
+        if (resetBadge) {{
+          setStreamBadge("Disconnected", "");
+        }}
+      }}
+
+      function scheduleSnapshotRefresh() {{
+        if (!activeToken || snapshotTimer !== null) return;
+        snapshotTimer = setTimeout(function () {{
+          snapshotTimer = null;
+          refreshAll(true);
+        }}, 60);
+      }}
+
+      function applyEventEnvelope(eventName, data) {{
+        if (!data || typeof data !== "object") return;
+        if (eventName === "stream.ready") {{
+          if (data.instance_id && data.instance_id !== lastInstanceId) {{
+            lastInstanceId = data.instance_id;
+            lastSequence = 0;
+          }}
+          if (typeof data.sequence === "number" && data.sequence > lastSequence) {{
+            lastSequence = data.sequence;
+          }}
+          reconnectAttempt = 0;
+          setStreamBadge("Live", "ok");
+          scheduleSnapshotRefresh();
+          return;
+        }}
+        if (eventName === "resync.required") {{
+          setStreamBadge("Reconnecting", "warn");
+          lastSequence = 0;
+          scheduleSnapshotRefresh();
+          return;
+        }}
+        if (eventName === "stream.closed") {{
+          setStreamBadge("Disconnected", "danger");
+          setStatus("Coordinator stopped or closed the event stream. Reconnecting...", "error");
+          return;
+        }}
+        if (eventName !== "state.event") return;
+        const incomingInstance = data.instance_id || null;
+        const incomingSeq = typeof data.sequence === "number" ? data.sequence : 0;
+        if (incomingInstance && lastInstanceId && incomingInstance !== lastInstanceId) {{
+          lastInstanceId = incomingInstance;
+          lastSequence = 0;
+          scheduleSnapshotRefresh();
+          return;
+        }}
+        if (incomingSeq > 0) {{
+          if (incomingSeq <= lastSequence) {{
+            return;
+          }}
+          const hasGap = lastSequence > 0 && incomingSeq > lastSequence + 1;
+          lastInstanceId = incomingInstance || lastInstanceId;
+          lastSequence = incomingSeq;
+          if (hasGap) {{
+            scheduleSnapshotRefresh();
+            return;
+          }}
+        }}
+        if (data.event_type === "coordinator.stopped") {{
+          setStreamBadge("Disconnected", "danger");
+          setStatus("Coordinator is stopping. Waiting to reconnect...", "error");
+          return;
+        }}
+        if (data.event_type === "worker.transport.connected" || data.event_type === "worker.transport.disconnected") {{
+          renderTransport(data.payload || null);
+          return;
+        }}
+        scheduleSnapshotRefresh();
+      }}
+
+      function scheduleReconnect(gen) {{
+        if (!activeToken || gen !== streamGeneration) return;
+        const delay = Math.min(BASE_RECONNECT_MS * Math.pow(2, reconnectAttempt), MAX_RECONNECT_MS);
+        reconnectAttempt += 1;
+        setStreamBadge("Reconnecting", "warn");
+        reconnectTimer = setTimeout(function () {{
+          reconnectTimer = null;
+          if (activeToken && gen === streamGeneration) {{
+            startEventStream(gen);
+          }}
+        }}, delay);
+      }}
+
+      async function startEventStream(expectedGen) {{
+        if (!activeToken) return;
+        const gen = typeof expectedGen === "number" ? expectedGen : (streamGeneration + 1);
+        streamGeneration = gen;
+        if (streamAbort) {{
+          try {{
+            streamAbort.abort();
+          }} catch (_err) {{}}
+        }}
+        const controller = new AbortController();
+        streamAbort = controller;
+        setStreamBadge(reconnectAttempt > 0 ? "Reconnecting" : "Connecting", "warn");
+        try {{
+          const response = await fetch("/api/v1/events/stream", {{
+            method: "GET",
+            headers: {{
+              "X-Coordinator-Token": activeToken,
+              "Accept": "text/event-stream"
+            }},
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: controller.signal
+          }});
+          if (gen !== streamGeneration || !activeToken) return;
+          if (response.status === 401 || response.status === 403) {{
+            setStreamBadge("Unauthorized", "danger");
+            setStatus("Event stream authentication rejected (HTTP " + response.status + "). Check coordinator token.", "error");
+            return;
+          }}
+          if (!response.ok || !response.body) {{
+            throw new Error("Stream unavailable (HTTP " + response.status + ")");
+          }}
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          while (gen === streamGeneration && activeToken) {{
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, {{ stream: true }});
+            let sepIdx;
+            while ((sepIdx = buffer.indexOf("\\n\\n")) !== -1) {{
+              const rawFrame = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              const lines = rawFrame.split("\\n");
+              let eventName = "message";
+              const dataLines = [];
+              for (let i = 0; i < lines.length; i += 1) {{
+                const line = lines[i].replace(/\\r$/, "");
+                if (!line || line.startsWith(":")) continue;
+                if (line.startsWith("event:")) {{
+                  eventName = line.slice(6).trim();
+                }} else if (line.startsWith("data:")) {{
+                  dataLines.push(line.slice(5).trim());
+                }}
+              }}
+              if (dataLines.length > 0) {{
+                try {{
+                  applyEventEnvelope(eventName, JSON.parse(dataLines.join("\\n")));
+                }} catch (_parseErr) {{
+                  // Ignore malformed event payload and wait for snapshot recovery.
+                }}
+              }}
+            }}
+          }}
+        }} catch (err) {{
+          if (err && err.name === "AbortError") {{
+            return;
+          }}
+          if (gen !== streamGeneration || !activeToken) return;
+          setStatus("Live event stream disconnected; retrying...", "error");
+        }} finally {{
+          if (streamAbort === controller) {{
+            streamAbort = null;
+          }}
+        }}
+        if (gen === streamGeneration && activeToken) {{
+          scheduleReconnect(gen);
+        }}
+      }}
 
       function setStatus(message, kind) {{
         if (!message) {{
@@ -619,20 +853,33 @@ def render_admin_html(nonce: str) -> str:
       }}
 
       async function refreshAll(silentSuccess) {{
-        if (busy || !activeToken) return;
+        if (!activeToken) return;
+        if (busy) {{
+          if (silentSuccess) scheduleSnapshotRefresh();
+          return;
+        }}
         setBusy(true);
         try {{
-          const results = await Promise.all([
-            apiFetch("/api/v1/pair/requests", {{ method: "GET" }}),
-            apiFetch("/api/v1/nodes", {{ method: "GET" }})
-          ]);
-          renderPairings(results[0] && results[0].requests);
-          renderNodes(results[1] && results[1].nodes);
-          if (!silentSuccess) {{
-            setStatus("Refreshed pairing requests and paired devices.", "ok");
+          const snapshot = await apiFetch("/api/v1/admin/snapshot", {{ method: "GET" }});
+          if (snapshot && snapshot.instance_id) {{
+            if (lastInstanceId && snapshot.instance_id !== lastInstanceId) {{
+              lastSequence = 0;
+            }}
+            lastInstanceId = snapshot.instance_id;
+            if (typeof snapshot.sequence === "number" && snapshot.sequence > lastSequence) {{
+              lastSequence = snapshot.sequence;
+            }}
           }}
+          renderTransport(snapshot && snapshot.transport);
+          renderPairings(snapshot && snapshot.requests);
+          renderNodes(snapshot && snapshot.nodes);
+          if (!silentSuccess) {{
+            setStatus("Refreshed pairing requests, devices, and transport state.", "ok");
+          }}
+          return true;
         }} catch (err) {{
           setStatus(err && err.message ? err.message : "Failed to load coordinator state.", "error");
+          return false;
         }} finally {{
           setBusy(false);
         }}
@@ -696,16 +943,25 @@ def render_admin_html(nonce: str) -> str:
         await refreshAll(true);
       }}
 
-      connectBtn.addEventListener("click", function () {{
+      connectBtn.addEventListener("click", async function () {{
         const candidate = tokenInput.value.trim();
         if (!candidate) {{
           setStatus("Enter a coordinator token first.", "error");
           return;
         }}
+        stopEventStream(false);
         activeToken = candidate;
         tokenInput.value = "";
+        lastInstanceId = null;
+        lastSequence = 0;
+        reconnectAttempt = 0;
         setBusy(false);
-        refreshAll(false);
+        const ok = await refreshAll(false);
+        if (ok && activeToken === candidate) {{
+          startEventStream();
+        }} else {{
+          setStreamBadge("Disconnected", "danger");
+        }}
       }});
 
       tokenInput.addEventListener("keydown", function (ev) {{
@@ -720,10 +976,16 @@ def render_admin_html(nonce: str) -> str:
       }});
 
       clearBtn.addEventListener("click", function () {{
+        stopEventStream(true);
         activeToken = "";
         tokenInput.value = "";
+        lastInstanceId = null;
+        lastSequence = 0;
+        reconnectAttempt = 0;
         pairingCount.textContent = "0";
         nodesCount.textContent = "0";
+        transportSummary.className = "empty";
+        transportSummary.textContent = "Token cleared from memory.";
         pairingsContainer.className = "empty";
         pairingsContainer.textContent = "Token cleared from memory.";
         nodesContainer.className = "empty";

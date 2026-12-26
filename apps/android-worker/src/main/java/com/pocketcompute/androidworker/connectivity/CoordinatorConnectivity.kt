@@ -835,6 +835,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     @Volatile private var isForeground = false
     private val authJobLock = Any()
     private val activeAuthJobs = mutableSetOf<Job>()
+    private var pairingWatcherJob: Job? = null
     private var authDisconnectNotified = false
     private val endpoint = CoordinatorEndpointPreferences.load(application)
     private val credentialStore = AndroidKeystoreCredentialStore(application)
@@ -863,7 +864,20 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
             if (!cleared &&
                 (wsState == WorkerWebSocketState.EXPIRED || wsState == WorkerWebSocketState.REVOKED)
             ) {
-                launchAuthWork(requireConnected = true) { authCoordinator.syncWithCoordinator() }
+                launchAuthWork(requireConnected = true) { syncAuthAndRefreshWs() }
+            }
+        },
+        onStateEvent = { stateEvent ->
+            if (!cleared) {
+                when (stateEvent.eventType) {
+                    "worker.session.revoked", "worker.removed" -> {
+                        launchAuthWork(requireConnected = true) { syncAuthAndRefreshWs() }
+                    }
+                    "worker.session.renewed" -> {
+                        launchAuthWork(requireConnected = true) { syncAuthAndRefreshWs() }
+                    }
+                    else -> Unit
+                }
             }
         },
     )
@@ -893,9 +907,11 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
                 } else if (previous == ConnectivityState.CONNECTED &&
                     (next == ConnectivityState.DISCONNECTED || next == ConnectivityState.FAILED)
                 ) {
+                    stopPairingWatcher()
                     wsManager.stop(resetState = true)
                     notifyAuthDisconnected()
                 }
+                evaluatePairingWatcher()
             }
         },
     )
@@ -937,6 +953,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
                         wsManager.stop(resetState = false)
                     }
                 }
+                evaluatePairingWatcher()
             }
         }
     }
@@ -944,11 +961,17 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     fun onForeground() {
         isForeground = true
         controller.onForeground()
+        if (state.value == ConnectivityState.CONNECTED && monitoringEnabled.value) {
+            synchronized(authJobLock) { authDisconnectNotified = false }
+            launchAuthWork(requireConnected = true) { syncAuthAndRefreshWs() }
+        }
         evaluateWebSocketLifecycle()
+        evaluatePairingWatcher()
     }
 
     fun onBackground() {
         isForeground = false
+        stopPairingWatcher()
         wsManager.stop(resetState = true)
         notifyAuthDisconnected()
         controller.onBackground()
@@ -956,9 +979,11 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
 
     fun connect() {
         controller.connect()
+        evaluatePairingWatcher()
     }
 
     fun disconnect() {
+        stopPairingWatcher()
         wsManager.stop(resetState = true)
         notifyAuthDisconnected()
         controller.disconnect()
@@ -1010,6 +1035,54 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         ) {
             wsManager.start(viewModelScope)
         }
+    }
+
+    private fun evaluatePairingWatcher() {
+        val shouldWatch = !cleared &&
+            isForeground &&
+            monitoringEnabled.value &&
+            state.value == ConnectivityState.CONNECTED &&
+            authCoordinator.state.value == WorkerAuthState.PAIRING_PENDING
+        if (!shouldWatch) {
+            stopPairingWatcher()
+            return
+        }
+        synchronized(authJobLock) {
+            if (pairingWatcherJob?.isActive == true) return
+            val job = viewModelScope.launch(Dispatchers.IO) {
+                while (!cleared &&
+                    isForeground &&
+                    monitoringEnabled.value &&
+                    state.value == ConnectivityState.CONNECTED &&
+                    authCoordinator.state.value == WorkerAuthState.PAIRING_PENDING
+                ) {
+                    kotlinx.coroutines.delay(2_000L)
+                    if (!cleared &&
+                        isForeground &&
+                        monitoringEnabled.value &&
+                        state.value == ConnectivityState.CONNECTED &&
+                        authCoordinator.state.value == WorkerAuthState.PAIRING_PENDING
+                    ) {
+                        syncAuthAndRefreshWs()
+                    }
+                }
+            }
+            pairingWatcherJob = job
+            job.invokeOnCompletion {
+                synchronized(authJobLock) {
+                    if (pairingWatcherJob === job) pairingWatcherJob = null
+                }
+            }
+        }
+    }
+
+    private fun stopPairingWatcher() {
+        val jobToCancel = synchronized(authJobLock) {
+            val existing = pairingWatcherJob
+            pairingWatcherJob = null
+            existing
+        }
+        jobToCancel?.cancel()
     }
 
     private fun launchAuthWork(requireConnected: Boolean, action: suspend () -> Unit) {
@@ -1084,6 +1157,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     override fun onCleared() {
         cleared = true
         isForeground = false
+        stopPairingWatcher()
         wsManager.stop(resetState = true)
         cancelAuthWork()
         controller.dispose()
