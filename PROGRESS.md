@@ -323,3 +323,26 @@ future work.
     device-side ADB RSA prompt revocation remain pending human tests.
 - **Design-only proposal:** Added `docs/LAN_TLS_PROPOSAL.md` (**PROPOSAL ONLY —
   NOT IMPLEMENTED**). USB loopback transport uses plain HTTP/WS (no TLS).
+
+## Permanent Android endpoint & Windows ADB PATH fix
+
+- **Root cause:** Earlier `scripts/validate_stage3_device.py` wrote
+  `coordinator_port=18000` into `shared_prefs/pocketcompute_connectivity.xml`
+  via `run-as`. The script is updated to map `adb reverse tcp:8000 tcp:<port>`
+  without modifying persistent app preferences.
+- **Android endpoint hardening (`CoordinatorConnectivity.kt`, `MainActivity.kt`):**
+  Unified HTTP and WebSocket URLs behind a single `CoordinatorEndpoint`
+  (`baseUrl` + validated `webSocketUrl(nodeId)`), displayed the actual active
+  coordinator URL in the UI, and added safe one-time migration of stale
+  loopback port `18000` -> `8000` in `CoordinatorEndpointPreferences` (updating
+  only `pocketcompute_connectivity`; Keystore credentials, `nodeId`, pairing,
+  and session state untouched; invalid persisted values fall back safely).
+- **Windows ADB `PATH` helper (`scripts/setup_adb_path.ps1`):** Added an
+  idempotent, no-admin PowerShell 5.1+ script (`-DryRun`, `-SkipDeviceCheck`,
+  `-SdkPath`) to append `platform-tools` to User `PATH` safely and update the
+  current session when dot-sourced. Coordinator ADB discovery continues working
+  independently of `PATH`.
+- **Expected production ports:** Coordinator `127.0.0.1:8000`,
+  `adb reverse tcp:8000 tcp:8000`, WebSocket
+  `ws://127.0.0.1:8000/api/v1/ws/worker/{node_id}`.
+- **Live check status:** Pending final verification once integration completes.

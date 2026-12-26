@@ -1474,4 +1474,103 @@ class CoordinatorConnectivityTest {
             state = ConnectivityState.DISCONNECTED
         }
     }
+
+    private class InMemoryEndpointStore(
+        initial: Map<String, Any?> = emptyMap(),
+    ) : EndpointKeyValueStore {
+        val values = initial.toMutableMap()
+        var putCalls = 0
+
+        override fun getString(key: String, default: String): String {
+            val raw = values[key] ?: return default
+            return raw as String
+        }
+
+        override fun getInt(key: String, default: Int): Int {
+            val raw = values[key] ?: return default
+            return raw as Int
+        }
+
+        override fun putEndpoint(host: String, port: Int, coordinatorId: String) {
+            putCalls += 1
+            values[AndroidSharedPrefsEndpointStore.HOST] = host
+            values[AndroidSharedPrefsEndpointStore.PORT] = port
+            values[AndroidSharedPrefsEndpointStore.COORDINATOR_ID] = coordinatorId
+        }
+    }
+
+    @Test
+    fun endpointPreferencesDefaultsAndSaveAndValidLoad() {
+        val store = InMemoryEndpointStore()
+        val defaultEndpoint = CoordinatorEndpointPreferences.load(store)
+        assertEquals("http://127.0.0.1:8000", defaultEndpoint.baseUrl)
+        assertEquals(8000, defaultEndpoint.port)
+        assertEquals("windows-coordinator", defaultEndpoint.expectedCoordinatorId)
+        assertEquals(0, store.putCalls)
+
+        val custom = CoordinatorEndpoint("localhost", 8765, "dev-coord")
+        CoordinatorEndpointPreferences.save(store, custom)
+        assertEquals(1, store.putCalls)
+        val loaded = CoordinatorEndpointPreferences.load(store)
+        assertEquals(custom, loaded)
+        assertEquals("http://localhost:8765", loaded.baseUrl)
+        assertEquals("ws://localhost:8765/api/v1/ws/worker/android-abc", loaded.webSocketUrl("android-abc"))
+        assertFailsWith<IllegalArgumentException> { loaded.webSocketUrl("bad id/traversal") }
+    }
+
+    @Test
+    fun endpointPreferencesMigratesStale18000WithoutTouchingCredentialsOrUnrelatedPrefs() {
+        val credStore = com.pocketcompute.androidworker.auth.InMemoryCredentialStore("android-0123456789abcdef0123456789abcdef")
+        credStore.save(
+            com.pocketcompute.androidworker.auth.WorkerCredentials(
+                nodeId = credStore.getOrCreateNodeId(),
+                sessionId = "sess-keep",
+                accessToken = "token-keep-123456789",
+            ),
+        )
+
+        for (loopbackHost in listOf("127.0.0.1", "localhost")) {
+            val store = InMemoryEndpointStore(
+                mapOf(
+                    AndroidSharedPrefsEndpointStore.HOST to loopbackHost,
+                    AndroidSharedPrefsEndpointStore.PORT to STALE_E2E_COORDINATOR_PORT,
+                    AndroidSharedPrefsEndpointStore.COORDINATOR_ID to "windows-coordinator",
+                    "unrelated_key" to "keep-me",
+                ),
+            )
+            val migrated = CoordinatorEndpointPreferences.load(store)
+            assertEquals(loopbackHost, migrated.host)
+            assertEquals(DEFAULT_COORDINATOR_PORT, migrated.port)
+            assertEquals("http://$loopbackHost:8000", migrated.baseUrl)
+            assertEquals(1, store.putCalls)
+            assertEquals(8000, store.values[AndroidSharedPrefsEndpointStore.PORT])
+            assertEquals("keep-me", store.values["unrelated_key"])
+
+            // Reloading after migration returns 8000 without writing again.
+            val reloaded = CoordinatorEndpointPreferences.load(store)
+            assertEquals(migrated, reloaded)
+            assertEquals(1, store.putCalls)
+        }
+
+        // Credentials store stays completely untouched.
+        assertEquals("android-0123456789abcdef0123456789abcdef", credStore.load().nodeId)
+        assertEquals("token-keep-123456789", credStore.load().accessToken)
+    }
+
+    @Test
+    fun endpointPreferencesFallsBackSafelyOnInvalidPersistedValues() {
+        val invalidStores = listOf(
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.HOST to "192.168.1.5")),
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.PORT to 0)),
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.PORT to 99999)),
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.COORDINATOR_ID to "bad id")),
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.PORT to "not-an-int")),
+            InMemoryEndpointStore(mapOf(AndroidSharedPrefsEndpointStore.HOST to 12345)),
+        )
+        for (store in invalidStores) {
+            val loaded = CoordinatorEndpointPreferences.load(store)
+            assertEquals("http://127.0.0.1:8000", loaded.baseUrl)
+            assertEquals(0, store.putCalls)
+        }
+    }
 }

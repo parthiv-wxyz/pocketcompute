@@ -185,9 +185,24 @@ automatically in this order and verified with a bounded `adb version` check
 
 If no SDK/ADB installation is found and no explicit override is set, the
 coordinator logs a warning and continues serving the HTTP API with USB
-auto-monitoring disabled. Set `POCKETCOMPUTE_USB_PORT` to the coordinator port
-when it is not `8000`. The coordinator must remain bound to `127.0.0.1` for this
-unauthenticated local development announcement. The Windows ADB adapter runs the equivalent of:
+auto-monitoring disabled. Coordinator ADB discovery works independently of
+`PATH`. For direct CLI access in PowerShell/CMD/IDE terminals on Windows, run:
+
+```powershell
+. .\scripts\setup_adb_path.ps1
+```
+
+This idempotent script (no admin required) discovers the Android SDK
+(`-SdkPath` -> `ANDROID_HOME` -> `ANDROID_SDK_ROOT` ->
+`%LOCALAPPDATA%\Android\Sdk`), appends `platform-tools` to your **User**
+`PATH` only if absent, and updates the current session when dot-sourced.
+Restart already-open terminals or IDEs to inherit the updated User `PATH`.
+Expected production loopback ports are coordinator `127.0.0.1:8000`,
+`adb reverse tcp:8000 tcp:8000`, and WebSocket
+`ws://127.0.0.1:8000/api/v1/ws/worker/{node_id}`. Set `POCKETCOMPUTE_USB_PORT`
+to the coordinator port when it is not `8000`. The coordinator must remain
+bound to `127.0.0.1` for this unauthenticated local development announcement.
+The Windows ADB adapter runs the equivalent of:
 
 ```text
 adb -s <serial> reverse tcp:<port> tcp:<port>

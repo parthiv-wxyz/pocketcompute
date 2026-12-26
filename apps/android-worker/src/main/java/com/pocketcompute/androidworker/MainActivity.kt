@@ -71,6 +71,7 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
     val wsState by connectivityViewModel.wsState.collectAsState()
     val wsMessage by connectivityViewModel.wsMessage.collectAsState()
     val wsLastHeartbeatAckAt by connectivityViewModel.wsLastHeartbeatAckAt.collectAsState()
+    val coordinatorEndpoint by connectivityViewModel.coordinatorEndpoint.collectAsState()
     val statusSuffix = if (connectionState == ConnectivityState.DISCONNECTED && !monitoringEnabled) " (paused)" else ""
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
@@ -92,6 +93,10 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     }
                 }
+                Text(
+                    text = "Coordinator: $coordinatorEndpoint",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 if (connectionError != null) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(

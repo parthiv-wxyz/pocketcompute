@@ -177,6 +177,52 @@ Optional Stage 3 WebSocket defaults (configured on `CoordinatorConfig`):
 - `websocket_message_rate_limit`: `30`
 - `websocket_rate_window_seconds`: `60.0`
 
+### Windows ADB `PATH` setup (`scripts/setup_adb_path.ps1`)
+
+The coordinator's built-in ADB discovery works independently of `PATH`. To make
+`adb` available directly in PowerShell, CMD, and IDE terminals without admin
+rights, run:
+
+```powershell
+. .\scripts\setup_adb_path.ps1
+```
+
+Supported switches: `-DryRun` (preview changes without writing User `PATH`),
+`-SkipDeviceCheck` (skip `where.exe`/`adb version`/`adb devices`), and
+`-SdkPath <path>` (explicit SDK override). The script searches `-SdkPath`,
+`ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `%LOCALAPPDATA%\Android\Sdk`, checks
+normalized entries case-insensitively so it never duplicates or overwrites
+existing **User** or **Machine** `PATH` entries, updates the current session
+when dot-sourced, and verifies:
+
+```powershell
+where.exe adb
+adb version
+adb devices
+```
+
+Troubleshooting: already-open PowerShell/CMD/IDE processes inherit `PATH` at
+launch time, so restart them after adding `platform-tools` to User `PATH` (or
+dot-source `. .\scripts\setup_adb_path.ps1` for the current shell).
+
+### Expected production ports & stale E2E port `18000` fix
+
+Expected production USB loopback endpoints:
+
+- Coordinator HTTP: `http://127.0.0.1:8000`
+- Reverse mapping: `adb reverse tcp:8000 tcp:8000`
+- Worker WebSocket: `ws://127.0.0.1:8000/api/v1/ws/worker/{node_id}`
+
+**Root cause fixed:** An earlier version of `scripts/validate_stage3_device.py`
+temporarily wrote `coordinator_port=18000` into the app's persistent
+`shared_prefs/pocketcompute_connectivity.xml` via `run-as`. The script now
+leaves app preferences untouched and maps `adb reverse tcp:8000 tcp:<port>` to
+the isolated coordinator port instead. On Android,
+`CoordinatorEndpointPreferences.load()` also performs a safe one-time
+migration from stale loopback port `18000` back to `8000` (updating only
+`pocketcompute_connectivity`, leaving `AndroidKeyStore`, `nodeId`, pairing,
+and session state intact).
+
 Physical-device Stage 1–3 validation can be reproduced with
 `scripts/validate_stage3_device.py` (uses a temporary SQLite DB and in-memory
 random admin token). See [STAGE_3_VALIDATION.md](STAGE_3_VALIDATION.md).

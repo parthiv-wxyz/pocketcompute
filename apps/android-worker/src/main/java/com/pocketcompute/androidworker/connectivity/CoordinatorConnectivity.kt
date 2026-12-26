@@ -14,7 +14,6 @@ import com.pocketcompute.androidworker.auth.WorkerPairingClient
 import com.pocketcompute.androidworker.ws.WorkerWebSocketClient
 import com.pocketcompute.androidworker.ws.WorkerWebSocketManager
 import com.pocketcompute.androidworker.ws.WorkerWebSocketState
-import com.pocketcompute.androidworker.ws.buildWorkerWebSocketUrl
 import com.pocketcompute.androidworker.profile.AndroidHardwareProfiler
 import com.pocketcompute.androidworker.profile.ProtocolCapabilityMapper
 import java.io.IOException
@@ -37,17 +36,24 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 
 const val MAX_RESPONSE_BODY_BYTES = 64 * 1024
+const val DEFAULT_COORDINATOR_HOST = "127.0.0.1"
+const val DEFAULT_COORDINATOR_PORT = 8000
+const val DEFAULT_COORDINATOR_ID = "windows-coordinator"
+const val STALE_E2E_COORDINATOR_PORT = 18000
+
+private val ENDPOINT_NODE_ID_PATTERN = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
 data class CoordinatorEndpoint(
-    val host: String = "127.0.0.1",
-    val port: Int = 8000,
-    val expectedCoordinatorId: String = "windows-coordinator",
+    val host: String = DEFAULT_COORDINATOR_HOST,
+    val port: Int = DEFAULT_COORDINATOR_PORT,
+    val expectedCoordinatorId: String = DEFAULT_COORDINATOR_ID,
 ) {
     init {
         require(host == "127.0.0.1" || host == "localhost") { "USB connectivity only permits loopback" }
@@ -55,7 +61,15 @@ data class CoordinatorEndpoint(
         require(expectedCoordinatorId.matches(Regex("[A-Za-z0-9_.:-]+"))) { "Invalid coordinator identity" }
     }
 
-    fun url(path: String): String = "http://$host:$port$path"
+    val baseUrl: String
+        get() = "http://$host:$port"
+
+    fun url(path: String): String = "$baseUrl$path"
+
+    fun webSocketUrl(nodeId: String): String {
+        require(ENDPOINT_NODE_ID_PATTERN.matches(nodeId)) { "Invalid worker nodeId" }
+        return "ws://$host:$port/api/v1/ws/worker/$nodeId"
+    }
 }
 
 data class WorkerIdentity(val appId: String, val appVersion: String, val deviceId: String)
@@ -828,14 +842,14 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     private val authTransport = UrlConnectionTransport()
     private val authCoordinator = WorkerAuthCoordinator(
         store = credentialStore,
-        client = WorkerPairingClient(endpoint.url(""), authTransport.asAuthorizedTransport()),
+        client = WorkerPairingClient(endpoint.baseUrl, authTransport.asAuthorizedTransport()),
         displayName = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Worker",
         agentVersion = identity.appVersion,
         capabilityProfileProvider = { buildCapabilityProfileJson(application) },
     )
     private val wsManager = WorkerWebSocketManager(
         connector = WorkerWebSocketClient(),
-        wsUrlProvider = { buildWorkerWebSocketUrl(endpoint.url(""), authCoordinator.nodeId.value) },
+        wsUrlProvider = { endpoint.webSocketUrl(authCoordinator.nodeId.value) },
         accessTokenProvider = { credentialStore.load().accessToken },
         expectedNodeIdProvider = { authCoordinator.nodeId.value },
         canConnect = {
@@ -854,6 +868,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         },
     )
 
+    val coordinatorEndpoint: StateFlow<String> = MutableStateFlow(endpoint.baseUrl).asStateFlow()
     val authState: StateFlow<WorkerAuthState> = authCoordinator.state
     val authMessage: StateFlow<String?> = authCoordinator.message
     val workerNodeId: StateFlow<String> = authCoordinator.nodeId
@@ -1090,30 +1105,66 @@ object AndroidWorkerIdentity {
     }
 }
 
-object CoordinatorEndpointPreferences {
-    private const val PREFS = "pocketcompute_connectivity"
-    private const val HOST = "coordinator_host"
-    private const val PORT = "coordinator_port"
-    private const val COORDINATOR_ID = "expected_coordinator_id"
+internal interface EndpointKeyValueStore {
+    fun getString(key: String, default: String): String
+    fun getInt(key: String, default: Int): Int
+    fun putEndpoint(host: String, port: Int, coordinatorId: String)
+}
 
-    fun load(context: Context): CoordinatorEndpoint {
-        val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+internal class AndroidSharedPrefsEndpointStore(context: Context) : EndpointKeyValueStore {
+    private val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    override fun getString(key: String, default: String): String =
+        preferences.getString(key, default) ?: default
+
+    override fun getInt(key: String, default: Int): Int =
+        preferences.getInt(key, default)
+
+    override fun putEndpoint(host: String, port: Int, coordinatorId: String) {
+        preferences.edit()
+            .putString(HOST, host)
+            .putInt(PORT, port)
+            .putString(COORDINATOR_ID, coordinatorId)
+            .apply()
+    }
+
+    companion object {
+        internal const val PREFS = "pocketcompute_connectivity"
+        internal const val HOST = "coordinator_host"
+        internal const val PORT = "coordinator_port"
+        internal const val COORDINATOR_ID = "expected_coordinator_id"
+    }
+}
+
+object CoordinatorEndpointPreferences {
+    fun load(context: Context): CoordinatorEndpoint =
+        load(AndroidSharedPrefsEndpointStore(context))
+
+    fun save(context: Context, endpoint: CoordinatorEndpoint) {
+        save(AndroidSharedPrefsEndpointStore(context), endpoint)
+    }
+
+    internal fun load(store: EndpointKeyValueStore): CoordinatorEndpoint {
         return try {
-            CoordinatorEndpoint(
-                preferences.getString(HOST, "127.0.0.1") ?: "127.0.0.1",
-                preferences.getInt(PORT, 8000),
-                preferences.getString(COORDINATOR_ID, "windows-coordinator") ?: "windows-coordinator",
+            val host = store.getString(AndroidSharedPrefsEndpointStore.HOST, DEFAULT_COORDINATOR_HOST)
+            val port = store.getInt(AndroidSharedPrefsEndpointStore.PORT, DEFAULT_COORDINATOR_PORT)
+            val coordinatorId = store.getString(
+                AndroidSharedPrefsEndpointStore.COORDINATOR_ID,
+                DEFAULT_COORDINATOR_ID,
             )
+            if ((host == "127.0.0.1" || host == "localhost") && port == STALE_E2E_COORDINATOR_PORT) {
+                val migrated = CoordinatorEndpoint(host, DEFAULT_COORDINATOR_PORT, coordinatorId)
+                save(store, migrated)
+                migrated
+            } else {
+                CoordinatorEndpoint(host, port, coordinatorId)
+            }
         } catch (_: Exception) {
             CoordinatorEndpoint()
         }
     }
 
-    fun save(context: Context, endpoint: CoordinatorEndpoint) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(HOST, endpoint.host)
-            .putInt(PORT, endpoint.port)
-            .putString(COORDINATOR_ID, endpoint.expectedCoordinatorId)
-            .apply()
+    internal fun save(store: EndpointKeyValueStore, endpoint: CoordinatorEndpoint) {
+        store.putEndpoint(endpoint.host, endpoint.port, endpoint.expectedCoordinatorId)
     }
 }

@@ -2,10 +2,10 @@
 
 Runs an isolated temporary coordinator on a non-conflicting loopback port
 (default 18000) with a temp SQLite DB and in-memory random admin token (never
-printed or persisted). Uses `adb reverse tcp:<port> tcp:<port>` and Android
-`run-as` on the debuggable worker APK to point the app at the isolated port
-without disturbing any existing coordinator on port 8000. Restores device prefs,
-removes temporary reverse mappings, and deletes the temp DB in `finally`.
+printed or persisted). Maps the device's default port 8000 to the isolated
+coordinator port via `adb reverse tcp:8000 tcp:<port>` so the Android app's
+persistent endpoint preferences are never modified. Restores or removes the
+temporary reverse mapping and deletes the temp DB in `finally`.
 
 Zero third-party dependencies beyond the coordinator runtime environment.
 """
@@ -44,7 +44,7 @@ from services.coordinator.config import CoordinatorConfig
 
 APP_PACKAGE = "com.pocketcompute.androidworker"
 APP_ACTIVITY = f"{APP_PACKAGE}/.MainActivity"
-PREFS_FILE = "shared_prefs/pocketcompute_connectivity.xml"
+DEVICE_ENDPOINT_PORT = 8000
 
 
 def parse_args() -> argparse.Namespace:
@@ -250,31 +250,65 @@ def main() -> int:
         server.should_exit = True
         thread.join(timeout=10)
 
-    # Save existing endpoint prefs if present so we can restore exactly
-    had_prefs = adb("shell", f"run-as {APP_PACKAGE} test -f {PREFS_FILE}")[0] == 0
-    saved_prefs: bytes | None = None
-    if had_prefs:
-        rc, out, _ = adb("shell", f"run-as {APP_PACKAGE} cat {PREFS_FILE}")
-        if rc == 0:
-            saved_prefs = out.encode("utf-8")
-
     server = None
     thread = None
     exit_code = 0
+    previous_device_port_target: str | None = None
+    created_reverse_mapping = False
+
+    def ensure_reverse_mapping() -> tuple[bool, list[tuple[str, str]]]:
+        nonlocal previous_device_port_target, created_reverse_mapping
+        target = f"tcp:{port}"
+        local = f"tcp:{DEVICE_ENDPOINT_PORT}"
+        existing = adb_client.list_reverses(serial)
+        for existing_local, existing_remote in existing:
+            if existing_local == local:
+                if existing_remote == target:
+                    return True, existing
+                if previous_device_port_target is None:
+                    previous_device_port_target = existing_remote
+        rc, _, err = adb("reverse", local, target)
+        if rc != 0:
+            print(f"[FAIL] Could not create temporary reverse {local}->{target}: {err}", flush=True)
+            return False, adb_client.list_reverses(serial)
+        created_reverse_mapping = True
+        updated = adb_client.list_reverses(serial)
+        return (local, target) in updated, updated
+
+    def remove_temporary_reverse() -> None:
+        nonlocal created_reverse_mapping
+        local = f"tcp:{DEVICE_ENDPOINT_PORT}"
+        if not created_reverse_mapping:
+            return
+        if previous_device_port_target is not None:
+            adb("reverse", local, previous_device_port_target)
+        else:
+            adb("reverse", "--remove", local)
+        created_reverse_mapping = False
+
     try:
-        # Start coordinator with UsbDeviceMonitor auto-creating reverse tcp:<port> tcp:<port>
-        server, thread, _app = start_coordinator(with_usb_monitor=True)
+        # When running on the production port (8000), let UsbDeviceMonitor manage
+        # tcp:8000 -> tcp:8000 directly. When running isolated (e.g., 18000), map
+        # device port 8000 -> host <port> via adb reverse so app prefs stay untouched.
+        use_usb_monitor = port == DEVICE_ENDPOINT_PORT
+        server, thread, _app = start_coordinator(with_usb_monitor=use_usb_monitor)
 
         reverse_ok = False
-        deadline = time.time() + 8.0
         mappings: list[tuple[str, str]] = []
-        while time.time() < deadline:
-            mappings = adb_client.list_reverses(serial)
-            if (f"tcp:{port}", f"tcp:{port}") in mappings:
-                reverse_ok = True
-                break
-            time.sleep(0.5)
-        print(f"[{'PASS' if reverse_ok else 'FAIL'}] Auto reverse tcp:{port}->tcp:{port}: mappings={mappings}", flush=True)
+        if use_usb_monitor:
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                mappings = adb_client.list_reverses(serial)
+                if (f"tcp:{DEVICE_ENDPOINT_PORT}", f"tcp:{port}") in mappings:
+                    reverse_ok = True
+                    break
+                time.sleep(0.5)
+        else:
+            reverse_ok, mappings = ensure_reverse_mapping()
+        print(
+            f"[{'PASS' if reverse_ok else 'FAIL'}] Reverse tcp:{DEVICE_ENDPOINT_PORT}->tcp:{port}: mappings={mappings}",
+            flush=True,
+        )
         if not reverse_ok:
             return 1
 
@@ -304,21 +338,11 @@ def main() -> int:
             flush=True,
         )
 
-        # Point debuggable app to isolated port via run-as SharedPreferences
-        prefs_xml = (
-            "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
-            "<map>\n"
-            '    <string name="coordinator_host">127.0.0.1</string>\n'
-            f'    <int name="coordinator_port" value="{port}" />\n'
-            '    <string name="expected_coordinator_id">windows-coordinator</string>\n'
-            "</map>\n"
-        ).encode("utf-8")
-        adb("shell", f"run-as {APP_PACKAGE} mkdir -p shared_prefs")
-        rc, _, err = adb("shell", f"run-as {APP_PACKAGE} sh -c 'cat > {PREFS_FILE}'", stdin_bytes=prefs_xml)
-        if rc != 0:
-            print(f"[FAIL] Could not write temporary endpoint prefs via run-as: {err}", flush=True)
-            return 1
-        print(f"[PASS] Pointed debug APK endpoint prefs to 127.0.0.1:{port}", flush=True)
+        print(
+            f"[INFO] Using default device endpoint 127.0.0.1:{DEVICE_ENDPOINT_PORT} "
+            f"(forwarded to host 127.0.0.1:{port}; app SharedPreferences untouched)",
+            flush=True,
+        )
 
         # Clear logcat and launch app cleanly
         adb("logcat", "-c")
@@ -454,12 +478,20 @@ def main() -> int:
         # 6. Coordinator restart recovery
         stop_coordinator(server, thread)
         server, thread = None, None
+        if not use_usb_monitor:
+            remove_temporary_reverse()
         rev_after_stop = adb_client.list_reverses(serial)
-        clean_removed = (f"tcp:{port}", f"tcp:{port}") not in rev_after_stop
-        print(f"[{'PASS' if clean_removed else 'FAIL'}] Graceful stop removed reverse tcp:{port}: mappings={rev_after_stop}", flush=True)
+        clean_removed = (f"tcp:{DEVICE_ENDPOINT_PORT}", f"tcp:{port}") not in rev_after_stop
+        print(
+            f"[{'PASS' if clean_removed else 'FAIL'}] Coordinator stop removed reverse "
+            f"tcp:{DEVICE_ENDPOINT_PORT}->tcp:{port}: mappings={rev_after_stop}",
+            flush=True,
+        )
 
         time.sleep(1.5)
-        server, thread, _app = start_coordinator(with_usb_monitor=True)
+        server, thread, _app = start_coordinator(with_usb_monitor=use_usb_monitor)
+        if not use_usb_monitor:
+            ensure_reverse_mapping()
         ws_reconnected = False
         deadline = time.time() + 25.0
         nodes_cr = []
@@ -510,14 +542,8 @@ def main() -> int:
     finally:
         if server is not None and thread is not None:
             stop_coordinator(server, thread)
-        # Restore app endpoint preferences cleanly
-        if saved_prefs is not None:
-            adb("shell", f"run-as {APP_PACKAGE} sh -c 'cat > {PREFS_FILE}'", stdin_bytes=saved_prefs)
-        else:
-            adb("shell", f"run-as {APP_PACKAGE} rm -f {PREFS_FILE}")
-        # Best-effort remove temporary reverse mapping for isolated port (never touch port 8000!)
-        if (f"tcp:{port}", f"tcp:{port}") in adb_client.list_reverses(serial):
-            adb("reverse", "--remove", f"tcp:{port}")
+        # Restore any previous tcp:8000 reverse or remove the temporary mapping created by this script.
+        remove_temporary_reverse()
         reverses_final = adb_client.list_reverses(serial)
         print(f"[CLEANUP] Final reverse mappings: {reverses_final}", flush=True)
         for suffix in ("", "-wal", "-shm"):

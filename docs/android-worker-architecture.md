@@ -70,8 +70,18 @@ disconnect/reconnect cycles and ADB server restarts, while honoring explicit
 `POCKETCOMPUTE_ADB_SERIAL` selection and refusing to trust unauthorized,
 offline, or ambiguous devices.
 
-The Android app uses a configurable loopback endpoint, defaulting to
-`http://127.0.0.1:8000`. It checks health and handshake, then posts app/device
+The Android app uses a single shared `CoordinatorEndpoint` (loopback-only,
+default `http://127.0.0.1:8000` with `baseUrl` and validated
+`webSocketUrl(nodeId)` deriving `ws://127.0.0.1:8000/api/v1/ws/worker/{node_id}`
+from the same host/port). `MainActivity` displays the actual active
+coordinator URL so the UI always reflects the configured endpoint.
+`CoordinatorEndpointPreferences.load()` reads from `pocketcompute_connectivity`
+(`MODE_PRIVATE`) through a testable key-value store interface and performs a
+safe one-time migration from stale loopback E2E port `18000` back to `8000`
+(previously leaked by an earlier version of `scripts/validate_stage3_device.py`
+via `run-as`). Invalid persisted values fall back safely to defaults without
+touching `pocketcompute_worker_credentials`, `AndroidKeyStore`, `nodeId`,
+pairing, or session state. It checks health and handshake, then posts app/device
 identity to `POST /api/v1/connectivity/announce`. The coordinator accepts this
 announcement only from a loopback client. The endpoint is intentionally not an
 authentication or pairing mechanism; ADB authorization and USB presence do not
