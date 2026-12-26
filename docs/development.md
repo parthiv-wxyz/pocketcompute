@@ -46,6 +46,26 @@ admin credential. The safe default bind is `127.0.0.1:8000`. For deliberate
 LAN development, set both `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT`
 explicitly, and do not treat network location as authentication.
 
+For local Windows development, `scripts/start_coordinator.ps1` (PowerShell 5.1+)
+wraps startup safely:
+
+```powershell
+.\scripts\start_coordinator.ps1
+```
+
+Key options: `-HostAddress "127.0.0.1"`, `-Port 8000`, `-Serial ""` (selects an
+Android device when multiple authorized devices are attached), `-SkipReverse`,
+`-DryRun`, `-NoStart`, and `-HealthTimeoutSeconds 20`. It prefers
+`.venv\Scripts\python.exe` (warns if not Python `3.15.x`), verifies required
+imports (`fastapi`, `uvicorn`, `pydantic`, `services.coordinator`), checks port
+occupancy without killing any process, reuses
+`services.coordinator.adb.discover_adb_config()` (fails loudly on an invalid
+`POCKETCOMPUTE_ADB_PATH`), preserves valid existing `adb reverse` mappings
+without touching Android preferences/Keystore, generates a 32-byte CSPRNG
+base64url `POCKETCOMPUTE_ADMIN_TOKEN` displayed once and cleared from the
+parent session on exit, passes configuration via environment variables (no CLI
+flags), and waits for `GET /health` HTTP 200 before reporting ready.
+
 ## Android worker foundation
 
 The Android worker uses the Gradle Wrapper with JDK 17.0.21.1, Android Gradle

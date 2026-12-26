@@ -70,6 +70,16 @@ Run the coordinator with the Python 3.15.2 environment:
 .\.venv\Scripts\python.exe -m services.coordinator
 ```
 
+Or use the Windows PowerShell 5.1+ launcher (generates a one-time 32-byte CSPRNG
+admin token shown once, checks port occupancy without killing processes, reuses
+coordinator ADB discovery, sets up `adb reverse` safely, launches
+`python -m services.coordinator`, waits for `/health` HTTP 200, and clears
+`POCKETCOMPUTE_ADMIN_TOKEN` from the parent shell on exit):
+
+```powershell
+.\scripts\start_coordinator.ps1
+```
+
 Available endpoints:
 
 - `GET /health`
