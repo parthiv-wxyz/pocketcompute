@@ -13,6 +13,7 @@ Zero third-party dependencies beyond the coordinator runtime environment.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import secrets
@@ -39,7 +40,7 @@ from services.coordinator.adb import (
     UsbTransportManager,
     resolve_adb_executable,
 )
-from services.coordinator.app import create_app
+from services.coordinator.app import build_runtime, create_admin_app, create_worker_app
 from services.coordinator.config import CoordinatorConfig
 
 APP_PACKAGE = "com.pocketcompute.androidworker"
@@ -50,14 +51,24 @@ DEVICE_ENDPOINT_PORT = 8000
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Validate PocketCompute Stage 1/2/3 on a real Android device.")
     parser.add_argument("--serial", default=None, help="Target ADB device serial (auto-detects single authorized device).")
-    parser.add_argument("--port", type=int, default=18000, help="Isolated loopback port for temporary coordinator.")
+    parser.add_argument("--port", type=int, default=18000, help="Isolated loopback worker port for temporary coordinator.")
+    parser.add_argument(
+        "--admin-port",
+        type=int,
+        default=None,
+        help="Isolated loopback admin port (defaults to port + 1; never reverse-forwarded).",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     port = args.port
+    admin_port = args.admin_port if args.admin_port is not None else port + 1
+    if not (1 <= admin_port <= 65535) or admin_port == port or admin_port == DEVICE_ENDPOINT_PORT:
+        raise ValueError(f"Invalid --admin-port {admin_port}; must be 1..65535 and distinct from --port/{DEVICE_ENDPOINT_PORT}")
     base_url = f"http://127.0.0.1:{port}"
+    admin_base_url = f"http://127.0.0.1:{admin_port}"
     admin_token = secrets.token_urlsafe(32)
 
     discovery = resolve_adb_executable()
@@ -147,7 +158,8 @@ def main() -> int:
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+        target_base = admin_base_url if admin else base_url
+        request = urllib.request.Request(f"{target_base}{path}", data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=5) as resp:
                 raw = resp.read().decode("utf-8", "replace")
@@ -177,6 +189,8 @@ def main() -> int:
             admin_token=admin_token,
             host="127.0.0.1",
             port=port,
+            admin_host="127.0.0.1",
+            admin_port=admin_port,
             usb_auto_monitor=False,
             websocket_heartbeat_interval_seconds=5,
         )
@@ -187,7 +201,9 @@ def main() -> int:
             if with_usb_monitor
             else None
         )
-        app = create_app(config=cfg, usb_monitor=monitor)
+        runtime = build_runtime(cfg, usb_monitor=monitor)
+        worker_app = create_worker_app(runtime, manage_shutdown=False)
+        admin_app = create_admin_app(runtime, manage_shutdown=False)
 
         async def trace_asgi(scope, receive, send):
             if scope["type"] == "http":
@@ -201,7 +217,7 @@ def main() -> int:
                         print(f"  [HTTP] {event}", flush=True)
                     await send(msg)
 
-                await app(scope, receive, send_http)
+                await worker_app(scope, receive, send_http)
                 return
             if scope["type"] == "websocket":
                 path = scope.get("path", "")
@@ -227,27 +243,66 @@ def main() -> int:
                         print(f"  [WS] {ev}", flush=True)
                     await send(msg)
 
-                await app(scope, receive, send_ws)
+                await worker_app(scope, receive, send_ws)
                 return
-            await app(scope, receive, send)
+            await worker_app(scope, receive, send)
 
-        server = uvicorn.Server(uvicorn.Config(trace_asgi, host="127.0.0.1", port=port, log_level="warning"))
-        thread = threading.Thread(target=server.run, daemon=True)
+        worker_server = uvicorn.Server(
+            uvicorn.Config(
+                trace_asgi,
+                host="127.0.0.1",
+                port=port,
+                log_level="warning",
+                ws_max_size=cfg.websocket_max_message_bytes,
+                ws_max_queue=cfg.ws_max_queue,
+                ws_per_message_deflate=False,
+                server_header=False,
+            )
+        )
+        admin_server = uvicorn.Server(
+            uvicorn.Config(
+                admin_app,
+                host="127.0.0.1",
+                port=admin_port,
+                log_level="warning",
+                ws_max_size=cfg.websocket_max_message_bytes,
+                ws_max_queue=cfg.ws_max_queue,
+                ws_per_message_deflate=False,
+                server_header=False,
+            )
+        )
+
+        def _run_dual() -> None:
+            async def _serve_both() -> None:
+                t1 = asyncio.create_task(worker_server.serve())
+                t2 = asyncio.create_task(admin_server.serve())
+                try:
+                    await asyncio.gather(t1, t2)
+                finally:
+                    await runtime.shutdown()
+
+            asyncio.run(_serve_both())
+
+        thread = threading.Thread(target=_run_dual, daemon=True)
         thread.start()
         deadline = time.time() + 12.0
         while time.time() < deadline:
             try:
-                status, _, _ = api_call("GET", "/health")
-                if status == 200:
-                    return server, thread, app
+                st_w, _, _ = api_call("GET", "/health")
+                st_a, _, _ = api_call("GET", "/health", admin=True)
+                if st_w == 200 and st_a == 200:
+                    return (worker_server, admin_server), thread, worker_app
             except Exception:
                 time.sleep(0.15)
-        server.should_exit = True
+        worker_server.should_exit = True
+        admin_server.should_exit = True
         thread.join(timeout=5)
         raise RuntimeError("Isolated coordinator failed to start")
 
-    def stop_coordinator(server, thread) -> None:
-        server.should_exit = True
+    def stop_coordinator(servers, thread) -> None:
+        worker_server, admin_server = servers
+        worker_server.should_exit = True
+        admin_server.should_exit = True
         thread.join(timeout=10)
 
     server = None
@@ -315,7 +370,7 @@ def main() -> int:
         # Verify /health, /api/v1/handshake, /admin security headers
         st_h, _, body_h = api_call("GET", "/health")
         st_hs, _, body_hs = api_call("GET", "/api/v1/handshake")
-        st_a, hdrs_a, body_a = api_call("GET", "/admin")
+        st_a, hdrs_a, body_a = api_call("GET", "/admin", admin=True)
         csp = hdrs_a.get("content-security-policy", "")
         admin_ok = (
             st_a == 200
@@ -395,10 +450,13 @@ def main() -> int:
         )
 
         # 2. Approve pairing
+        confirm_payload = {"request_id": request_id, "node_id": node_id, "approve": True}
+        if p0.get("verification_code"):
+            confirm_payload["verification_code"] = p0["verification_code"]
         st_c, _, data_c = api_call(
             "POST",
             "/api/v1/pair/confirm",
-            {"request_id": request_id, "node_id": node_id, "approve": True},
+            confirm_payload,
             admin=True,
         )
         print(f"[{'PASS' if st_c == 200 else 'FAIL'}] Admin approve pairing: status={st_c} resp={data_c}", flush=True)

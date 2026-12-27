@@ -34,7 +34,15 @@ def admin_headers() -> dict[str, str]:
 
 
 def bearer_headers(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
+    return {"Authorization": f"Bearer {token}", "Host": "127.0.0.1:8000"}
+
+
+def ws_host_headers() -> dict[str, str]:
+    return {"Host": "127.0.0.1:8000"}
+
+
+def tc(app) -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
 
 
 def heartbeat_msg(
@@ -71,7 +79,12 @@ def pair_node(client: TestClient, node_id: str = "android-ws-1") -> tuple[dict, 
     confirm_resp = client.post(
         "/api/v1/pair/confirm",
         headers=admin_headers(),
-        json={"request_id": pairing["request_id"], "node_id": node_id, "approve": True},
+        json={
+            "request_id": pairing["request_id"],
+            "node_id": node_id,
+            "approve": True,
+            "verification_code": pairing["verification_code"],
+        },
     )
     assert confirm_resp.status_code == 200, confirm_resp.text
     claim_resp = client.post(
@@ -88,7 +101,7 @@ def pair_node(client: TestClient, node_id: str = "android-ws-1") -> tuple[dict, 
 
 def test_valid_authenticated_ws_ready_and_connected_flag(tmp_path: Path):
     app = make_app(tmp_path, websocket_heartbeat_interval_seconds=15, websocket_idle_timeout_seconds=90)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-ready-1")
         token = claim_data["access_token"]
 
@@ -114,7 +127,7 @@ def test_valid_authenticated_ws_ready_and_connected_flag(tmp_path: Path):
 
 def test_ws_heartbeat_roundtrip_updates_status_and_last_seen(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-hb-1")
         token = claim_data["access_token"]
 
@@ -138,11 +151,11 @@ def test_ws_heartbeat_roundtrip_updates_status_and_last_seen(tmp_path: Path):
 
 def test_ws_missing_and_wrong_bearer_token_rejected(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         pair_node(client, "ws-noauth-1")
 
         with pytest.raises(WebSocketDisconnect) as exc_missing:
-            with client.websocket_connect("/api/v1/ws/worker/ws-noauth-1"):
+            with client.websocket_connect("/api/v1/ws/worker/ws-noauth-1", headers=ws_host_headers()):
                 pass
         assert exc_missing.value.code == 4401
         assert exc_missing.value.reason == "invalid_authentication"
@@ -160,7 +173,7 @@ def test_ws_missing_and_wrong_bearer_token_rejected(tmp_path: Path):
 @pytest.mark.parametrize("param_name", ["token", "access_token", "authorization", "auth", "bearer"])
 def test_ws_query_param_token_forbidden(tmp_path: Path, param_name: str):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, f"ws-qp-{param_name}")
         token = claim_data["access_token"]
 
@@ -176,7 +189,7 @@ def test_ws_query_param_token_forbidden(tmp_path: Path, param_name: str):
 
 def test_ws_cross_node_bearer_token_denied(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_a = pair_node(client, "ws-node-a")
         pair_node(client, "ws-node-b")
 
@@ -192,7 +205,7 @@ def test_ws_cross_node_bearer_token_denied(tmp_path: Path):
 
 def test_ws_expired_session_at_connect_rejected(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-exp-connect")
         token = claim_data["access_token"]
         past = encode_time(utc_now() - timedelta(seconds=10))
@@ -211,7 +224,7 @@ def test_ws_expired_session_at_connect_rejected(tmp_path: Path):
 
 def test_ws_revoked_session_at_connect_rejected(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-rev-connect")
         token = claim_data["access_token"]
         resp = client.post("/api/v1/nodes/ws-rev-connect/sessions/revoke", headers=admin_headers())
@@ -226,7 +239,7 @@ def test_ws_revoked_session_at_connect_rejected(tmp_path: Path):
 
 def test_ws_unpaired_deleted_node_token_rejected(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-unpaired-1")
         token = claim_data["access_token"]
         del_resp = client.delete("/api/v1/nodes/ws-unpaired-1", headers=admin_headers())
@@ -241,7 +254,7 @@ def test_ws_unpaired_deleted_node_token_rejected(tmp_path: Path):
 
 def test_ws_mid_connection_revocation_closes_socket(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-mid-revoke")
         token = claim_data["access_token"]
 
@@ -258,7 +271,7 @@ def test_ws_mid_connection_revocation_closes_socket(tmp_path: Path):
 
 def test_ws_mid_connection_expiry_closes_with_session_expired(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-mid-exp")
         token = claim_data["access_token"]
         session_id = claim_data["session"]["session_id"]
@@ -279,7 +292,7 @@ def test_ws_mid_connection_expiry_closes_with_session_expired(tmp_path: Path):
 def test_ws_malformed_json_returns_typed_error_without_echoing_payload(tmp_path: Path):
     app = make_app(tmp_path)
     secret_marker = "do-not-echo-this-secret-string"
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-bad-json")
         token = claim_data["access_token"]
 
@@ -300,7 +313,7 @@ def test_ws_malformed_json_returns_typed_error_without_echoing_payload(tmp_path:
 
 def test_ws_schema_invalid_envelope_returns_typed_error(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-bad-schema")
         token = claim_data["access_token"]
 
@@ -314,7 +327,7 @@ def test_ws_schema_invalid_envelope_returns_typed_error(tmp_path: Path):
 
 def test_ws_protocol_version_major_mismatch_closes_4406(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-proto-mismatch")
         token = claim_data["access_token"]
 
@@ -329,7 +342,7 @@ def test_ws_protocol_version_major_mismatch_closes_4406(tmp_path: Path):
 
 def test_ws_duplicate_message_id_rejected_without_updating_heartbeat(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-dup-msg")
         token = claim_data["access_token"]
 
@@ -356,7 +369,7 @@ def test_ws_duplicate_message_id_rejected_without_updating_heartbeat(tmp_path: P
 
 def test_ws_oversized_payload_rejected_with_1009(tmp_path: Path):
     app = make_app(tmp_path, websocket_max_message_bytes=64 * 1024)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-oversized")
         token = claim_data["access_token"]
 
@@ -374,7 +387,7 @@ def test_ws_oversized_payload_rejected_with_1009(tmp_path: Path):
 
 def test_ws_rate_limit_exceeded_closes_1008(tmp_path: Path):
     app = make_app(tmp_path, websocket_message_rate_limit=2, websocket_rate_window_seconds=60.0)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-ratelimit")
         token = claim_data["access_token"]
 
@@ -396,7 +409,7 @@ def test_ws_rate_limit_exceeded_closes_1008(tmp_path: Path):
 
 def test_ws_idle_timeout_closes_1000_and_marks_offline(tmp_path: Path):
     app = make_app(tmp_path, websocket_idle_timeout_seconds=1)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-idle")
         token = claim_data["access_token"]
 
@@ -413,7 +426,7 @@ def test_ws_idle_timeout_closes_1000_and_marks_offline(tmp_path: Path):
 
 def test_ws_superseded_connection_closes_4001_and_keeps_new_online(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-supersede")
         token = claim_data["access_token"]
 
@@ -436,7 +449,7 @@ def test_ws_superseded_connection_closes_4001_and_keeps_new_online(tmp_path: Pat
 
 def test_ws_session_renewal_closes_old_socket_and_accepts_new_token(tmp_path: Path):
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         _, claim_data = pair_node(client, "ws-renew")
         old_token = claim_data["access_token"]
 
@@ -468,14 +481,14 @@ def test_ws_session_renewal_closes_old_socket_and_accepts_new_token(tmp_path: Pa
 def test_ws_and_auth_secrets_absent_from_logs(tmp_path: Path, caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.INFO)
     app = make_app(tmp_path)
-    with TestClient(app) as client:
+    with tc(app) as client:
         pairing, claim_data = pair_node(client, "ws-logs-1")
         claim_token = pairing["claim_token"]
         access_token = claim_data["access_token"]
 
         # Trigger query-param token rejection, invalid auth, valid connect, renewal, and revocation.
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect(f"/api/v1/ws/worker/ws-logs-1?token={access_token}"):
+            with client.websocket_connect(f"/api/v1/ws/worker/ws-logs-1?token={access_token}", headers=ws_host_headers()):
                 pass
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(
@@ -509,7 +522,7 @@ def test_ws_and_auth_secrets_absent_from_logs(tmp_path: Path, caplog: pytest.Log
 
 def test_ws_coordinator_restart_preserves_session_and_changes_instance_id(tmp_path: Path):
     app1 = make_app(tmp_path)
-    with TestClient(app1) as client1:
+    with tc(app1) as client1:
         _, claim_data = pair_node(client1, "ws-restart-1")
         token = claim_data["access_token"]
         with client1.websocket_connect("/api/v1/ws/worker/ws-restart-1", headers=bearer_headers(token)) as ws1:
@@ -522,7 +535,7 @@ def test_ws_coordinator_restart_preserves_session_and_changes_instance_id(tmp_pa
 
     # Simulate coordinator restart with a fresh app instance sharing the same SQLite DB.
     app2 = make_app(tmp_path)
-    with TestClient(app2, client=("127.0.0.1", 50000)) as client2:
+    with TestClient(app2, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as client2:
         with client2.websocket_connect("/api/v1/ws/worker/ws-restart-1", headers=bearer_headers(token)) as ws2:
             ready2 = ws2.receive_json()
             assert ready2["type"] == "connection.ready"

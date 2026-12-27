@@ -265,6 +265,30 @@ def render_admin_html(nonce: str) -> str:
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
+      align-items: center;
+    }}
+    .sas-code {{
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.95rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      white-space: nowrap;
+    }}
+    .sas-input {{
+      width: 96px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.85rem;
     }}
     .cap-line {{
       color: var(--muted);
@@ -290,11 +314,11 @@ def render_admin_html(nonce: str) -> str:
         <h1>PocketCompute Coordinator Admin</h1>
         <div class="subtitle">Local pairing approval and device access management</div>
       </div>
-      <div class="subtitle">Loopback-only console</div>
+      <div class="subtitle">Separate loopback-only admin listener</div>
     </header>
 
     <div class="banner" role="note">
-      Local loopback USB development transport (no TLS). Approval establishes PocketCompute application trust.
+      Loopback-only admin console (never exposed over USB ADB). Verify the 6-digit pairing code shown on the Android device before approving.
     </div>
 
     <section class="card" aria-label="Coordinator authentication">
@@ -361,6 +385,7 @@ def render_admin_html(nonce: str) -> str:
       let currentTransport = null;
       let currentRequests = [];
       let currentNodes = new Map();
+      const sasDrafts = new Map();
       const MAX_RECONNECT_MS = 15000;
       const BASE_RECONNECT_MS = 1000;
 
@@ -779,10 +804,24 @@ def render_admin_html(nonce: str) -> str:
         return td;
       }}
 
+      function normalizeSasCode(value) {{
+        const digits = String(value || "").replace(/[^0-9]/g, "");
+        if (digits.length !== 6) {{
+          return null;
+        }}
+        return digits.slice(0, 3) + "-" + digits.slice(3, 6);
+      }}
+
       function renderPairings(requests) {{
         clearChildren(pairingsContainer);
         currentRequests = Array.isArray(requests) ? requests : [];
         const items = currentRequests;
+        const activeIds = new Set(items.map(function (item) {{ return item.request_id; }}));
+        Array.from(sasDrafts.keys()).forEach(function (reqId) {{
+          if (!activeIds.has(reqId)) {{
+            sasDrafts.delete(reqId);
+          }}
+        }});
         pairingCount.textContent = String(items.length);
         if (items.length === 0) {{
           pairingsContainer.className = "empty";
@@ -793,7 +832,7 @@ def render_admin_html(nonce: str) -> str:
         const table = document.createElement("table");
         const thead = document.createElement("thead");
         const headRow = document.createElement("tr");
-        ["Device", "Node ID", "Versions", "Status", "Expires", "Capabilities", "Actions"].forEach(function (label) {{
+        ["Device", "Node ID", "Verification Code", "Versions", "Status", "Expires", "Capabilities", "Actions"].forEach(function (label) {{
           headRow.appendChild(makeEl("th", "", label));
         }});
         thead.appendChild(headRow);
@@ -804,6 +843,18 @@ def render_admin_html(nonce: str) -> str:
           const tr = document.createElement("tr");
           tr.appendChild(makeEl("td", "", req.display_name || "Unknown device"));
           tr.appendChild(makeEl("td", "mono", req.node_id || ""));
+
+          const sasTd = document.createElement("td");
+          const expectedCode = typeof req.verification_code === "string" && req.verification_code.length > 0
+            ? req.verification_code
+            : null;
+          if (expectedCode) {{
+            sasTd.appendChild(makeEl("span", "sas-code", expectedCode));
+            sasTd.appendChild(makeEl("div", "cap-line", "Must match Android"));
+          }} else {{
+            sasTd.appendChild(makeEl("span", "cap-line", "Legacy (none)"));
+          }}
+          tr.appendChild(sasTd);
 
           const verTd = document.createElement("td");
           verTd.appendChild(makeEl("div", "", "Agent: " + (req.agent_version || "unknown")));
@@ -823,22 +874,65 @@ def render_admin_html(nonce: str) -> str:
           if (req.status === "pending") {{
             const approveBtn = makeEl("button", "primary", "Approve");
             approveBtn.type = "button";
-            approveBtn.addEventListener("click", function () {{
-              confirmPairing(req.request_id, req.node_id, true);
-            }});
+            if (expectedCode) {{
+              const sasInput = document.createElement("input");
+              sasInput.type = "text";
+              sasInput.className = "sas-input";
+              sasInput.maxLength = 7;
+              sasInput.autocomplete = "off";
+              sasInput.spellcheck = false;
+              sasInput.placeholder = "NNN-NNN";
+              sasInput.setAttribute("aria-label", "Confirm verification code for " + (req.node_id || "device"));
+              sasInput.value = sasDrafts.get(req.request_id) || "";
+              const hintEl = makeEl("span", "cap-line", "");
+
+              const syncApproveState = function () {{
+                const draft = sasInput.value;
+                sasDrafts.set(req.request_id, draft);
+                const normalized = normalizeSasCode(draft);
+                if (!draft.trim()) {{
+                  approveBtn.disabled = true;
+                  hintEl.textContent = "Enter matching code";
+                }} else if (normalized !== expectedCode) {{
+                  approveBtn.disabled = true;
+                  hintEl.textContent = "Code mismatch";
+                }} else {{
+                  approveBtn.disabled = false;
+                  hintEl.textContent = "Code matched";
+                }}
+              }};
+              sasInput.addEventListener("input", syncApproveState);
+              syncApproveState();
+              approveBtn.addEventListener("click", function () {{
+                const normalized = normalizeSasCode(sasInput.value);
+                if (normalized !== expectedCode) {{
+                  setStatus("Verification code must match the device before approving.", "error");
+                  return;
+                }}
+                confirmPairing(req.request_id, req.node_id, true, normalized);
+              }});
+              actions.appendChild(sasInput);
+              actions.appendChild(approveBtn);
+              actions.appendChild(hintEl);
+            }} else {{
+              approveBtn.addEventListener("click", function () {{
+                confirmPairing(req.request_id, req.node_id, true, null);
+              }});
+              actions.appendChild(approveBtn);
+              actions.appendChild(makeEl("span", "cap-line", "No SAS (legacy)"));
+            }}
             const rejectBtn = makeEl("button", "danger", "Reject");
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", function () {{
-              confirmPairing(req.request_id, req.node_id, false);
+              confirmPairing(req.request_id, req.node_id, false, null);
             }});
-            actions.appendChild(approveBtn);
             actions.appendChild(rejectBtn);
           }} else if (req.status === "approved") {{
             actions.appendChild(makeEl("span", "cap-line", "Awaiting worker claim"));
             const cancelBtn = makeEl("button", "danger", "Cancel");
             cancelBtn.type = "button";
             cancelBtn.addEventListener("click", function () {{
-              confirmPairing(req.request_id, req.node_id, false);
+              confirmPairing(req.request_id, req.node_id, false, null);
             }});
             actions.appendChild(cancelBtn);
           }} else {{
@@ -996,19 +1090,24 @@ def render_admin_html(nonce: str) -> str:
         }}
       }}
 
-      async function confirmPairing(requestId, nodeId, approve) {{
+      async function confirmPairing(requestId, nodeId, approve, verificationCode) {{
         if (busy || !activeToken) return;
         setBusy(true);
         try {{
+          const payload = {{
+            request_id: requestId,
+            node_id: nodeId,
+            approve: Boolean(approve)
+          }};
+          if (verificationCode) {{
+            payload.verification_code = verificationCode;
+          }}
           await apiFetch("/api/v1/pair/confirm", {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{
-              request_id: requestId,
-              node_id: nodeId,
-              approve: Boolean(approve)
-            }})
+            body: JSON.stringify(payload)
           }});
+          sasDrafts.delete(requestId);
           setStatus((approve ? "Approved" : "Rejected") + " pairing request for " + nodeId + ".", "ok");
         }} catch (err) {{
           setStatus(err && err.message ? err.message : "Pairing confirmation failed.", "error");
@@ -1096,6 +1195,7 @@ def render_admin_html(nonce: str) -> str:
         currentTransport = null;
         currentRequests = [];
         currentNodes = new Map();
+        sasDrafts.clear();
         snapshotPending = false;
         pairingCount.textContent = "0";
         nodesCount.textContent = "0";

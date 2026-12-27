@@ -30,7 +30,7 @@ REPO_DB_PATH = PROJECT_ROOT / "data" / "pocketcompute.sqlite3"
 def request(app, method: str, path: str, **kwargs) -> httpx.Response:
     async def run() -> httpx.Response:
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
             return await client.request(method, path, **kwargs)
 
     return asyncio.run(run())
@@ -165,7 +165,12 @@ def test_approved_claimed_node_replay_and_safe_repair(app):
         "POST",
         "/api/v1/pair/confirm",
         headers=admin_headers(),
-        json={"request_id": p1["request_id"], "node_id": "lc-claimed-1", "approve": True},
+        json={
+            "request_id": p1["request_id"],
+            "node_id": "lc-claimed-1",
+            "approve": True,
+            "verification_code": p1["verification_code"],
+        },
     )
     assert approve.status_code == 200
     assert approve.json()["status"] == "approved"
@@ -202,7 +207,12 @@ def test_approved_claimed_node_replay_and_safe_repair(app):
         "POST",
         "/api/v1/pair/confirm",
         headers=admin_headers(),
-        json={"request_id": p2["request_id"], "node_id": "lc-claimed-1", "approve": True},
+        json={
+            "request_id": p2["request_id"],
+            "node_id": "lc-claimed-1",
+            "approve": True,
+            "verification_code": p2["verification_code"],
+        },
     ).status_code == 200
     old_me = request(app, "GET", "/api/v1/sessions/me", headers={"Authorization": f"Bearer {old_token}"})
     assert old_me.status_code == 401
@@ -219,7 +229,12 @@ def test_orphaned_approved_request_cancel_and_admin_ui(app):
         "POST",
         "/api/v1/pair/confirm",
         headers=admin_headers(),
-        json={"request_id": pairing["request_id"], "node_id": "lc-orphan-1", "approve": True},
+        json={
+            "request_id": pairing["request_id"],
+            "node_id": "lc-orphan-1",
+            "approve": True,
+            "verification_code": pairing["verification_code"],
+        },
     )
     assert approve.status_code == 200
 
@@ -228,7 +243,7 @@ def test_orphaned_approved_request_cancel_and_admin_ui(app):
     assert admin_page.status_code == 200
     assert "Awaiting worker claim" in admin_page.text
     assert '"Cancel"' in admin_page.text
-    assert "confirmPairing(req.request_id, req.node_id, false)" in admin_page.text
+    assert "confirmPairing(req.request_id, req.node_id, false, null)" in admin_page.text
 
     # Cancel orphaned approved request via approve=false.
     cancel = request(
@@ -372,7 +387,12 @@ def test_409_vs_empty_list_and_terminal_state_regressions(app):
             "POST",
             "/api/v1/pair/confirm",
             headers=admin_headers(),
-            json={"request_id": pair_claim["request_id"], "node_id": "node-claimed-term", "approve": True},
+            json={
+                "request_id": pair_claim["request_id"],
+                "node_id": "node-claimed-term",
+                "approve": True,
+                "verification_code": pair_claim["verification_code"],
+            },
         ).status_code
         == 200
     )
@@ -455,7 +475,12 @@ def test_coordinator_restart_preserves_pending_request_and_allows_approval_claim
             "POST",
             "/api/v1/pair/confirm",
             headers=admin_headers(),
-            json={"request_id": pairing["request_id"], "node_id": "lc-restart-pending", "approve": True},
+            json={
+                "request_id": pairing["request_id"],
+                "node_id": "lc-restart-pending",
+                "approve": True,
+                "verification_code": pairing["verification_code"],
+            },
         ).status_code
         == 200
     )
@@ -501,7 +526,12 @@ def test_backup_copy_of_repo_database_preserves_original(tmp_path: Path):
             "POST",
             "/api/v1/pair/confirm",
             headers=admin_headers(),
-            json={"request_id": p1["request_id"], "node_id": probe_id, "approve": True},
+            json={
+                "request_id": p1["request_id"],
+                "node_id": probe_id,
+                "approve": True,
+                "verification_code": p1["verification_code"],
+            },
         ).status_code
         == 200
     )
@@ -527,7 +557,12 @@ def test_backup_copy_of_repo_database_preserves_original(tmp_path: Path):
             "POST",
             "/api/v1/pair/confirm",
             headers=admin_headers(),
-            json={"request_id": p2["request_id"], "node_id": probe_id, "approve": True},
+            json={
+                "request_id": p2["request_id"],
+                "node_id": probe_id,
+                "approve": True,
+                "verification_code": p2["verification_code"],
+            },
         ).status_code
         == 200
     )
@@ -614,7 +649,12 @@ def test_legacy_pairing_requests_fk_and_missing_claimed_migration(tmp_path: Path
             "POST",
             "/api/v1/pair/confirm",
             headers=admin_headers(),
-            json={"request_id": pairing["request_id"], "node_id": "new-unpaired-node", "approve": True},
+            json={
+                "request_id": pairing["request_id"],
+                "node_id": "new-unpaired-node",
+                "approve": True,
+                "verification_code": pairing["verification_code"],
+            },
         ).status_code
         == 200
     )

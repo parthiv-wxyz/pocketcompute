@@ -32,9 +32,13 @@ class ConnectionRegistry:
         if previous is not None and previous.connection_id != connection.connection_id:
             await close_websocket(previous.websocket, code=4001, reason="superseded")
 
-    async def invalidate_node(self, node_id: str, reason: str) -> ActiveConnection | None:
+    def pop_node(self, node_id: str) -> ActiveConnection | None:
+        """Synchronously detach the node's current connection without awaiting close."""
         with self._lock:
-            connection = self._current_by_node.pop(node_id, None)
+            return self._current_by_node.pop(node_id, None)
+
+    async def invalidate_node(self, node_id: str, reason: str) -> ActiveConnection | None:
+        connection = self.pop_node(node_id)
         if connection is not None:
             await close_websocket(connection.websocket, reason=reason)
         return connection

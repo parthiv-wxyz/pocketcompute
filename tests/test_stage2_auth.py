@@ -32,7 +32,7 @@ def request(
 ) -> httpx.Response:
     async def run() -> httpx.Response:
         transport = httpx.ASGITransport(app=app, client=client)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as http_client:
             return await http_client.request(method, path, **kwargs)
 
     return asyncio.run(run())
@@ -99,12 +99,15 @@ def pair_request(app, node_id: str = "android-stage2-1", *, with_capability: boo
 
 
 def confirm_pairing(app, pairing: dict, *, approve: bool = True) -> httpx.Response:
+    body = {"request_id": pairing["request_id"], "node_id": pairing["node_id"], "approve": approve}
+    if approve and "verification_code" in pairing:
+        body["verification_code"] = pairing["verification_code"]
     return request(
         app,
         "POST",
         "/api/v1/pair/confirm",
         headers=admin_headers(),
-        json={"request_id": pairing["request_id"], "node_id": pairing["node_id"], "approve": approve},
+        json=body,
     )
 
 
@@ -655,21 +658,25 @@ def test_handshake_lists_all_stage2_endpoints(app):
     resp = request(app, "GET", "/api/v1/handshake")
     assert resp.status_code == 200
     endpoints = set(resp.json()["supported_endpoints"])
-    expected = {
+    expected_worker = {
+        "POST /api/v1/auth/challenge",
         "POST /api/v1/pair/request",
         "POST /api/v1/pair/status",
-        "GET /api/v1/pair/requests",
-        "POST /api/v1/pair/confirm",
         "POST /api/v1/pair/claim",
         "GET /api/v1/sessions/me",
         "POST /api/v1/sessions/renew",
-        "GET /api/v1/nodes",
         "PUT /api/v1/nodes/{node_id}/profile",
         "POST /api/v1/nodes/{node_id}/heartbeat",
+    }
+    assert expected_worker.issubset(endpoints)
+    admin_only = {
+        "GET /api/v1/pair/requests",
+        "POST /api/v1/pair/confirm",
+        "GET /api/v1/nodes",
         "POST /api/v1/nodes/{node_id}/sessions/revoke",
         "DELETE /api/v1/nodes/{node_id}",
     }
-    assert expected.issubset(endpoints)
+    assert admin_only.isdisjoint(endpoints)
 
 
 def test_create_pairing_request_atomic_expires_stale_and_enforces_limits(tmp_path: Path):
@@ -825,7 +832,7 @@ def test_cancel_orphaned_approved_pairing_and_admin_ui_cancel_button(app):
     assert admin_html.status_code == 200
     assert "Awaiting worker claim" in admin_html.text
     assert '"Cancel"' in admin_html.text
-    assert "confirmPairing(req.request_id, req.node_id, false)" in admin_html.text
+    assert "confirmPairing(req.request_id, req.node_id, false, null)" in admin_html.text
 
 
 def test_list_pair_requests_skips_corrupt_node_payload(app):

@@ -33,10 +33,21 @@ def app(tmp_path: Path):
     return create_app(tmp_path / "test.sqlite3", admin_token=ADMIN)
 
 
+def loopback_client(app) -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+
+
+def ws_headers(token: str | None = None) -> dict[str, str]:
+    headers = {"Host": "127.0.0.1:8000"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def request(app, method: str, path: str, **kwargs) -> httpx.Response:
     async def run() -> httpx.Response:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
             return await client.request(method, path, **kwargs)
 
     return asyncio.run(run())
@@ -62,7 +73,10 @@ def pair_request(app, node_id: str = "android-1", protocol_version: str = "1.0.0
 
 
 def approve(app, pairing: dict, approve_value: bool = True) -> httpx.Response:
-    return request(app, "POST", "/api/v1/pair/confirm", headers={"X-Coordinator-Token": ADMIN}, json={"request_id": pairing["request_id"], "node_id": pairing["node_id"], "approve": approve_value})
+    body = {"request_id": pairing["request_id"], "node_id": pairing["node_id"], "approve": approve_value}
+    if approve_value:
+        body["verification_code"] = pairing["verification_code"]
+    return request(app, "POST", "/api/v1/pair/confirm", headers={"X-Coordinator-Token": ADMIN}, json=body)
 
 
 def pair(app, node_id: str = "android-1") -> tuple[str, str, dict]:
@@ -263,8 +277,8 @@ def test_database_wal_connection_cleanup_and_concurrent_operations(tmp_path: Pat
 
 def test_websocket_auth_typed_heartbeat_and_disconnect(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             ready = websocket.receive_json()
             assert ready["type"] == "connection.ready"
             websocket.send_json(heartbeat_payload("busy"))
@@ -276,12 +290,12 @@ def test_websocket_auth_typed_heartbeat_and_disconnect(app):
 
 def test_websocket_rejects_missing_and_mismatched_auth(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
+    with loopback_client(app) as client:
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect("/api/v1/ws/worker/other-node", headers={"Authorization": f"Bearer {token}"}):
+            with client.websocket_connect("/api/v1/ws/worker/other-node", headers=ws_headers(token)):
                 pass
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect("/api/v1/ws/worker/android-1"):
+            with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers()):
                 pass
 
 
@@ -336,8 +350,8 @@ def test_authentication_cleanup_is_throttled_but_expiry_is_immediate(app):
 
 def test_websocket_typed_error_and_reconnect_race_does_not_mark_new_connection_offline(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             websocket.receive_json()
             websocket.send_text("not-json")
             assert websocket.receive_json()["type"] == "error"
@@ -351,15 +365,16 @@ def test_websocket_typed_error_and_reconnect_race_does_not_mark_new_connection_o
 @pytest.mark.parametrize("status", ["busy", "available", "paused"])
 def test_websocket_disconnect_after_heartbeat_marks_node_offline_and_emits_event(app, status: str):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             ready = websocket.receive_json()
             connection_id = ready["payload"]["connection_id"]
             websocket.send_json(heartbeat_payload(status))
             assert websocket.receive_json()["type"] == "heartbeat.ack"
             assert app.state.database.get_node("android-1")["status"] == status
             assert app.state.connections.has_current("android-1") is True
-    assert app.state.database.get_node("android-1")["status"] == "offline"
+    expected_after = "paused" if status == "paused" else "offline"
+    assert app.state.database.get_node("android-1")["status"] == expected_after
     assert app.state.connections.has_current("android-1") is False
     events = [
         ev for ev in app.state.events.recent_events(limit=50)
@@ -372,8 +387,8 @@ def test_websocket_disconnect_after_heartbeat_marks_node_offline_and_emits_event
 
 def test_websocket_disconnect_cleanup_is_idempotent_and_reconnect_restores_online(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws1:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as ws1:
             ready1 = ws1.receive_json()
             conn1_id = ready1["payload"]["connection_id"]
             ws1.send_json(heartbeat_payload("busy"))
@@ -390,7 +405,7 @@ def test_websocket_disconnect_cleanup_is_idempotent_and_reconnect_restores_onlin
         assert len(disconnect_events) == 1
 
         # Reconnect after disconnect restores online state and registry tracking.
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws2:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as ws2:
             ready2 = ws2.receive_json()
             assert ready2["payload"]["connection_id"] != conn1_id
             assert app.state.database.get_node("android-1")["status"] == "available"
@@ -405,9 +420,9 @@ def test_websocket_disconnect_cleanup_is_idempotent_and_reconnect_restores_onlin
 def test_websocket_disconnect_persists_offline_under_immediate_task_cancellation(app):
     """Repeated rapid context-manager exits (which trigger cancel immediately) never stay busy."""
     token, _, _ = pair(app)
-    with TestClient(app) as client:
+    with loopback_client(app) as client:
         for _ in range(15):
-            with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws:
+            with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as ws:
                 ws.receive_json()
                 ws.send_text("not-json")
                 assert ws.receive_json()["type"] == "error"
@@ -455,10 +470,10 @@ def test_application_websocket_reconnect_does_not_allow_old_disconnect_to_mark_n
     config = CoordinatorConfig(database_path=tmp_path / "ws-race.sqlite3", admin_token=ADMIN, websocket_idle_timeout_seconds=5)
     reconnect_app = create_app(config=config)
     token, _, _ = pair(reconnect_app)
-    with TestClient(reconnect_app) as first_client, TestClient(reconnect_app) as second_client:
-        with first_client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as first:
+    with loopback_client(reconnect_app) as first_client, loopback_client(reconnect_app) as second_client:
+        with first_client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as first:
             first.receive_json()
-            with second_client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as second:
+            with second_client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as second:
                 second.receive_json()
                 with pytest.raises(WebSocketDisconnect):
                     first.receive_json()
@@ -475,10 +490,10 @@ def test_old_connection_timeout_cannot_mark_replacement_offline(tmp_path: Path, 
     config = CoordinatorConfig(database_path=tmp_path / "ws-timeout-race.sqlite3", admin_token=ADMIN, websocket_idle_timeout_seconds=1, session_ttl_seconds=30)
     timeout_app = create_app(config=config)
     token, _, _ = pair(timeout_app)
-    with TestClient(timeout_app) as first_client, TestClient(timeout_app) as second_client:
-        with first_client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as first:
+    with loopback_client(timeout_app) as first_client, loopback_client(timeout_app) as second_client:
+        with first_client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as first:
             first.receive_json()
-            with second_client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as second:
+            with second_client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as second:
                 second.receive_json()
                 time.sleep(0.7)
                 second.send_json(heartbeat_payload("available"))
@@ -493,8 +508,8 @@ def test_session_expiry_close_is_distinct_from_idle_timeout(tmp_path: Path):
     config = CoordinatorConfig(database_path=tmp_path / "ws-expiry.sqlite3", admin_token=ADMIN, websocket_idle_timeout_seconds=5, session_ttl_seconds=1)
     expiry_app = create_app(config=config)
     token, _, _ = pair(expiry_app)
-    with TestClient(expiry_app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(expiry_app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             websocket.receive_json()
             time.sleep(1.2)
             with pytest.raises(WebSocketDisconnect) as expired:
@@ -505,8 +520,8 @@ def test_session_expiry_close_is_distinct_from_idle_timeout(tmp_path: Path):
     idle_config = CoordinatorConfig(database_path=tmp_path / "ws-idle.sqlite3", admin_token=ADMIN, websocket_idle_timeout_seconds=1, session_ttl_seconds=30)
     idle_app = create_app(config=idle_config)
     idle_token, _, _ = pair(idle_app)
-    with TestClient(idle_app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {idle_token}"}) as websocket:
+    with loopback_client(idle_app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(idle_token)) as websocket:
             websocket.receive_json()
             with pytest.raises(WebSocketDisconnect) as idle:
                 websocket.receive_json()
@@ -516,8 +531,8 @@ def test_session_expiry_close_is_distinct_from_idle_timeout(tmp_path: Path):
 
 def test_websocket_protocol_mismatch_returns_4406(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             websocket.receive_json()
             websocket.send_json(heartbeat_payload(protocol_version="2.0.0"))
             with pytest.raises(WebSocketDisconnect) as mismatch:
@@ -535,8 +550,8 @@ def test_revocation_during_websocket_establishment_is_rejected(app, monkeypatch:
         app.state.database.revoke_sessions("android-1", utc_now())
 
     monkeypatch.setattr(app.state.connections, "register", revoke_before_revalidation)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             with pytest.raises(WebSocketDisconnect) as revoked:
                 websocket.receive_json()
         assert revoked.value.code == 4401
@@ -579,8 +594,8 @@ def test_connection_registry_reconnect_race_is_stale_disconnect_safe():
 
 def test_revocation_and_unpair_close_active_websocket(app):
     token, _, _ = pair(app)
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             websocket.receive_json()
             revoked = client.post("/api/v1/nodes/android-1/sessions/revoke", headers={"X-Coordinator-Token": ADMIN})
             assert revoked.status_code == 200
@@ -588,8 +603,8 @@ def test_revocation_and_unpair_close_active_websocket(app):
                 websocket.receive_json()
 
     token, _, _ = pair(app, "android-1")
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+    with loopback_client(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers=ws_headers(token)) as websocket:
             websocket.receive_json()
             unpaired = client.delete("/api/v1/nodes/android-1", headers={"X-Coordinator-Token": ADMIN})
             assert unpaired.status_code == 200
@@ -603,10 +618,13 @@ def test_startup_configuration_requires_admin_token_and_supports_host_port(tmp_p
     monkeypatch.delenv("POCKETCOMPUTE_ADMIN_TOKEN_FILE", raising=False)
     with pytest.raises(ValueError, match="POCKETCOMPUTE_ADMIN_TOKEN"):
         CoordinatorConfig.from_environment(tmp_path / "missing.sqlite3")
-    config = CoordinatorConfig(database_path=tmp_path / "configured.sqlite3", admin_token=ADMIN, host="192.168.1.4", port=8123)
+    with pytest.raises(ValueError, match="loopback"):
+        CoordinatorConfig(database_path=tmp_path / "nonloopback.sqlite3", admin_token=ADMIN, host="192.168.1.4", port=8123)
+    config = CoordinatorConfig(database_path=tmp_path / "configured.sqlite3", admin_token=ADMIN, host="127.0.0.1", port=8123, admin_port=8124)
     configured = create_app(config=config)
-    assert configured.state.config.host == "192.168.1.4"
+    assert configured.state.config.host == "127.0.0.1"
     assert configured.state.config.port == 8123
+    assert configured.state.config.admin_port == 8124
 
 
 def test_token_file_configuration_prefers_direct_token_and_rejects_invalid_network_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

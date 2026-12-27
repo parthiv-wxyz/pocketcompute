@@ -32,7 +32,7 @@ from services.coordinator.config import CoordinatorConfig
 def request(app, method: str, path: str, *, client: tuple[str, int] = ("127.0.0.1", 12345), **kwargs) -> httpx.Response:
     async def run() -> httpx.Response:
         transport = httpx.ASGITransport(app=app, client=client)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as http_client:
             return await http_client.request(method, path, **kwargs)
 
     return asyncio.run(run())
@@ -552,7 +552,7 @@ def test_coordinator_lifespan_starts_and_stops_usb_monitor_cleanly(tmp_path: Pat
     monitor = UsbDeviceMonitor(manager, UsbMonitorConfig(poll_interval_seconds=0.05, initial_backoff_seconds=0.02, max_backoff_seconds=0.1))
     app = create_app(tmp_path / "lifespan.sqlite3", admin_token="test-coordinator-token", usb_monitor=monitor)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as client:
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and manager.state is not UsbTransportState.FORWARDED:
             time.sleep(0.01)
@@ -652,7 +652,6 @@ def test_coordinator_lifespan_auto_discovers_adb_and_starts_stops_monitor(tmp_pa
         assert kwargs["shell"] is False
         return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr("services.coordinator.adb.subprocess.run", fake_adb_run)
     config = CoordinatorConfig(
         database_path=tmp_path / "auto.sqlite3",
         admin_token="test-coordinator-token",
@@ -661,8 +660,9 @@ def test_coordinator_lifespan_auto_discovers_adb_and_starts_stops_monitor(tmp_pa
         usb_auto_monitor=True,
     )
     app = create_app(config=config, adb_config_resolver=fake_resolver)
+    monkeypatch.setattr("services.coordinator.adb.subprocess.run", fake_adb_run)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8123", client=("127.0.0.1", 50000)) as client:
         assert client.get("/health").status_code == 200
         assert app.state.adb_discovery is not None
         assert app.state.adb_discovery.source == "ANDROID_HOME"
@@ -684,7 +684,7 @@ def test_coordinator_lifespan_handles_missing_adb_gracefully_and_rejects_bad_exp
         usb_auto_monitor=True,
     )
     app = create_app(config=config, adb_config_resolver=missing_resolver)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as client:
         assert client.get("/health").status_code == 200
         assert app.state.adb_discovery is None
         assert app.state.usb_monitor is None
@@ -694,5 +694,5 @@ def test_coordinator_lifespan_handles_missing_adb_gracefully_and_rejects_bad_exp
 
     bad_app = create_app(config=config, adb_config_resolver=invalid_explicit_resolver)
     with pytest.raises(AdbConfigurationError, match="POCKETCOMPUTE_ADB_PATH"):
-        with TestClient(bad_app):
+        with TestClient(bad_app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)):
             pass

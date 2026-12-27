@@ -2,18 +2,51 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
 logger = logging.getLogger(__name__)
 
+SCHEMA_VERSION = 2
 ACTIVE_PAIRING_STATUSES: tuple[str, ...] = ("pending", "approved")
+TERMINAL_PAIRING_STATUSES: tuple[str, ...] = ("expired", "rejected", "claimed")
+AVAILABILITY_STATES: tuple[str, ...] = ("pending", "active", "paused")
+EXECUTION_LOADS: tuple[str, ...] = ("idle", "busy", "unknown")
+DEFAULT_RENEWAL_GRACE_SECONDS = 60.0
+DEFAULT_RENEWAL_MAX_RETRIES = 3
+
+RenewalOutcome = Literal[
+    "renewed",
+    "retried",
+    "expired",
+    "revoked",
+    "grace_expired",
+    "retry_limit_exceeded",
+    "idempotency_mismatch",
+]
+
+
+@dataclass(frozen=True)
+class RenewalResult:
+    outcome: RenewalOutcome
+    session_id: str | None = None
+    grace_until: datetime | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.outcome in ("renewed", "retried")
+
+    @property
+    def is_retry(self) -> bool:
+        return self.outcome == "retried"
 
 
 def utc_now() -> datetime:
@@ -30,19 +63,29 @@ def decode_time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value)
 
 
-def _is_expired_timestamp(raw_value: str | None, now: datetime) -> bool:
+def _to_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _parse_utc_timestamp(raw_value: str | None) -> datetime | None:
     if raw_value is None:
-        return True
+        return None
     try:
-        expires_at = decode_time(raw_value)
+        parsed = decode_time(raw_value)
     except ValueError:
-        return True
+        return None
+    if parsed is None:
+        return None
+    return _to_utc(parsed)
+
+
+def _is_expired_timestamp(raw_value: str | None, now: datetime) -> bool:
+    expires_at = _parse_utc_timestamp(raw_value)
     if expires_at is None:
         return True
-    if expires_at.tzinfo is None or expires_at.utcoffset() is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    now_utc = now.astimezone(timezone.utc) if (now.tzinfo is not None and now.utcoffset() is not None) else now.replace(tzinfo=timezone.utc)
-    return expires_at <= now_utc
+    return expires_at <= _to_utc(now)
 
 
 class Database:
@@ -51,15 +94,25 @@ class Database:
         self._lock = threading.RLock()
         self.initialize()
 
+    def _open_connection(
+        self,
+        *,
+        isolation_level: str | None = "",
+        foreign_keys: bool = True,
+    ) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=10, isolation_level=isolation_level)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute(f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}")
+        return connection
+
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            connection = sqlite3.connect(self.path, timeout=10)
-            connection.row_factory = sqlite3.Row
+            connection = self._open_connection(isolation_level="", foreign_keys=True)
             try:
-                connection.execute("PRAGMA foreign_keys = ON")
-                connection.execute("PRAGMA busy_timeout = 10000")
                 yield connection
                 connection.commit()
             except BaseException:
@@ -69,15 +122,11 @@ class Database:
                 connection.close()
 
     @contextmanager
-    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+    def immediate_transaction(self, *, foreign_keys: bool = True) -> Iterator[sqlite3.Connection]:
         """Open an explicit BEGIN IMMEDIATE transaction for atomic check-and-write."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-            connection.row_factory = sqlite3.Row
+            connection = self._open_connection(isolation_level=None, foreign_keys=foreign_keys)
             try:
-                connection.execute("PRAGMA foreign_keys = ON")
-                connection.execute("PRAGMA busy_timeout = 10000")
                 connection.execute("BEGIN IMMEDIATE")
                 yield connection
                 if connection.in_transaction:
@@ -87,13 +136,50 @@ class Database:
                     connection.execute("ROLLBACK")
                 raise
             finally:
-                connection.close()
+                if not foreign_keys:
+                    try:
+                        connection.execute("PRAGMA foreign_keys = ON")
+                    finally:
+                        connection.close()
+                else:
+                    connection.close()
+
+    def get_schema_version(self) -> int:
+        with self.connection() as connection:
+            return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def initialize(self) -> None:
-        with self.connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute("PRAGMA synchronous = NORMAL")
-            connection.executescript(
+        with self._lock:
+            connection = self._open_connection(isolation_level=None, foreign_keys=True)
+            try:
+                mode_row = connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                mode = str(mode_row[0]).lower() if mode_row is not None else "unknown"
+                if mode != "wal":
+                    logger.warning("SQLite journal_mode is %s (expected wal) for %s", mode, self.path)
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                connection.close()
+
+            if version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Unsupported database schema version {version} (maximum supported: {SCHEMA_VERSION})"
+                )
+            if version < 1:
+                self._migrate_v0_to_v1()
+            if version < 2:
+                self._migrate_v1_to_v2()
+
+    def _migrate_v0_to_v1(self) -> None:
+        """Create/upgrade base schema to version 1 atomically without executescript()."""
+        rebuilt_legacy = False
+        needs_fk_removal = False
+        needs_claimed_status = False
+        preserved_rows = 0
+        with self.immediate_transaction(foreign_keys=False) as connection:
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current_version >= 1:
+                return
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nodes (
                     node_id TEXT PRIMARY KEY,
@@ -104,7 +190,11 @@ class Database:
                     status TEXT NOT NULL CHECK (status IN ('pending', 'available', 'busy', 'paused', 'offline')),
                     created_at TEXT NOT NULL,
                     last_seen_at TEXT
-                );
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS pairing_requests (
                     request_id TEXT PRIMARY KEY,
                     node_id TEXT NOT NULL,
@@ -114,7 +204,11 @@ class Database:
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     capability_json TEXT
-                );
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     node_id TEXT NOT NULL,
@@ -124,103 +218,151 @@ class Database:
                     revoked_at TEXT,
                     revoked_reason TEXT,
                     FOREIGN KEY (node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
-                );
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS capability_profiles (
                     node_id TEXT PRIMARY KEY,
                     profile_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_pairing_requests_node ON pairing_requests(node_id);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_pairing_per_node
-                    ON pairing_requests(node_id) WHERE status IN ('pending', 'approved');
-                CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
+                )
                 """
             )
             self._ensure_column(connection, "pairing_requests", "capability_json", "TEXT")
             self._ensure_column(connection, "sessions", "revoked_reason", "TEXT")
-        self._migrate_pairing_requests_if_needed()
 
-    def _migrate_pairing_requests_if_needed(self) -> None:
-        """Rebuild legacy pairing_requests tables that have a node FK or lack 'claimed'."""
-        with self._lock:
-            connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-            connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("PRAGMA busy_timeout = 10000")
-                row = connection.execute(
-                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pairing_requests'"
-                ).fetchone()
-                table_sql = row["sql"] if row is not None and row["sql"] is not None else ""
-                fk_rows = connection.execute("PRAGMA foreign_key_list(pairing_requests)").fetchall()
-                needs_fk_removal = bool(fk_rows) or "FOREIGN KEY" in table_sql.upper()
-                needs_claimed_status = "'claimed'" not in table_sql.lower()
-                if not needs_fk_removal and not needs_claimed_status:
-                    return
+            row = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pairing_requests'"
+            ).fetchone()
+            table_sql = row["sql"] if row is not None and row["sql"] is not None else ""
+            fk_rows = connection.execute("PRAGMA foreign_key_list(pairing_requests)").fetchall()
+            needs_fk_removal = bool(fk_rows) or "FOREIGN KEY" in table_sql.upper()
+            needs_claimed_status = "'claimed'" not in table_sql.lower()
+            if needs_fk_removal or needs_claimed_status:
+                preserved_rows = self._rebuild_pairing_requests_in_tx(connection)
+                rebuilt_legacy = True
 
-                connection.execute("PRAGMA foreign_keys = OFF")
-                connection.execute("BEGIN IMMEDIATE")
-                columns = {r["name"] for r in connection.execute("PRAGMA table_info(pairing_requests)")}
-                capability_expr = "capability_json" if "capability_json" in columns else "NULL"
-                expected_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests").fetchone()[0])
-                connection.execute("DROP TABLE IF EXISTS pairing_requests_new")
-                connection.execute(
-                    """CREATE TABLE pairing_requests_new (
-                        request_id TEXT PRIMARY KEY,
-                        node_id TEXT NOT NULL,
-                        node_payload TEXT NOT NULL,
-                        token_hash TEXT NOT NULL UNIQUE,
-                        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'claimed')),
-                        created_at TEXT NOT NULL,
-                        expires_at TEXT NOT NULL,
-                        capability_json TEXT
-                    )"""
-                )
-                connection.execute(
-                    f"""INSERT INTO pairing_requests_new
-                    (request_id, node_id, node_payload, token_hash, status, created_at, expires_at, capability_json)
-                    SELECT request_id, node_id, node_payload, token_hash, status, created_at, expires_at, {capability_expr}
-                    FROM pairing_requests"""
-                )
-                migrated_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests_new").fetchone()[0])
-                if migrated_count != expected_count:
-                    raise RuntimeError(
-                        f"pairing_requests migration row-count mismatch: expected {expected_count}, got {migrated_count}"
-                    )
-                connection.execute("DROP TABLE pairing_requests")
-                connection.execute("ALTER TABLE pairing_requests_new RENAME TO pairing_requests")
-                connection.execute("CREATE INDEX IF NOT EXISTS idx_pairing_requests_node ON pairing_requests(node_id)")
-                connection.execute(
-                    """CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_pairing_per_node
-                    ON pairing_requests(node_id) WHERE status IN ('pending', 'approved')"""
-                )
-                connection.execute("COMMIT")
-            except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise
-            finally:
-                try:
-                    connection.execute("PRAGMA foreign_keys = ON")
-                finally:
-                    connection.close()
-        logger.info(
-            "Migrated legacy pairing_requests table schema (removed_fk=%s, added_claimed=%s, preserved_rows=%d)",
-            needs_fk_removal,
-            needs_claimed_status,
-            expected_count,
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pairing_requests_node ON pairing_requests(node_id)"
+            )
+            connection.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_pairing_per_node
+                ON pairing_requests(node_id) WHERE status IN ('pending', 'approved')"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id)"
+            )
+            connection.execute("PRAGMA user_version = 1")
+
+        if rebuilt_legacy:
+            logger.info(
+                "Migrated legacy pairing_requests table schema (removed_fk=%s, added_claimed=%s, preserved_rows=%d)",
+                needs_fk_removal,
+                needs_claimed_status,
+                preserved_rows,
+            )
+
+    @staticmethod
+    def _rebuild_pairing_requests_in_tx(connection: sqlite3.Connection) -> int:
+        columns = {r["name"] for r in connection.execute("PRAGMA table_info(pairing_requests)")}
+        capability_expr = "capability_json" if "capability_json" in columns else "NULL"
+        expected_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests").fetchone()[0])
+        connection.execute("DROP TABLE IF EXISTS pairing_requests_new")
+        connection.execute(
+            """CREATE TABLE pairing_requests_new (
+                request_id TEXT PRIMARY KEY,
+                node_id TEXT NOT NULL,
+                node_payload TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'claimed')),
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                capability_json TEXT
+            )"""
         )
+        connection.execute(
+            f"""INSERT INTO pairing_requests_new
+            (request_id, node_id, node_payload, token_hash, status, created_at, expires_at, capability_json)
+            SELECT request_id, node_id, node_payload, token_hash, status, created_at, expires_at, {capability_expr}
+            FROM pairing_requests"""
+        )
+        migrated_count = int(connection.execute("SELECT COUNT(*) FROM pairing_requests_new").fetchone()[0])
+        if migrated_count != expected_count:
+            raise RuntimeError(
+                f"pairing_requests migration row-count mismatch: expected {expected_count}, got {migrated_count}"
+            )
+        connection.execute("DROP TABLE pairing_requests")
+        connection.execute("ALTER TABLE pairing_requests_new RENAME TO pairing_requests")
+        return expected_count
+
+    def _migrate_v1_to_v2(self) -> None:
+        """Add renewal-grace tracking columns on sessions and state separation columns on nodes."""
+        with self.immediate_transaction() as connection:
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current_version >= 2:
+                return
+
+            self._ensure_column(connection, "sessions", "replaced_by_session_id", "TEXT")
+            self._ensure_column(connection, "sessions", "replaces_session_id", "TEXT")
+            self._ensure_column(connection, "sessions", "renewal_grace_until", "TEXT")
+            self._ensure_column(connection, "sessions", "renewal_key_hash", "TEXT")
+            self._ensure_column(
+                connection, "sessions", "renewal_retry_count", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._ensure_column(connection, "sessions", "confirmed_at", "TEXT")
+
+            added_availability = self._ensure_column(
+                connection,
+                "nodes",
+                "availability_state",
+                "TEXT NOT NULL DEFAULT 'active' CHECK (availability_state IN ('pending', 'active', 'paused'))",
+            )
+            added_execution_load = self._ensure_column(
+                connection,
+                "nodes",
+                "execution_load",
+                "TEXT NOT NULL DEFAULT 'unknown' CHECK (execution_load IN ('idle', 'busy', 'unknown'))",
+            )
+            if added_availability:
+                connection.execute(
+                    """UPDATE nodes SET availability_state = CASE
+                        WHEN status = 'pending' THEN 'pending'
+                        WHEN status = 'paused' THEN 'paused'
+                        ELSE 'active'
+                    END"""
+                )
+            if added_execution_load:
+                connection.execute(
+                    """UPDATE nodes SET execution_load = CASE
+                        WHEN status = 'busy' THEN 'busy'
+                        WHEN status = 'pending' THEN 'unknown'
+                        ELSE 'idle'
+                    END"""
+                )
+
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_replaced_by ON sessions(replaced_by_session_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_replaces ON sessions(replaces_session_id)"
+            )
+            connection.execute("PRAGMA user_version = 2")
 
     @staticmethod
     def _ensure_column(
         connection: sqlite3.Connection,
         table: str,
         column: str,
-        column_type: str,
-    ) -> None:
+        column_definition: str,
+    ) -> bool:
         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
-        if column not in columns:
-            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        if column in columns:
+            return False
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_definition}")
+        return True
 
     def create_pairing_request(
         self,
@@ -357,6 +499,31 @@ class Database:
         with self.immediate_transaction() as connection:
             return self._expire_stale_pairings_in_tx(connection, now)
 
+    def prune_terminal_pairings(self, before: datetime) -> int:
+        """Delete expired/rejected/claimed pairing requests whose expiry (or creation) is <= before."""
+        cutoff = _to_utc(before)
+        placeholders = ", ".join("?" for _ in TERMINAL_PAIRING_STATUSES)
+        with self.immediate_transaction() as connection:
+            rows = connection.execute(
+                f"SELECT request_id, expires_at, created_at FROM pairing_requests "
+                f"WHERE status IN ({placeholders})",
+                TERMINAL_PAIRING_STATUSES,
+            ).fetchall()
+            to_delete: list[str] = []
+            for row in rows:
+                ts = _parse_utc_timestamp(row["expires_at"]) or _parse_utc_timestamp(row["created_at"])
+                if ts is not None and ts <= cutoff:
+                    to_delete.append(row["request_id"])
+            if not to_delete:
+                return 0
+            id_placeholders = ", ".join("?" for _ in to_delete)
+            cursor = connection.execute(
+                f"DELETE FROM pairing_requests WHERE status IN ({placeholders}) "
+                f"AND request_id IN ({id_placeholders})",
+                (*TERMINAL_PAIRING_STATUSES, *to_delete),
+            )
+            return cursor.rowcount
+
     def get_active_pairing_for_node(
         self, node_id: str, now: datetime | None = None
     ) -> sqlite3.Row | None:
@@ -416,8 +583,8 @@ class Database:
         node: dict[str, Any],
         created_at: datetime,
     ) -> bool:
-        """Atomically register/update a node and approve its claim request."""
-        with self.connection() as connection:
+        """Atomically register/update a node, revoke old sessions/grace links, and approve."""
+        with self.immediate_transaction() as connection:
             current = connection.execute(
                 "SELECT status, capability_json FROM pairing_requests WHERE request_id = ?",
                 (request_id,),
@@ -427,14 +594,16 @@ class Database:
             encoded_time = encode_time(created_at)
             connection.execute(
                 """INSERT INTO nodes
-                (node_id, display_name, role, agent_version, protocol_version, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                (node_id, display_name, role, agent_version, protocol_version, status, availability_state, execution_load, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', 'pending', 'unknown', ?)
                 ON CONFLICT(node_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     role = excluded.role,
                     agent_version = excluded.agent_version,
                     protocol_version = excluded.protocol_version,
-                    status = 'pending'""",
+                    status = 'pending',
+                    availability_state = 'pending',
+                    execution_load = 'unknown'""",
                 (
                     node["node_id"],
                     node["display_name"],
@@ -464,9 +633,13 @@ class Database:
                         ),
                     )
             connection.execute(
-                """UPDATE sessions SET revoked_at = ?, revoked_reason = 'repaired'
+                """UPDATE sessions SET revoked_at = ?, revoked_reason = 'repaired', renewal_grace_until = NULL
                 WHERE node_id = ? AND revoked_at IS NULL""",
                 (encoded_time, node["node_id"]),
+            )
+            connection.execute(
+                "UPDATE sessions SET renewal_grace_until = NULL WHERE node_id = ? AND renewal_grace_until IS NOT NULL",
+                (node["node_id"],),
             )
             connection.execute(
                 "UPDATE pairing_requests SET status = 'approved' WHERE request_id = ?",
@@ -485,12 +658,22 @@ class Database:
         session_expires_at: datetime,
     ) -> bool:
         """Atomically consume the one-time claim and create the node session."""
-        with self.connection() as connection:
+        with self.immediate_transaction() as connection:
+            row = connection.execute(
+                """SELECT status, expires_at FROM pairing_requests
+                WHERE request_id = ? AND node_id = ? AND token_hash = ?""",
+                (request_id, node_id, claim_hash),
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "approved"
+                or _is_expired_timestamp(row["expires_at"], now)
+            ):
+                return False
             updated = connection.execute(
                 """UPDATE pairing_requests SET status = 'claimed'
-                WHERE request_id = ? AND node_id = ? AND token_hash = ?
-                AND status = 'approved' AND expires_at > ?""",
-                (request_id, node_id, claim_hash, encode_time(now)),
+                WHERE request_id = ? AND node_id = ? AND token_hash = ? AND status = 'approved'""",
+                (request_id, node_id, claim_hash),
             )
             if updated.rowcount != 1:
                 return False
@@ -500,15 +683,20 @@ class Database:
                 VALUES (?, ?, ?, ?, ?)""",
                 (session_id, node_id, session_token_hash, encode_time(now), encode_time(session_expires_at)),
             )
-            connection.execute("UPDATE nodes SET status = 'available' WHERE node_id = ?", (node_id,))
+            connection.execute(
+                """UPDATE nodes
+                SET status = 'available', availability_state = 'active', execution_load = 'idle'
+                WHERE node_id = ?""",
+                (node_id,),
+            )
             return True
 
     def create_node(self, node: dict[str, Any], created_at: datetime) -> None:
         with self.connection() as connection:
             connection.execute(
                 """INSERT INTO nodes
-                (node_id, display_name, role, agent_version, protocol_version, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'available', ?)""",
+                (node_id, display_name, role, agent_version, protocol_version, status, availability_state, execution_load, created_at)
+                VALUES (?, ?, ?, ?, ?, 'available', 'active', 'idle', ?)""",
                 (
                     node["node_id"],
                     node["display_name"],
@@ -549,11 +737,111 @@ class Database:
                 "SELECT * FROM capability_profiles WHERE node_id = ?", (node_id,)
             ).fetchone()
 
-    def update_heartbeat(self, node_id: str, status: str, seen_at: datetime) -> None:
-        with self.connection() as connection:
+    def recover_stale_node_states(self, now: datetime | None = None) -> int:
+        """Reset online/busy nodes to offline/idle on coordinator startup, preserving pending/paused."""
+        _ = now
+        with self.immediate_transaction() as connection:
+            cursor = connection.execute(
+                """UPDATE nodes
+                SET status = CASE WHEN status IN ('available', 'busy') THEN 'offline' ELSE status END,
+                    execution_load = CASE WHEN status IN ('pending') THEN execution_load ELSE 'idle' END
+                WHERE status IN ('available', 'busy')
+                   OR (status != 'pending' AND execution_load = 'busy')"""
+            )
+            return cursor.rowcount
+
+    def set_node_offline(self, node_id: str, seen_at: datetime | None = None) -> bool:
+        """Mark a node offline and idle while preserving pending/paused availability intent."""
+        with self.immediate_transaction() as connection:
+            row = connection.execute(
+                "SELECT status, availability_state FROM nodes WHERE node_id = ?",
+                (node_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            current_status = row["status"]
+            current_availability = row["availability_state"]
+            if current_status == "pending":
+                next_status = "pending"
+                next_load = "unknown"
+            elif current_status == "paused" or current_availability == "paused":
+                next_status = "paused"
+                next_load = "idle"
+            else:
+                next_status = "offline"
+                next_load = "idle"
+            if seen_at is not None:
+                connection.execute(
+                    "UPDATE nodes SET status = ?, execution_load = ?, last_seen_at = ? WHERE node_id = ?",
+                    (next_status, next_load, encode_time(seen_at), node_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE nodes SET status = ?, execution_load = ? WHERE node_id = ?",
+                    (next_status, next_load, node_id),
+                )
+            return True
+
+    def update_heartbeat(
+        self,
+        node_id: str,
+        status: str,
+        seen_at: datetime,
+        *,
+        execution_load: str | None = None,
+        availability_state: str | None = None,
+        preserve_busy: bool = False,
+    ) -> None:
+        if execution_load is not None and execution_load not in EXECUTION_LOADS:
+            raise ValueError(f"Unsupported execution_load: {execution_load}")
+        if availability_state is not None and availability_state not in AVAILABILITY_STATES:
+            raise ValueError(f"Unsupported availability_state: {availability_state}")
+        encoded_seen = encode_time(seen_at)
+        with self.immediate_transaction() as connection:
+            current = connection.execute(
+                "SELECT status, availability_state, execution_load FROM nodes WHERE node_id = ?",
+                (node_id,),
+            ).fetchone()
+            if current is None:
+                return
+            current_availability = current["availability_state"]
+            current_load = current["execution_load"]
+
+            next_availability = availability_state if availability_state is not None else current_availability
+            if availability_state is None and status == "paused":
+                next_availability = "paused"
+
+            if status == "offline":
+                next_load = execution_load if execution_load is not None else "idle"
+                if current_availability == "paused" and availability_state is None:
+                    next_status = "paused"
+                else:
+                    next_status = "offline"
+            elif next_availability == "paused":
+                next_status = "paused"
+                next_load = execution_load if execution_load is not None else "idle"
+            elif status == "busy":
+                next_status = "busy"
+                next_load = execution_load if execution_load is not None else "busy"
+            elif status == "available":
+                if preserve_busy and current_load == "busy" and execution_load is None:
+                    next_status = "busy"
+                    next_load = "busy"
+                else:
+                    next_load = execution_load if execution_load is not None else "idle"
+                    next_status = "busy" if next_load == "busy" else "available"
+            elif status == "paused":
+                next_status = "paused"
+                next_load = execution_load if execution_load is not None else "idle"
+            else:
+                next_status = status
+                next_load = execution_load if execution_load is not None else current_load
+
             connection.execute(
-                "UPDATE nodes SET status = ?, last_seen_at = ? WHERE node_id = ?",
-                (status, encode_time(seen_at), node_id),
+                """UPDATE nodes
+                SET status = ?, availability_state = ?, execution_load = ?, last_seen_at = ?
+                WHERE node_id = ?""",
+                (next_status, next_availability, next_load, encoded_seen, node_id),
             )
 
     def create_session(
@@ -578,35 +866,250 @@ class Database:
                 "SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)
             ).fetchone()
 
+    def confirm_session(self, session_id: str, now: datetime) -> bool:
+        """Mark a renewed session confirmed and immediately close its predecessor's grace window."""
+        with self.connection() as read_conn:
+            preview = read_conn.execute(
+                "SELECT replaces_session_id, confirmed_at FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if preview is None or preview["replaces_session_id"] is None or preview["confirmed_at"] is not None:
+                return False
+
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            row = connection.execute(
+                "SELECT replaces_session_id, confirmed_at FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None or row["replaces_session_id"] is None:
+                return False
+            changed = False
+            if row["confirmed_at"] is None:
+                updated = connection.execute(
+                    "UPDATE sessions SET confirmed_at = ? WHERE session_id = ? AND confirmed_at IS NULL",
+                    (now_encoded, session_id),
+                )
+                changed = updated.rowcount == 1
+            cleared = connection.execute(
+                """UPDATE sessions SET renewal_grace_until = NULL
+                WHERE session_id = ? AND renewal_grace_until IS NOT NULL""",
+                (row["replaces_session_id"],),
+            )
+            return changed or cleared.rowcount > 0
+
     def revoke_sessions(
         self, node_id: str, revoked_at: datetime, reason: str = "revoked"
     ) -> int:
-        with self.connection() as connection:
+        with self.immediate_transaction() as connection:
             cursor = connection.execute(
-                """UPDATE sessions SET revoked_at = ?, revoked_reason = ?
+                """UPDATE sessions SET revoked_at = ?, revoked_reason = ?, renewal_grace_until = NULL
                 WHERE node_id = ? AND revoked_at IS NULL""",
                 (encode_time(revoked_at), reason, node_id),
+            )
+            connection.execute(
+                "UPDATE sessions SET renewal_grace_until = NULL WHERE node_id = ? AND renewal_grace_until IS NOT NULL",
+                (node_id,),
             )
             return cursor.rowcount
 
     def revoke_expired_sessions(self, now: datetime) -> int:
-        with self.connection() as connection:
+        with self.immediate_transaction() as connection:
+            rows = connection.execute(
+                "SELECT session_id, expires_at FROM sessions WHERE revoked_at IS NULL"
+            ).fetchall()
+            expired_ids = [
+                row["session_id"]
+                for row in rows
+                if _is_expired_timestamp(row["expires_at"], now)
+            ]
+            if not expired_ids:
+                return 0
+            placeholders = ", ".join("?" for _ in expired_ids)
             cursor = connection.execute(
-                """UPDATE sessions SET revoked_at = expires_at, revoked_reason = 'expired'
-                WHERE revoked_at IS NULL AND expires_at <= ?""",
-                (encode_time(now),),
+                f"""UPDATE sessions
+                SET revoked_at = expires_at, revoked_reason = 'expired', renewal_grace_until = NULL
+                WHERE revoked_at IS NULL AND session_id IN ({placeholders})""",
+                expired_ids,
+            )
+            return cursor.rowcount
+
+    def prune_ended_sessions(self, before: datetime, *, now: datetime | None = None) -> int:
+        """Delete revoked/expired sessions older than `before`, preserving any active renewal grace row."""
+        cutoff = _to_utc(before)
+        effective_now = _to_utc(now if now is not None else utc_now())
+        grace_ref = max(cutoff, effective_now)
+        with self.immediate_transaction() as connection:
+            rows = connection.execute(
+                """SELECT session_id, revoked_at, renewal_grace_until
+                FROM sessions WHERE revoked_at IS NOT NULL"""
+            ).fetchall()
+            to_delete: list[str] = []
+            for row in rows:
+                grace_raw = row["renewal_grace_until"]
+                if grace_raw is not None and not _is_expired_timestamp(grace_raw, grace_ref):
+                    continue
+                revoked_dt = _parse_utc_timestamp(row["revoked_at"])
+                if revoked_dt is not None and revoked_dt <= cutoff:
+                    to_delete.append(row["session_id"])
+            if not to_delete:
+                return 0
+            placeholders = ", ".join("?" for _ in to_delete)
+            cursor = connection.execute(
+                f"DELETE FROM sessions WHERE revoked_at IS NOT NULL AND session_id IN ({placeholders})",
+                to_delete,
             )
             return cursor.rowcount
 
     def has_active_session(self, node_id: str, now: datetime) -> bool:
         with self.connection() as connection:
-            row = connection.execute(
-                """SELECT 1 FROM sessions
-                WHERE node_id = ? AND revoked_at IS NULL AND expires_at > ?
-                LIMIT 1""",
-                (node_id, encode_time(now)),
+            rows = connection.execute(
+                "SELECT expires_at FROM sessions WHERE node_id = ? AND revoked_at IS NULL",
+                (node_id,),
+            ).fetchall()
+            return any(not _is_expired_timestamp(row["expires_at"], now) for row in rows)
+
+    def renew_session_with_grace(
+        self,
+        old_session_id: str,
+        node_id: str,
+        new_session_id: str,
+        new_token_hash: str,
+        now: datetime,
+        new_expires_at: datetime,
+        *,
+        idempotency_key_hash: str | None = None,
+        grace_seconds: float = DEFAULT_RENEWAL_GRACE_SECONDS,
+        max_retries: int = DEFAULT_RENEWAL_MAX_RETRIES,
+    ) -> RenewalResult:
+        """Atomically rotate a session, supporting bounded idempotent lost-response retry."""
+        if grace_seconds < 0:
+            raise ValueError("grace_seconds must be non-negative")
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            old = connection.execute(
+                "SELECT * FROM sessions WHERE session_id = ? AND node_id = ?",
+                (old_session_id, node_id),
             ).fetchone()
-            return row is not None
+            if old is None:
+                return RenewalResult("revoked")
+            if _is_expired_timestamp(old["expires_at"], now):
+                return RenewalResult("expired")
+
+            if old["revoked_at"] is None:
+                if old["replaces_session_id"] is not None:
+                    connection.execute(
+                        "UPDATE sessions SET confirmed_at = ? WHERE session_id = ? AND confirmed_at IS NULL",
+                        (now_encoded, old_session_id),
+                    )
+                    connection.execute(
+                        """UPDATE sessions SET renewal_grace_until = NULL
+                        WHERE session_id = ? AND renewal_grace_until IS NOT NULL""",
+                        (old["replaces_session_id"],),
+                    )
+                grace_until_dt = _to_utc(now) + timedelta(seconds=grace_seconds) if grace_seconds > 0 else None
+                grace_until_encoded = encode_time(grace_until_dt) if grace_until_dt is not None else None
+                connection.execute(
+                    """UPDATE sessions
+                    SET revoked_at = ?,
+                        revoked_reason = 'renewed',
+                        replaced_by_session_id = ?,
+                        renewal_grace_until = ?,
+                        renewal_key_hash = ?,
+                        renewal_retry_count = 0
+                    WHERE session_id = ? AND node_id = ? AND revoked_at IS NULL""",
+                    (
+                        now_encoded,
+                        new_session_id,
+                        grace_until_encoded,
+                        idempotency_key_hash,
+                        old_session_id,
+                        node_id,
+                    ),
+                )
+                connection.execute(
+                    """INSERT INTO sessions
+                    (session_id, node_id, token_hash, created_at, expires_at, replaces_session_id)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        new_session_id,
+                        node_id,
+                        new_token_hash,
+                        now_encoded,
+                        encode_time(new_expires_at),
+                        old_session_id,
+                    ),
+                )
+                return RenewalResult(
+                    outcome="renewed",
+                    session_id=new_session_id,
+                    grace_until=grace_until_dt,
+                )
+
+            if old["revoked_reason"] != "renewed":
+                return RenewalResult("revoked")
+            replaced_by = old["replaced_by_session_id"]
+            grace_raw = old["renewal_grace_until"]
+            if not replaced_by or not grace_raw:
+                return RenewalResult("revoked")
+            if _is_expired_timestamp(grace_raw, now):
+                return RenewalResult("grace_expired")
+            stored_key_hash = old["renewal_key_hash"]
+            if (
+                not idempotency_key_hash
+                or not stored_key_hash
+                or not hmac.compare_digest(idempotency_key_hash, stored_key_hash)
+            ):
+                return RenewalResult("idempotency_mismatch")
+            retry_count = int(old["renewal_retry_count"] or 0)
+            if retry_count >= max_retries:
+                return RenewalResult("retry_limit_exceeded")
+
+            successor = connection.execute(
+                "SELECT * FROM sessions WHERE session_id = ? AND node_id = ?",
+                (replaced_by, node_id),
+            ).fetchone()
+            if (
+                successor is None
+                or successor["revoked_at"] is not None
+                or successor["confirmed_at"] is not None
+                or _is_expired_timestamp(successor["expires_at"], now)
+            ):
+                return RenewalResult("revoked")
+
+            connection.execute(
+                """UPDATE sessions
+                SET revoked_at = ?, revoked_reason = 'renewal_retry_superseded', renewal_grace_until = NULL
+                WHERE session_id = ? AND node_id = ? AND revoked_at IS NULL""",
+                (now_encoded, replaced_by, node_id),
+            )
+            connection.execute(
+                """INSERT INTO sessions
+                (session_id, node_id, token_hash, created_at, expires_at, replaces_session_id)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    new_session_id,
+                    node_id,
+                    new_token_hash,
+                    now_encoded,
+                    encode_time(new_expires_at),
+                    old_session_id,
+                ),
+            )
+            # Keep the original renewal_grace_until fixed so retries can never extend the grace window.
+            connection.execute(
+                """UPDATE sessions
+                SET replaced_by_session_id = ?, renewal_retry_count = ?
+                WHERE session_id = ? AND node_id = ?""",
+                (new_session_id, retry_count + 1, old_session_id, node_id),
+            )
+            return RenewalResult(
+                outcome="retried",
+                session_id=new_session_id,
+                grace_until=_parse_utc_timestamp(grace_raw),
+            )
 
     def renew_session(
         self,
@@ -616,30 +1119,34 @@ class Database:
         new_token_hash: str,
         now: datetime,
         new_expires_at: datetime,
+        *,
+        idempotency_key_hash: str | None = None,
+        grace_seconds: float = DEFAULT_RENEWAL_GRACE_SECONDS,
+        max_retries: int = DEFAULT_RENEWAL_MAX_RETRIES,
     ) -> bool:
-        """Atomically rotate an active, unexpired session into a new session."""
-        now_encoded = encode_time(now)
-        with self.connection() as connection:
-            cursor = connection.execute(
-                """UPDATE sessions SET revoked_at = ?, revoked_reason = 'renewed'
-                WHERE session_id = ? AND node_id = ? AND revoked_at IS NULL AND expires_at > ?""",
-                (now_encoded, old_session_id, node_id, now_encoded),
-            )
-            if cursor.rowcount != 1:
-                return False
-            connection.execute(
-                """INSERT INTO sessions
-                (session_id, node_id, token_hash, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)""",
-                (new_session_id, node_id, new_token_hash, now_encoded, encode_time(new_expires_at)),
-            )
-            return True
+        """Atomically rotate an active, unexpired session (or retry within grace window)."""
+        return self.renew_session_with_grace(
+            old_session_id,
+            node_id,
+            new_session_id,
+            new_token_hash,
+            now,
+            new_expires_at,
+            idempotency_key_hash=idempotency_key_hash,
+            grace_seconds=grace_seconds,
+            max_retries=max_retries,
+        ).succeeded
 
     def unpair_node(self, node_id: str) -> bool:
-        with self.connection() as connection:
+        with self.immediate_transaction() as connection:
             node = connection.execute("SELECT 1 FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
             if node is None:
                 return False
+            connection.execute(
+                """UPDATE sessions SET renewal_grace_until = NULL
+                WHERE node_id = ? AND renewal_grace_until IS NOT NULL""",
+                (node_id,),
+            )
             connection.execute(
                 """UPDATE pairing_requests SET status = 'rejected'
                 WHERE node_id = ? AND status IN ('pending', 'approved')""",

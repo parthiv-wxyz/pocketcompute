@@ -82,7 +82,12 @@ def _pair_and_claim(app, node_id: str) -> tuple[str, str]:
         "POST",
         "/api/v1/pair/confirm",
         headers=ADMIN_HEADERS,
-        json={"request_id": req_data["request_id"], "node_id": node_id, "approve": True},
+        json={
+            "request_id": req_data["request_id"],
+            "node_id": node_id,
+            "approve": True,
+            "verification_code": req_data["verification_code"],
+        },
     )
     assert confirm_resp.status_code == 200
     claim_resp = _req(
@@ -258,10 +263,10 @@ def test_full_lifecycle_emits_all_expected_events_without_secrets(tmp_path: Path
     )
     assert hb_resp.status_code == 200
 
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as tc:
         with tc.websocket_connect(
             "/api/v1/ws/worker/node-live",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers={"Authorization": f"Bearer {access_token}", "Host": "127.0.0.1:8000"},
         ) as ws:
             ready = ws.receive_json()
             assert ready["type"] == "connection.ready"
@@ -324,10 +329,10 @@ def test_websocket_push_is_isolated_per_worker_node(tmp_path: Path) -> None:
     token_a, _ = _pair_and_claim(app, "worker-a")
     token_b, _ = _pair_and_claim(app, "worker-b")
 
-    with TestClient(app) as tc:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as tc:
         with (
-            tc.websocket_connect("/api/v1/ws/worker/worker-a", headers={"Authorization": f"Bearer {token_a}"}) as ws_a,
-            tc.websocket_connect("/api/v1/ws/worker/worker-b", headers={"Authorization": f"Bearer {token_b}"}) as ws_b,
+            tc.websocket_connect("/api/v1/ws/worker/worker-a", headers={"Authorization": f"Bearer {token_a}", "Host": "127.0.0.1:8000"}) as ws_a,
+            tc.websocket_connect("/api/v1/ws/worker/worker-b", headers={"Authorization": f"Bearer {token_b}", "Host": "127.0.0.1:8000"}) as ws_b,
         ):
             assert ws_a.receive_json()["type"] == "connection.ready"
             assert ws_b.receive_json()["type"] == "connection.ready"
@@ -354,8 +359,8 @@ def test_revoking_and_removing_node_closes_socket_and_emits_events(tmp_path: Pat
     app = create_app(tmp_path / "revoke_push.sqlite3", admin_token=ADMIN_TOKEN)
     token, _ = _pair_and_claim(app, "worker-r")
 
-    with TestClient(app) as tc:
-        with tc.websocket_connect("/api/v1/ws/worker/worker-r", headers={"Authorization": f"Bearer {token}"}) as ws:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as tc:
+        with tc.websocket_connect("/api/v1/ws/worker/worker-r", headers={"Authorization": f"Bearer {token}", "Host": "127.0.0.1:8000"}) as ws:
             assert ws.receive_json()["type"] == "connection.ready"
             assert tc.post("/api/v1/nodes/worker-r/sessions/revoke", headers=ADMIN_HEADERS).status_code == 200
             close_msg = ws.receive()
@@ -365,8 +370,8 @@ def test_revoking_and_removing_node_closes_socket_and_emits_events(tmp_path: Pat
 
     # Re-pair and test worker removal close + event
     token2, _ = _pair_and_claim(app, "worker-r")
-    with TestClient(app) as tc:
-        with tc.websocket_connect("/api/v1/ws/worker/worker-r", headers={"Authorization": f"Bearer {token2}"}) as ws:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as tc:
+        with tc.websocket_connect("/api/v1/ws/worker/worker-r", headers={"Authorization": f"Bearer {token2}", "Host": "127.0.0.1:8000"}) as ws:
             assert ws.receive_json()["type"] == "connection.ready"
             assert tc.delete("/api/v1/nodes/worker-r", headers=ADMIN_HEADERS).status_code == 200
             close_msg = ws.receive()
@@ -432,9 +437,10 @@ def test_admin_snapshot_and_handshake_advertise_stage35_endpoints(tmp_path: Path
     hs = _req(app, "GET", "/api/v1/handshake")
     assert hs.status_code == 200
     endpoints = hs.json()["supported_endpoints"]
-    assert "GET /api/v1/admin/snapshot" in endpoints
-    assert "GET /api/v1/events/stream" in endpoints
-    assert "GET /api/v1/events/recent" in endpoints
+    assert "POST /api/v1/auth/challenge" in endpoints
+    assert "GET /api/v1/admin/snapshot" not in endpoints
+    assert "GET /api/v1/events/stream" not in endpoints
+    assert "GET /api/v1/events/recent" not in endpoints
 
 
 def test_admin_ui_html_js_security_and_realtime_sync_contract(tmp_path: Path) -> None:
@@ -484,12 +490,12 @@ def test_reconnect_lifecycle_emits_auth_and_ws_events_without_repairing(tmp_path
     access_token, _ = _pair_and_claim(app, "reconn-worker")
 
     # Simulate USB reconnect: worker re-verifies existing session over HTTP (no new pairing request!)
-    with TestClient(app, client=("127.0.0.1", 50000)) as tc:
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as tc:
         me = tc.get("/api/v1/sessions/me", headers={"Authorization": f"Bearer {access_token}"})
         assert me.status_code == 200
         with tc.websocket_connect(
             "/api/v1/ws/worker/reconn-worker",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers={"Authorization": f"Bearer {access_token}", "Host": "127.0.0.1:8000"},
         ) as ws:
             assert ws.receive_json()["type"] == "connection.ready"
             ws.send_json(_heartbeat_payload("available"))

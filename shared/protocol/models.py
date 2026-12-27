@@ -8,11 +8,19 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PROTOCOL_VERSION = "1.0.0"
+MAX_MEMORY_BYTES = 1024 ** 4  # 1 TiB
+MAX_STORAGE_BYTES = 1024 ** 5  # 1 PiB
 NodeRole = Literal["coordinator", "worker", "hybrid"]
 NodeStatus = Literal["pending", "available", "busy", "paused", "offline"]
 PairingStatus = Literal["pending", "approved", "rejected", "expired", "claimed"]
 SemVer = Annotated[str, Field(pattern=r"^\d+\.\d+\.\d+$", min_length=5, max_length=32)]
 NonEmptyString = Annotated[str, Field(min_length=1, max_length=128)]
+SafeIdentifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
+VerificationCode = Annotated[str, Field(pattern=r"^\d{3}-\d{3}$")]
+ChallengeNonce = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_DISALLOWED_DISPLAY_CHARS = frozenset(
+    {"\u061c", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"}
+)
 
 
 class ProtocolModel(BaseModel):
@@ -20,11 +28,20 @@ class ProtocolModel(BaseModel):
 
 
 class NodeIdentity(ProtocolModel):
-    node_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    node_id: SafeIdentifier
     display_name: str = Field(min_length=1, max_length=128)
     role: NodeRole = "worker"
     agent_version: str = Field(min_length=1, max_length=64)
     protocol_version: SemVer = PROTOCOL_VERSION
+
+    @field_validator("display_name")
+    @classmethod
+    def display_name_no_control_or_bidi_chars(cls, value: str) -> str:
+        for ch in value:
+            code = ord(ch)
+            if code < 0x20 or 0x7F <= code <= 0x9F or ch in _DISALLOWED_DISPLAY_CHARS:
+                raise ValueError("display_name must not contain control or bidirectional override characters")
+        return value
 
 
 class CapabilityProfile(ProtocolModel):
@@ -35,9 +52,9 @@ class CapabilityProfile(ProtocolModel):
     logical_cores: int = Field(ge=1, le=1024)
     physical_cores: int | None = Field(default=None, ge=1, le=1024)
     cpu_utilization_percent: float | None = Field(default=None, ge=0, le=100)
-    total_memory_bytes: int = Field(gt=0)
-    available_memory_bytes: int = Field(ge=0)
-    storage_free_bytes: int | None = Field(default=None, ge=0)
+    total_memory_bytes: int = Field(gt=0, le=MAX_MEMORY_BYTES)
+    available_memory_bytes: int = Field(ge=0, le=MAX_MEMORY_BYTES)
+    storage_free_bytes: int | None = Field(default=None, ge=0, le=MAX_STORAGE_BYTES)
     gpu_vendor: str | None = Field(default=None, max_length=128)
     gpu_model: str | None = Field(default=None, max_length=256)
     runtimes: list[NonEmptyString] = Field(default_factory=list, max_length=64)
@@ -61,8 +78,8 @@ class PairRequestCreate(ProtocolModel):
 
 
 class PairStatusRequest(ProtocolModel):
-    request_id: str = Field(min_length=1, max_length=128)
-    node_id: str = Field(min_length=1, max_length=128)
+    request_id: SafeIdentifier
+    node_id: SafeIdentifier
     claim_token: str = Field(min_length=20, max_length=256)
 
 
@@ -71,6 +88,9 @@ class PairStatusResponse(ProtocolModel):
     node_id: str
     status: PairingStatus
     expires_at: datetime
+    verification_code: VerificationCode | None = None
+    coordinator_public_key_spki_b64: str | None = None
+    coordinator_fingerprint_sha256: str | None = None
 
 
 class PendingPairingSummary(ProtocolModel):
@@ -84,6 +104,7 @@ class PendingPairingSummary(ProtocolModel):
     created_at: datetime
     expires_at: datetime
     capability_profile: CapabilityProfile | None = None
+    verification_code: VerificationCode | None = None
 
 
 class PairingListResponse(ProtocolModel):
@@ -96,17 +117,21 @@ class PairRequestResponse(ProtocolModel):
     status: PairingStatus
     expires_at: datetime
     claim_token: str
+    verification_code: VerificationCode | None = None
+    coordinator_public_key_spki_b64: str | None = None
+    coordinator_fingerprint_sha256: str | None = None
 
 
 class PairConfirmRequest(ProtocolModel):
-    request_id: str = Field(min_length=1, max_length=128)
-    node_id: str = Field(min_length=1, max_length=128)
+    request_id: SafeIdentifier
+    node_id: SafeIdentifier
     approve: bool
+    verification_code: VerificationCode | None = None
 
 
 class PairClaimRequest(ProtocolModel):
-    request_id: str = Field(min_length=1, max_length=128)
-    node_id: str = Field(min_length=1, max_length=128)
+    request_id: SafeIdentifier
+    node_id: SafeIdentifier
     claim_token: str = Field(min_length=20, max_length=256)
 
 
@@ -229,6 +254,22 @@ class HandshakeResponse(ProtocolModel):
     role: Literal["coordinator"] = "coordinator"
     authentication_required: bool = True
     supported_endpoints: list[str]
+    coordinator_public_key_spki_b64: str | None = None
+    coordinator_fingerprint_sha256: str | None = None
+
+
+class CoordinatorChallengeRequest(ProtocolModel):
+    nonce: ChallengeNonce
+
+
+class CoordinatorChallengeResponse(ProtocolModel):
+    coordinator_id: NonEmptyString
+    coordinator_public_key_spki_b64: str = Field(min_length=1, max_length=2048)
+    coordinator_fingerprint_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    nonce: ChallengeNonce
+    issued_at_utc: str = Field(min_length=1, max_length=64)
+    signature_algorithm: Literal["ECDSA_P256_SHA256"] = "ECDSA_P256_SHA256"
+    signature_b64: str = Field(min_length=1, max_length=512)
 
 
 class HealthResponse(ProtocolModel):
