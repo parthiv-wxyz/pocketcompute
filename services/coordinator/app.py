@@ -696,6 +696,12 @@ def create_app(
             },
             occurred_at=now,
         )
+        logger.info(
+            "Worker session renewed node_id=%s new_session_id=%s expires_at=%s",
+            node_id,
+            new_session_id,
+            encode_time(new_expires_at),
+        )
         invalidated = await app.state.connections.invalidate_node(node_id, "session renewed")
         if invalidated is not None and not app.state.connections.has_current(node_id):
             event_hub.publish(
@@ -767,6 +773,11 @@ def create_app(
             raise api_error(404, "node_not_found", "Node not found")
         now = utc_now()
         revoked = await asyncio.to_thread(database.revoke_sessions, node_id, now)
+        logger.info(
+            "Worker sessions revoked node_id=%s count=%d",
+            node_id,
+            revoked,
+        )
         event_hub.publish(
             "worker.session.revoked",
             node_id=node_id,
@@ -806,7 +817,14 @@ def create_app(
 
     @app.websocket("/api/v1/ws/worker/{node_id}")
     async def worker_socket(websocket: WebSocket, node_id: str) -> None:
+        instance_id = event_hub.instance_id
+        logger.info("WS incoming connection node_id=%s instance_id=%s", node_id, instance_id)
         if any(key.lower() in _FORBIDDEN_WS_QUERY_KEYS for key in websocket.query_params.keys()):
+            logger.warning(
+                "WS rejected node_id=%s code=4401 reason=token_in_query_forbidden instance_id=%s",
+                node_id,
+                instance_id,
+            )
             await close_websocket(websocket, code=4401, reason="token_in_query_forbidden")
             return
         authorization = websocket.headers.get("authorization", "")
@@ -815,9 +833,21 @@ def create_app(
             authenticate_token_with_reason, database, token, app.state.session_cleanup
         )
         if principal is None:
-            await close_websocket(websocket, code=4401, reason=error_code or "invalid_authentication")
+            reason = error_code or "invalid_authentication"
+            logger.warning(
+                "WS auth rejected node_id=%s code=4401 reason=%s instance_id=%s",
+                node_id,
+                reason,
+                instance_id,
+            )
+            await close_websocket(websocket, code=4401, reason=reason)
             return
         if principal.node["node_id"] != node_id:
+            logger.warning(
+                "WS auth rejected node_id=%s code=4401 reason=node_access_denied instance_id=%s",
+                node_id,
+                instance_id,
+            )
             await close_websocket(websocket, code=4401, reason="node_access_denied")
             return
         await websocket.accept()
@@ -829,24 +859,37 @@ def create_app(
         )
         await app.state.connections.register(connection)
         ws_connected_published = False
+        close_code: int | None = None
+        close_reason = "client_disconnect"
         try:
             refreshed, refresh_error_code, _ = await asyncio.to_thread(
                 authenticate_token_with_reason, database, token, app.state.session_cleanup
             )
             if refreshed is None:
+                reason = refresh_error_code or "invalid_authentication"
+                close_code = 4401
+                close_reason = reason
                 if app.state.connections.remove_if_current(connection.connection_id, node_id):
                     disconnect_time = utc_now()
                     if ws_connected_published:
                         event_hub.publish(
                             "worker.websocket.disconnected",
                             node_id=node_id,
-                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": refresh_error_code or "invalid_authentication"},
+                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": reason},
                             occurred_at=disconnect_time,
                         )
                     await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
-                await close_websocket(websocket, code=4401, reason=refresh_error_code or "invalid_authentication")
+                logger.warning(
+                    "WS post-accept auth rejected node_id=%s connection_id=%s code=4401 reason=%s",
+                    node_id,
+                    connection.connection_id,
+                    reason,
+                )
+                await close_websocket(websocket, code=4401, reason=reason)
                 return
             if refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
+                close_code = 4401
+                close_reason = "session_revoked"
                 if app.state.connections.remove_if_current(connection.connection_id, node_id):
                     disconnect_time = utc_now()
                     if ws_connected_published:
@@ -857,6 +900,11 @@ def create_app(
                             occurred_at=disconnect_time,
                         )
                     await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                logger.warning(
+                    "WS post-accept session changed node_id=%s connection_id=%s code=4401 reason=session_revoked",
+                    node_id,
+                    connection.connection_id,
+                )
                 await close_websocket(websocket, code=4401, reason="session_revoked")
                 return
             await asyncio.to_thread(database.update_heartbeat, node_id, "available", utc_now())
@@ -866,6 +914,13 @@ def create_app(
                 node_id=node_id,
                 payload={"connection_id": connection.connection_id, "session_id": principal.session_id},
             )
+            logger.info(
+                "WS connected node_id=%s connection_id=%s session_id=%s instance_id=%s",
+                node_id,
+                connection.connection_id,
+                principal.session_id,
+                instance_id,
+            )
             await websocket.send_json(
                 ConnectionReadyMessage(
                     message_id=str(uuid4()),
@@ -874,6 +929,7 @@ def create_app(
                     payload={
                         "node_id": node_id,
                         "connection_id": connection.connection_id,
+                        "coordinator_instance_id": instance_id,
                         "heartbeat_interval_seconds": str(runtime_config.websocket_heartbeat_interval_seconds),
                         "idle_timeout_seconds": str(runtime_config.websocket_idle_timeout_seconds),
                     },
@@ -887,6 +943,14 @@ def create_app(
             while True:
                 remaining = (refreshed.expires_at - utc_now()).total_seconds()
                 if remaining <= 0:
+                    close_code = 4401
+                    close_reason = "session expired"
+                    logger.info(
+                        "WS session expired node_id=%s connection_id=%s session_id=%s",
+                        node_id,
+                        connection.connection_id,
+                        principal.session_id,
+                    )
                     await close_websocket(websocket, code=4401, reason="session expired")
                     return
                 raw = await asyncio.wait_for(
@@ -895,6 +959,8 @@ def create_app(
                 )
                 allowed, _ = msg_limiter.check("conn")
                 if not allowed:
+                    close_code = 1008
+                    close_reason = "rate_limit_exceeded"
                     await websocket.send_json(
                         WebSocketErrorMessage(
                             message_id=str(uuid4()),
@@ -906,6 +972,8 @@ def create_app(
                     await close_websocket(websocket, code=1008, reason="rate_limit_exceeded")
                     return
                 if len(raw.encode("utf-8")) > runtime_config.websocket_max_message_bytes:
+                    close_code = 1009
+                    close_reason = "message_too_large"
                     await websocket.send_json(
                         WebSocketErrorMessage(
                             message_id=str(uuid4()),
@@ -932,25 +1000,38 @@ def create_app(
                     )
                     continue
                 if not protocol_major_compatible(message.protocol_version, runtime_config.protocol_version):
+                    close_code = 4406
+                    close_reason = "protocol version mismatch"
                     await close_websocket(websocket, code=4406, reason="protocol version mismatch")
                     return
                 current_principal, current_error_code, _ = await asyncio.to_thread(
                     authenticate_token_with_reason, database, token, app.state.session_cleanup
                 )
                 if current_principal is None:
+                    reason = current_error_code or "invalid_authentication"
+                    close_code = 4401
+                    close_reason = reason
                     if app.state.connections.remove_if_current(connection.connection_id, node_id):
                         disconnect_time = utc_now()
                         if ws_connected_published:
                             event_hub.publish(
                                 "worker.websocket.disconnected",
                                 node_id=node_id,
-                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": current_error_code or "invalid_authentication"},
+                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": reason},
                                 occurred_at=disconnect_time,
                             )
                         await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
-                    await close_websocket(websocket, code=4401, reason=current_error_code or "invalid_authentication")
+                    logger.info(
+                        "WS heartbeat auth failed node_id=%s connection_id=%s code=4401 reason=%s",
+                        node_id,
+                        connection.connection_id,
+                        reason,
+                    )
+                    await close_websocket(websocket, code=4401, reason=reason)
                     return
                 if current_principal.session_id != principal.session_id or current_principal.node["node_id"] != node_id:
+                    close_code = 4401
+                    close_reason = "session_revoked"
                     if app.state.connections.remove_if_current(connection.connection_id, node_id):
                         disconnect_time = utc_now()
                         if ws_connected_published:
@@ -961,6 +1042,11 @@ def create_app(
                                 occurred_at=disconnect_time,
                             )
                         await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                    logger.info(
+                        "WS heartbeat session rotated/revoked node_id=%s connection_id=%s code=4401",
+                        node_id,
+                        connection.connection_id,
+                    )
                     await close_websocket(websocket, code=4401, reason="session_revoked")
                     return
                 refreshed = current_principal
@@ -979,6 +1065,13 @@ def create_app(
                     seen_message_ids.popitem(last=False)
                 hb_time = utc_now()
                 await asyncio.to_thread(database.update_heartbeat, node_id, message.payload.status, hb_time)
+                logger.info(
+                    "WS heartbeat received node_id=%s connection_id=%s status=%s message_id=%s",
+                    node_id,
+                    connection.connection_id,
+                    message.payload.status,
+                    message.message_id,
+                )
                 event_hub.publish(
                     "worker.heartbeat.updated",
                     node_id=node_id,
@@ -999,15 +1092,39 @@ def create_app(
                 )
         except asyncio.TimeoutError:
             if utc_now() >= refreshed.expires_at:
+                close_code = 4401
+                close_reason = "session expired"
+                logger.info(
+                    "WS idle timeout with expired session node_id=%s connection_id=%s",
+                    node_id,
+                    connection.connection_id,
+                )
                 await close_websocket(websocket, code=4401, reason="session expired")
             else:
+                close_code = 1000
+                close_reason = "idle timeout"
+                logger.info(
+                    "WS idle timeout node_id=%s connection_id=%s",
+                    node_id,
+                    connection.connection_id,
+                )
                 await close_websocket(websocket, code=1000, reason="idle timeout")
-        except WebSocketDisconnect:
-            pass
+        except WebSocketDisconnect as exc:
+            close_code = exc.code
+            close_reason = exc.reason or "client_disconnect"
         except (OSError, RuntimeError):
-            pass
+            close_reason = "transport_error"
         finally:
-            if app.state.connections.remove_if_current(connection.connection_id, node_id):
+            removed = app.state.connections.remove_if_current(connection.connection_id, node_id)
+            logger.info(
+                "WS closed node_id=%s connection_id=%s code=%s reason=%s current=%s",
+                node_id,
+                connection.connection_id,
+                close_code,
+                close_reason,
+                removed,
+            )
+            if removed:
                 disconnect_time = utc_now()
                 if ws_connected_published:
                     event_hub.publish(

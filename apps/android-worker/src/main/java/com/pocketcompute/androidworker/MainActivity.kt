@@ -219,7 +219,7 @@ private fun AuthTrustSection(
     }
     Spacer(modifier = Modifier.height(6.dp))
     Text(text = "WebSocket Control Channel", style = MaterialTheme.typography.titleSmall)
-    ProfileRow("Control channel", wsState.name)
+    ProfileRow("Control channel", formatWebSocketDisplayState(wsState))
     if (wsLastHeartbeatAckAt != null) {
         ProfileRow("Last heartbeat ack", wsLastHeartbeatAckAt)
     }
@@ -291,6 +291,18 @@ private fun batteryText(profile: AndroidCapabilityProfile): String {
         null -> "charging state unavailable"
     }
     return "$percent, $charging"
+}
+
+private fun formatWebSocketDisplayState(state: WorkerWebSocketState): String = when (state) {
+    WorkerWebSocketState.CONNECTING -> "CONNECTING"
+    WorkerWebSocketState.CONNECTED -> "CONNECTED"
+    WorkerWebSocketState.RECONNECTING -> "RECONNECTING"
+    WorkerWebSocketState.DISCONNECTED -> "DISCONNECTED"
+    WorkerWebSocketState.AUTHENTICATION_REQUIRED,
+    WorkerWebSocketState.AUTH_FAILED,
+    WorkerWebSocketState.EXPIRED,
+    WorkerWebSocketState.REVOKED,
+    -> "AUTHENTICATION_REQUIRED (${state.name})"
 }
 
 private fun bytesText(bytes: Long?): String = bytes?.let { "${it / (1024 * 1024)} MiB" } ?: "Unavailable"

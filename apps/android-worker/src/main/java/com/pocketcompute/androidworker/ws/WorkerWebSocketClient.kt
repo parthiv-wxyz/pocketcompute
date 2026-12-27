@@ -48,6 +48,7 @@ enum class WorkerWebSocketState {
     CONNECTING,
     CONNECTED,
     RECONNECTING,
+    AUTHENTICATION_REQUIRED,
     AUTH_FAILED,
     EXPIRED,
     REVOKED,
@@ -63,6 +64,7 @@ data class WsReadyInfo(
     val connectionId: String,
     val heartbeatIntervalSeconds: Int? = null,
     val idleTimeoutSeconds: Int? = null,
+    val coordinatorInstanceId: String? = null,
 )
 
 data class WsHeartbeatAck(
@@ -196,6 +198,27 @@ internal fun computeWebSocketAccept(secWebSocketKey: String): String {
 
 internal fun sanitizeWsMessage(message: String, secret: String?): String =
     sanitizeAuthMessage(message, listOf(secret)).take(MAX_CLOSE_REASON_LENGTH)
+
+internal fun sanitizeEndpointForLog(rawUrl: String): String {
+    return try {
+        val uri = URI(rawUrl.trim())
+        val scheme = uri.scheme ?: "ws"
+        val host = uri.host ?: "invalid"
+        val port = if (uri.port != -1) ":${uri.port}" else ""
+        val path = uri.rawPath.orEmpty()
+        "$scheme://$host$port$path"
+    } catch (_: Exception) {
+        "<invalid-endpoint>"
+    }
+}
+
+internal fun defaultAndroidWsLog(message: String) {
+    try {
+        android.util.Log.i("PocketComputeWS", message)
+    } catch (_: Throwable) {
+        // Ignore in local JVM unit tests where android.util.Log is stubbed.
+    }
+}
 
 private object WsSocketCloser {
     private val executor = ThreadPoolExecutor(
@@ -535,12 +558,16 @@ private class SocketWebSocketConnection(
                 }
                 val hbSeconds = payload.opt("heartbeat_interval_seconds")?.toString()?.toIntOrNull()
                 val idleSeconds = payload.opt("idle_timeout_seconds")?.toString()?.toIntOrNull()
+                val instanceId = (payload.opt("coordinator_instance_id") as? String)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { sanitizeWsMessage(it, accessToken) }
                 WsServerEvent.Ready(
                     WsReadyInfo(
                         nodeId = nodeId,
                         connectionId = connectionId,
                         heartbeatIntervalSeconds = hbSeconds,
                         idleTimeoutSeconds = idleSeconds,
+                        coordinatorInstanceId = instanceId,
                     ),
                 )
             }

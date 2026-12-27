@@ -138,7 +138,8 @@ class WorkerAuthCoordinator(
         _message.value = "Local pairing cleared"
     }
 
-    suspend fun onTransportDisconnected() = mutex.withLock {
+    suspend fun onTransportDisconnected(shouldApply: () -> Boolean = { true }) = mutex.withLock {
+        if (!shouldApply()) return@withLock
         val creds = store.load()
         _nodeId.value = creds.nodeId
         when {
@@ -196,8 +197,6 @@ class WorkerAuthCoordinator(
             ),
         )
         _sessionExpiresAt.value = activeExpiresAt
-        _state.value = WorkerAuthState.AUTHENTICATED
-        _message.value = "Authenticated with coordinator"
 
         if (isWithinRenewWindow(activeExpiresAt, renewThreshold, clock())) {
             val renewed = performRenewalLocked(creds.nodeId, activeToken, creds.claimToken)
@@ -211,6 +210,11 @@ class WorkerAuthCoordinator(
                 return _state.value
             }
         }
+
+        // Emit AUTHENTICATED only after any needed renewal finishes so the
+        // WebSocket manager never opens a socket with a dying session token.
+        _state.value = WorkerAuthState.AUTHENTICATED
+        _message.value = if (activeToken != initialToken) "Session renewed" else "Authenticated with coordinator"
 
         uploadProfileIfNeededLocked(creds.nodeId, activeSessionId, activeToken, creds.claimToken)
         if (_state.value == WorkerAuthState.SESSION_EXPIRED ||

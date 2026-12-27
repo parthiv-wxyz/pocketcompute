@@ -1,5 +1,6 @@
 package com.pocketcompute.androidworker.ws
 
+import com.pocketcompute.androidworker.auth.sanitizeAuthMessage
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +30,7 @@ class WorkerWebSocketManager(
     private val maxHeartbeatIntervalMillis: Long = 60_000L,
     private val clock: () -> Instant = { Instant.now() },
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val logger: (String) -> Unit = ::defaultAndroidWsLog,
 ) {
     init {
         require(initialBackoffMillis > 0L && maxBackoffMillis >= initialBackoffMillis) {
@@ -46,6 +48,8 @@ class WorkerWebSocketManager(
     private var stopped = true
     private var lastEventInstanceId: String? = null
     private var lastEventSequence = 0L
+    private var lastCoordinatorInstanceId: String? = null
+    private var connectionAttemptCount = 0L
 
     private val _state = MutableStateFlow(WorkerWebSocketState.DISCONNECTED)
     private val _message = MutableStateFlow<String?>(null)
@@ -105,16 +109,40 @@ class WorkerWebSocketManager(
             }
             val accessToken = accessTokenProvider()
             if (accessToken.isNullOrBlank()) {
-                publishIfCurrent(gen, WorkerWebSocketState.DISCONNECTED, "No active session token")
+                publishIfCurrent(gen, WorkerWebSocketState.AUTHENTICATION_REQUIRED, "No active session token")
+                logSafe("stage=auth_required reason=missing_session_token", null)
                 return
             }
-            val nodeId = expectedNodeIdProvider()
-            val url = wsUrlProvider()
+            val nodeId: String
+            val url: String
+            try {
+                nodeId = expectedNodeIdProvider()
+                url = wsUrlProvider()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (!isGenerationCurrent(gen)) return
+                val safeMsg = sanitizeWsMessage(error.message ?: "Invalid WebSocket endpoint", accessToken)
+                logSafe("stage=endpoint_error attempt=${connectionAttemptCount + 1} reason=$safeMsg", accessToken)
+                publishIfCurrent(gen, WorkerWebSocketState.RECONNECTING, safeMsg)
+                delayFn(backoff)
+                backoff = nextBackoff(backoff)
+                continue
+            }
+            val safeEndpoint = sanitizeEndpointForLog(url)
+            val attempt = synchronized(lock) {
+                connectionAttemptCount += 1
+                connectionAttemptCount
+            }
 
             publishIfCurrent(
                 gen,
                 if (attemptedOnce) WorkerWebSocketState.RECONNECTING else WorkerWebSocketState.CONNECTING,
                 if (attemptedOnce) "Reconnecting control channel" else "Connecting control channel",
+            )
+            logSafe(
+                "stage=${if (attemptedOnce) "reconnecting" else "connecting"} attempt=$attempt endpoint=$safeEndpoint",
+                accessToken,
             )
             attemptedOnce = true
 
@@ -132,11 +160,20 @@ class WorkerWebSocketManager(
                 }
                 if (!accepted) {
                     connected.close(1000, "stale_connection")
+                    logSafe("stage=stale_connection_dropped attempt=$attempt endpoint=$safeEndpoint", accessToken)
                     return
                 }
                 connection = connected
                 backoff = initialBackoffMillis
+                recordCoordinatorInstance(connected.ready.coordinatorInstanceId, accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.CONNECTED, "Control channel connected")
+                logSafe(
+                    "stage=connected attempt=$attempt endpoint=$safeEndpoint " +
+                        "connection_id=${sanitizeWsMessage(connected.ready.connectionId, accessToken)} " +
+                        "hb_interval_s=${connected.ready.heartbeatIntervalSeconds ?: "default"} " +
+                        "instance_id=${connected.ready.coordinatorInstanceId ?: "unknown"}",
+                    accessToken,
+                )
 
                 val heartbeatIntervalMillis = resolveHeartbeatIntervalMillis(connected.ready.heartbeatIntervalSeconds)
                 val terminalDisconnect = runConnectedSession(
@@ -148,27 +185,59 @@ class WorkerWebSocketManager(
                 if (terminalDisconnect != null) {
                     shouldRetry = handleDisconnect(gen, terminalDisconnect, accessToken)
                 } else {
+                    if (isGenerationCurrent(gen) && !canConnect()) {
+                        val nextState = if (accessTokenProvider().isNullOrBlank()) {
+                            WorkerWebSocketState.AUTHENTICATION_REQUIRED
+                        } else {
+                            WorkerWebSocketState.DISCONNECTED
+                        }
+                        publishIfCurrent(gen, nextState, "Control channel paused")
+                        logSafe("stage=paused attempt=$attempt state=${nextState.name}", accessToken)
+                    }
                     shouldRetry = false
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: WsClosedBeforeReadyException) {
+                logSafe(
+                    "stage=closed_before_ready attempt=$attempt endpoint=$safeEndpoint " +
+                        "code=${error.disconnect.closeCode ?: "none"} " +
+                        "reason=${sanitizeWsMessage(error.disconnect.reason, accessToken)}",
+                    accessToken,
+                )
                 shouldRetry = handleDisconnect(gen, error.disconnect, accessToken)
             } catch (error: WsHandshakeException) {
                 if (error.httpStatusCode == 401 || error.httpStatusCode == 403) {
-                    publishIfCurrent(gen, WorkerWebSocketState.REVOKED, "Session rejected by coordinator")
+                    val authClass = "http_${error.httpStatusCode}"
+                    logSafe(
+                        "stage=handshake_rejected attempt=$attempt endpoint=$safeEndpoint " +
+                            "http_status=${error.httpStatusCode} auth_class=$authClass",
+                        accessToken,
+                    )
+                    publishIfCurrent(
+                        gen,
+                        WorkerWebSocketState.REVOKED,
+                        "Session rejected by coordinator (HTTP ${error.httpStatusCode})",
+                    )
                     if (isGenerationCurrent(gen)) {
-                        onAuthSignal(WorkerWebSocketState.REVOKED, "invalid_authentication")
+                        onAuthSignal(WorkerWebSocketState.REVOKED, authClass)
                     }
                     shouldRetry = false
                 } else {
-                    publishIfCurrent(
-                        gen,
-                        WorkerWebSocketState.RECONNECTING,
-                        sanitizeWsMessage(error.message ?: "WebSocket handshake failed", accessToken),
+                    val safeMsg = sanitizeWsMessage(error.message ?: "WebSocket handshake failed", accessToken)
+                    logSafe(
+                        "stage=handshake_error attempt=$attempt endpoint=$safeEndpoint " +
+                            "http_status=${error.httpStatusCode ?: "none"} retry_delay_ms=$backoff reason=$safeMsg",
+                        accessToken,
                     )
+                    publishIfCurrent(gen, WorkerWebSocketState.RECONNECTING, safeMsg)
                 }
             } catch (error: WsProtocolException) {
+                logSafe(
+                    "stage=protocol_error attempt=$attempt endpoint=$safeEndpoint " +
+                        "code=${error.closeCode ?: "none"} reason=${sanitizeWsMessage(error.message ?: "", accessToken)}",
+                    accessToken,
+                )
                 shouldRetry = handleDisconnect(
                     gen,
                     WsDisconnect(error.closeCode, error.message ?: "WebSocket protocol error"),
@@ -176,11 +245,13 @@ class WorkerWebSocketManager(
                 )
             } catch (error: Exception) {
                 if (!isGenerationCurrent(gen)) return
-                publishIfCurrent(
-                    gen,
-                    WorkerWebSocketState.RECONNECTING,
-                    sanitizeWsMessage(error.message ?: "WebSocket disconnected", accessToken),
+                val safeMsg = sanitizeWsMessage(error.message ?: "WebSocket disconnected", accessToken)
+                logSafe(
+                    "stage=transport_error attempt=$attempt endpoint=$safeEndpoint " +
+                        "retry_delay_ms=$backoff reason=$safeMsg",
+                    accessToken,
                 )
+                publishIfCurrent(gen, WorkerWebSocketState.RECONNECTING, safeMsg)
             } finally {
                 val conn = connection
                 if (conn != null) {
@@ -194,6 +265,7 @@ class WorkerWebSocketManager(
             if (!shouldRetry || !isGenerationCurrent(gen) || !canConnect()) {
                 return
             }
+            logSafe("stage=retry_scheduled attempt=$attempt retry_delay_ms=$backoff endpoint=$safeEndpoint", accessToken)
             delayFn(backoff)
             backoff = nextBackoff(backoff)
         }
@@ -208,6 +280,7 @@ class WorkerWebSocketManager(
         val heartbeatJob = launch {
             while (isActive && isGenerationCurrent(gen) && canConnect()) {
                 connection.sendHeartbeat("available")
+                logSafe("stage=heartbeat_sent connection_id=${sanitizeWsMessage(connection.ready.connectionId, accessToken)}", accessToken)
                 delayFn(heartbeatIntervalMillis)
             }
         }
@@ -217,11 +290,17 @@ class WorkerWebSocketManager(
                     is WsServerEvent.HeartbeatAck -> {
                         if (isGenerationCurrent(gen)) {
                             _lastHeartbeatAckAt.value = clock().toString()
+                            logSafe(
+                                "stage=heartbeat_ack connection_id=${sanitizeWsMessage(connection.ready.connectionId, accessToken)} " +
+                                    "status=${sanitizeWsMessage(event.ack.status.orEmpty(), accessToken)}",
+                                accessToken,
+                            )
                         }
                     }
                     is WsServerEvent.StateEvent -> {
                         if (isGenerationCurrent(gen)) {
                             val stateEvent = event.event
+                            recordCoordinatorInstance(stateEvent.instanceId, accessToken)
                             val expectedNodeId = expectedNodeIdProvider()
                             val matchesNode = stateEvent.nodeId == null || stateEvent.nodeId == expectedNodeId
                             if (matchesNode && recordStateEventIfNew(stateEvent)) {
@@ -247,18 +326,35 @@ class WorkerWebSocketManager(
     }
 
     private fun recordStateEventIfNew(event: WsStateEvent): Boolean = synchronized(lock) {
-        if (event.instanceId != null && lastEventInstanceId != null && event.instanceId != lastEventInstanceId) {
+        if (event.instanceId != null && event.instanceId != lastEventInstanceId) {
             lastEventInstanceId = event.instanceId
             lastEventSequence = 0L
         }
         if (event.sequence <= lastEventSequence) {
             return false
         }
-        if (event.instanceId != null) {
-            lastEventInstanceId = event.instanceId
-        }
         lastEventSequence = event.sequence
         true
+    }
+
+    private fun recordCoordinatorInstance(instanceId: String?, accessToken: String?) {
+        if (instanceId.isNullOrBlank()) return
+        val previous = synchronized(lock) {
+            val prev = lastCoordinatorInstanceId
+            lastCoordinatorInstanceId = instanceId
+            prev
+        }
+        if (previous != null && previous != instanceId) {
+            logSafe("stage=coordinator_instance_changed previous=$previous current=$instanceId", accessToken)
+        }
+    }
+
+    private fun logSafe(message: String, secret: String?) {
+        try {
+            logger(sanitizeAuthMessage(message, listOf(secret)))
+        } catch (_: Exception) {
+            // Diagnostics must never interrupt WebSocket lifecycle.
+        }
     }
 
     private fun handleDisconnect(
@@ -269,8 +365,10 @@ class WorkerWebSocketManager(
         if (!isGenerationCurrent(gen)) return false
         val code = disconnect.closeCode
         val reason = disconnect.reason.lowercase()
+        logSafe("stage=disconnected code=${code ?: "none"} reason=${sanitizeWsMessage(reason, accessToken)}", accessToken)
         return when {
             code == 4401 && (reason == "session_expired" || reason == "session expired") -> {
+                logSafe("stage=auth_classification class=session_expired", accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.EXPIRED, "Session expired")
                 onAuthSignal(WorkerWebSocketState.EXPIRED, "session_expired")
                 false
@@ -280,6 +378,7 @@ class WorkerWebSocketManager(
                     reason == "node_unpaired" ||
                     reason == "access_revoked"
                 ) -> {
+                logSafe("stage=auth_classification class=access_revoked", accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.REVOKED, "Worker removed by coordinator")
                 onAuthSignal(WorkerWebSocketState.REVOKED, "access_revoked")
                 false
@@ -291,16 +390,20 @@ class WorkerWebSocketManager(
                     reason == "node_access_denied" ||
                     reason == "token_in_query_forbidden"
                 ) -> {
+                logSafe("stage=auth_classification class=${sanitizeWsMessage(reason, accessToken)}", accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.REVOKED, "Session access revoked")
                 onAuthSignal(WorkerWebSocketState.REVOKED, reason)
                 false
             }
             code == 4401 -> {
+                val authClass = reason.ifBlank { "invalid_authentication" }
+                logSafe("stage=auth_classification class=${sanitizeWsMessage(authClass, accessToken)}", accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.REVOKED, "WebSocket unauthorized")
-                onAuthSignal(WorkerWebSocketState.REVOKED, reason.ifBlank { "invalid_authentication" })
+                onAuthSignal(WorkerWebSocketState.REVOKED, authClass)
                 false
             }
             code == 4406 -> {
+                logSafe("stage=auth_classification class=protocol_version_mismatch", accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.AUTH_FAILED, "Protocol version mismatch")
                 onAuthSignal(WorkerWebSocketState.AUTH_FAILED, "protocol_version_mismatch")
                 false

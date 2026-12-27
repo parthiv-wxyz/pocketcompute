@@ -498,3 +498,43 @@ def test_ws_and_auth_secrets_absent_from_logs(tmp_path: Path, caplog: pytest.Log
         assert access_token not in log_text
         assert new_token not in log_text
         assert "invalid-secret-probe-token" not in log_text
+        assert "WS incoming connection node_id=ws-logs-1" in log_text
+        assert "WS auth rejected node_id=ws-logs-1" in log_text
+        assert "WS connected node_id=ws-logs-1" in log_text
+        assert "WS heartbeat received node_id=ws-logs-1" in log_text
+        assert "WS closed node_id=ws-logs-1" in log_text
+        assert "Worker session renewed node_id=ws-logs-1" in log_text
+        assert "Worker sessions revoked node_id=ws-logs-1" in log_text
+
+
+def test_ws_coordinator_restart_preserves_session_and_changes_instance_id(tmp_path: Path):
+    app1 = make_app(tmp_path)
+    with TestClient(app1) as client1:
+        _, claim_data = pair_node(client1, "ws-restart-1")
+        token = claim_data["access_token"]
+        with client1.websocket_connect("/api/v1/ws/worker/ws-restart-1", headers=bearer_headers(token)) as ws1:
+            ready1 = ws1.receive_json()
+            assert ready1["type"] == "connection.ready"
+            instance1 = ready1["payload"]["coordinator_instance_id"]
+            assert instance1
+            ws1.send_json(heartbeat_msg("available"))
+            assert ws1.receive_json()["type"] == "heartbeat.ack"
+
+    # Simulate coordinator restart with a fresh app instance sharing the same SQLite DB.
+    app2 = make_app(tmp_path)
+    with TestClient(app2, client=("127.0.0.1", 50000)) as client2:
+        with client2.websocket_connect("/api/v1/ws/worker/ws-restart-1", headers=bearer_headers(token)) as ws2:
+            ready2 = ws2.receive_json()
+            assert ready2["type"] == "connection.ready"
+            instance2 = ready2["payload"]["coordinator_instance_id"]
+            assert instance2
+            assert instance2 != instance1
+            ws2.send_json(heartbeat_msg("available"))
+            ack2 = ws2.receive_json()
+            assert ack2["type"] == "heartbeat.ack"
+            snap = client2.get("/api/v1/admin/snapshot", headers=admin_headers())
+            assert snap.status_code == 200
+            nodes = snap.json()["nodes"]
+            assert len(nodes) == 1
+            assert nodes[0]["connected"] is True
+            assert nodes[0]["session_active"] is True

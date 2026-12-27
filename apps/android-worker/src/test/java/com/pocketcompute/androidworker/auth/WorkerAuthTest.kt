@@ -794,4 +794,127 @@ class WorkerAuthTest {
         assertEquals(WorkerAuthState.ACCESS_REVOKED, revokedCoord.state.value)
         assertEquals(revokedMsg, revokedCoord.message.value)
     }
+
+    @Test
+    fun staleDisconnectCannotOverwriteAuthenticatedState() = runBlocking {
+        val store = InMemoryCredentialStore()
+        val nodeId = store.getOrCreateNodeId()
+        val expiresAt = Instant.parse("2026-12-27T12:00:00Z").toString()
+        store.save(
+            WorkerCredentials(
+                nodeId = nodeId,
+                sessionId = "sess-1",
+                accessToken = "valid-session-token-123456",
+                sessionExpiresAt = expiresAt,
+            ),
+        )
+        val coordinator = WorkerAuthCoordinator(
+            store = store,
+            client = WorkerPairingClient(
+                "http://127.0.0.1:8000",
+                AuthorizedHttpTransport { _, url, _, _, _, _ ->
+                    when {
+                        url.endsWith("/api/v1/sessions/me") -> AuthHttpResponse(
+                            200,
+                            JSONObject().apply {
+                                put("session_id", "sess-1")
+                                put("node_id", nodeId)
+                                put("expires_at", expiresAt)
+                                put("status", "active")
+                                put("protocol_version", "1.0.0")
+                            }.toString(),
+                        )
+                        url.endsWith("/heartbeat") -> AuthHttpResponse(
+                            200,
+                            sampleNodeSummaryJson(nodeId).toString(),
+                        )
+                        else -> AuthHttpResponse(404, "{}")
+                    }
+                },
+            ),
+            displayName = "Test Worker",
+            agentVersion = "0.1.0",
+            clock = { Instant.parse("2026-12-27T10:00:00Z") },
+        )
+        coordinator.initialize()
+        assertEquals(WorkerAuthState.AUTHENTICATED, coordinator.syncWithCoordinator())
+        // Stale disconnect whose lifecycle generation has already advanced must be ignored.
+        coordinator.onTransportDisconnected(shouldApply = { false })
+        assertEquals(WorkerAuthState.AUTHENTICATED, coordinator.state.value)
+        // Current disconnect still transitions cleanly to PAIRED while preserving credentials.
+        coordinator.onTransportDisconnected(shouldApply = { true })
+        assertEquals(WorkerAuthState.PAIRED, coordinator.state.value)
+        assertEquals("valid-session-token-123456", store.load().accessToken)
+    }
+
+    @Test
+    fun syncWithinRenewWindowDoesNotEmitAuthenticatedBeforeRenewalCompletes() = runBlocking {
+        val now = Instant.parse("2026-12-27T10:00:00Z")
+        val expiringSoon = now.plus(Duration.ofMinutes(2)).toString()
+        val renewedExpiry = now.plus(Duration.ofHours(2)).toString()
+        val store = InMemoryCredentialStore()
+        val nodeId = store.getOrCreateNodeId()
+        store.save(
+            WorkerCredentials(
+                nodeId = nodeId,
+                sessionId = "sess-old",
+                accessToken = "old-token-1234567890",
+                sessionExpiresAt = expiringSoon,
+            ),
+        )
+        var stateDuringRenew: WorkerAuthState? = null
+        lateinit var coordinator: WorkerAuthCoordinator
+        coordinator = WorkerAuthCoordinator(
+            store = store,
+            client = WorkerPairingClient(
+                "http://127.0.0.1:8000",
+                AuthorizedHttpTransport { _, url, _, _, _, _ ->
+                    when {
+                        url.endsWith("/api/v1/sessions/me") -> AuthHttpResponse(
+                            200,
+                            JSONObject().apply {
+                                put("session_id", "sess-old")
+                                put("node_id", nodeId)
+                                put("expires_at", expiringSoon)
+                                put("status", "active")
+                                put("protocol_version", "1.0.0")
+                            }.toString(),
+                        )
+                        url.endsWith("/api/v1/sessions/renew") -> {
+                            stateDuringRenew = coordinator.state.value
+                            AuthHttpResponse(
+                                200,
+                                JSONObject().apply {
+                                    put("node_id", nodeId)
+                                    put("status", "active")
+                                    put("access_token", "new-token-9876543210")
+                                    put(
+                                        "session",
+                                        JSONObject().apply {
+                                            put("session_id", "sess-new")
+                                            put("expires_at", renewedExpiry)
+                                        },
+                                    )
+                                }.toString(),
+                            )
+                        }
+                        url.endsWith("/heartbeat") -> AuthHttpResponse(
+                            200,
+                            sampleNodeSummaryJson(nodeId).toString(),
+                        )
+                        else -> AuthHttpResponse(404, "{}")
+                    }
+                },
+            ),
+            displayName = "Test Worker",
+            agentVersion = "0.1.0",
+            clock = { now },
+        )
+        coordinator.initialize()
+        val finalState = coordinator.syncWithCoordinator()
+        assertEquals(WorkerAuthState.AUTHENTICATING, stateDuringRenew)
+        assertEquals(WorkerAuthState.AUTHENTICATED, finalState)
+        assertEquals("new-token-9876543210", store.load().accessToken)
+        assertEquals("sess-new", store.load().sessionId)
+    }
 }

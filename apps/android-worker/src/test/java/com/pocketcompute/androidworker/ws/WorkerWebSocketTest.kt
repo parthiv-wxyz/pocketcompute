@@ -497,6 +497,282 @@ class WorkerWebSocketTest {
         }
     }
 
+    @Test
+    fun coordinatorUnavailableInitiallyThenBecomesAvailable(): Unit = runBlocking {
+        val attempts = AtomicInteger(0)
+        val logs = CopyOnWriteArrayList<String>()
+        val connectedGate = CompletableDeferred<Unit>()
+        val readGate = CompletableDeferred<WsServerEvent>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                if (attempts.incrementAndGet() <= 2) {
+                    throw java.io.IOException("Connection refused")
+                }
+                object : WebSocketConnection {
+                    override val ready = WsReadyInfo(testNodeId, "conn-up", 20, 120, "inst-1")
+                    override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                    override suspend fun readEvent(): WsServerEvent {
+                        connectedGate.complete(Unit)
+                        return readGate.await()
+                    }
+                    override fun close(code: Int, reason: String) {
+                        readGate.cancel()
+                    }
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            initialBackoffMillis = 5L,
+            maxBackoffMillis = 20L,
+            delayFn = { delay(it) },
+            logger = { logs += it },
+        )
+
+        manager.start(this)
+        withTimeout(2_000) { connectedGate.await() }
+        assertEquals(3, attempts.get())
+        assertEquals(WorkerWebSocketState.CONNECTED, manager.state.value)
+        assertTrue(logs.any { it.contains("stage=connected") && it.contains("instance_id=inst-1") })
+        assertTrue(logs.none { it.contains(testToken) })
+        manager.stop()
+    }
+
+    @Test
+    fun coordinatorRestartChangesInstanceIdAndBackoffResets(): Unit = runBlocking {
+        val attempts = AtomicInteger(0)
+        val delays = CopyOnWriteArrayList<Long>()
+        val logs = CopyOnWriteArrayList<String>()
+        val reconnected = CompletableDeferred<Unit>()
+        val readGate = CompletableDeferred<WsServerEvent>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                when (attempts.incrementAndGet()) {
+                    1 -> object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-1", 20, 120, "inst-old")
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent =
+                            WsServerEvent.Closed(WsDisconnect(1012, "service_restart"))
+                        override fun close(code: Int, reason: String) = Unit
+                    }
+                    2 -> throw java.io.IOException("still restarting")
+                    3 -> object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-2", 20, 120, "inst-new")
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent {
+                            reconnected.complete(Unit)
+                            return WsServerEvent.Closed(WsDisconnect(1000, "second_drop"))
+                        }
+                        override fun close(code: Int, reason: String) = Unit
+                    }
+                    else -> object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-3", 20, 120, "inst-new")
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent = readGate.await()
+                        override fun close(code: Int, reason: String) {
+                            readGate.cancel()
+                        }
+                    }
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            initialBackoffMillis = 10L,
+            maxBackoffMillis = 100L,
+            delayFn = { ms ->
+                if (ms < 1_000L) delays += ms
+                delay(1L)
+            },
+            logger = { logs += it },
+        )
+
+        manager.start(this)
+        withTimeout(2_000) {
+            reconnected.await()
+            while (attempts.get() < 4) delay(5)
+        }
+        assertEquals(WorkerWebSocketState.CONNECTED, manager.state.value)
+        // After conn-1 failed (10ms), attempt 2 failed (20ms), conn-2 succeeded -> backoff reset to 10ms.
+        assertEquals(listOf(10L, 20L, 10L), delays.toList())
+        assertTrue(logs.any { it.contains("stage=coordinator_instance_changed") && it.contains("previous=inst-old") && it.contains("current=inst-new") })
+        assertTrue(logs.none { it.contains(testToken) })
+        manager.stop()
+    }
+
+    @Test
+    fun tcpConnectSucceedsButHandshakeFails503RetriesAndRecovers(): Unit = runBlocking {
+        val attempts = AtomicInteger(0)
+        val connected = CompletableDeferred<Unit>()
+        val readGate = CompletableDeferred<WsServerEvent>()
+        val logs = CopyOnWriteArrayList<String>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                if (attempts.incrementAndGet() == 1) {
+                    throw WsHandshakeException(503, "WebSocket upgrade rejected with HTTP 503")
+                }
+                object : WebSocketConnection {
+                    override val ready = WsReadyInfo(testNodeId, "conn-503-recover", 20, 120, "inst-1")
+                    override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                    override suspend fun readEvent(): WsServerEvent {
+                        connected.complete(Unit)
+                        return readGate.await()
+                    }
+                    override fun close(code: Int, reason: String) {
+                        readGate.cancel()
+                    }
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            initialBackoffMillis = 5L,
+            maxBackoffMillis = 20L,
+            delayFn = { delay(it) },
+            logger = { logs += it },
+        )
+
+        manager.start(this)
+        withTimeout(2_000) { connected.await() }
+        assertEquals(2, attempts.get())
+        assertEquals(WorkerWebSocketState.CONNECTED, manager.state.value)
+        assertTrue(logs.any { it.contains("stage=handshake_error") && it.contains("http_status=503") })
+        manager.stop()
+    }
+
+    @Test
+    fun missingTokenReportsAuthenticationRequiredAndHandshake403TriggersAuthSignal(): Unit = runBlocking {
+        val missingManager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ -> error("must not connect without token") },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { null },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            delayFn = { delay(5) },
+        )
+        missingManager.start(this)
+        withTimeout(1_000) {
+            while (missingManager.state.value != WorkerWebSocketState.AUTHENTICATION_REQUIRED) delay(5)
+        }
+        assertEquals(WorkerWebSocketState.AUTHENTICATION_REQUIRED, missingManager.state.value)
+
+        val authSignals = CopyOnWriteArrayList<Pair<WorkerWebSocketState, String?>>()
+        val logs = CopyOnWriteArrayList<String>()
+        val rejectedManager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                throw WsHandshakeException(403, "WebSocket upgrade rejected with HTTP 403")
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            onAuthSignal = { state, reason -> authSignals += state to reason },
+            delayFn = { delay(5) },
+            logger = { logs += it },
+        )
+        rejectedManager.start(this)
+        withTimeout(1_000) {
+            while (rejectedManager.state.value != WorkerWebSocketState.REVOKED) delay(5)
+        }
+        assertEquals(WorkerWebSocketState.REVOKED to "http_403", authSignals.single())
+        assertTrue(logs.any { it.contains("stage=handshake_rejected") && it.contains("http_status=403") })
+        assertTrue(logs.none { it.contains(testToken) })
+    }
+
+    @Test
+    fun oldDisconnectCannotOverwriteNewerConnectionAndManualStopPreventsReconnect(): Unit = runBlocking {
+        val oldReadGate = CompletableDeferred<WsServerEvent>()
+        val newReadGate = CompletableDeferred<WsServerEvent>()
+        val attempts = AtomicInteger(0)
+        val firstConnected = CompletableDeferred<Unit>()
+        val secondConnected = CompletableDeferred<Unit>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                if (attempts.incrementAndGet() == 1) {
+                    object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-old", 20, 120, "inst-1")
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent {
+                            firstConnected.complete(Unit)
+                            return oldReadGate.await()
+                        }
+                        override fun close(code: Int, reason: String) = Unit
+                    }
+                } else {
+                    object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-new", 20, 120, "inst-1")
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent {
+                            secondConnected.complete(Unit)
+                            return newReadGate.await()
+                        }
+                        override fun close(code: Int, reason: String) {
+                            newReadGate.cancel()
+                        }
+                    }
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            initialBackoffMillis = 5L,
+            maxBackoffMillis = 20L,
+            delayFn = { delay(it) },
+        )
+
+        manager.start(this)
+        withTimeout(1_000) { firstConnected.await() }
+        manager.stop(resetState = true)
+        assertEquals(WorkerWebSocketState.DISCONNECTED, manager.state.value)
+        // Manual stop must not reconnect on its own.
+        delay(50)
+        assertEquals(1, attempts.get())
+
+        manager.start(this)
+        withTimeout(1_000) { secondConnected.await() }
+        // Late disconnect from the superseded generation must not alter CONNECTED.
+        oldReadGate.complete(WsServerEvent.Closed(WsDisconnect(4401, "session_revoked")))
+        delay(30)
+        assertEquals(WorkerWebSocketState.CONNECTED, manager.state.value)
+        manager.stop(resetState = true)
+        assertEquals(WorkerWebSocketState.DISCONNECTED, manager.state.value)
+    }
+
+    @Test
+    fun stateEventSequenceResetsWhenInstanceChangesFromNull(): Unit = runBlocking {
+        val received = CopyOnWriteArrayList<WsStateEvent>()
+        val events = ArrayDeque(
+            listOf(
+                WsServerEvent.StateEvent(WsStateEvent("worker.capabilities.updated", null, testNodeId, 5L, "e5-null")),
+                WsServerEvent.StateEvent(WsStateEvent("worker.session.renewed", "inst-2", testNodeId, 1L, "e1-inst2")),
+                WsServerEvent.Closed(WsDisconnect(4401, "session_expired")),
+            ),
+        )
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                object : WebSocketConnection {
+                    override val ready = WsReadyInfo(testNodeId, "conn-seq", 20)
+                    override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                    override suspend fun readEvent(): WsServerEvent = events.removeFirst()
+                    override fun close(code: Int, reason: String) = Unit
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            onStateEvent = { received += it },
+            delayFn = { delay(5) },
+        )
+        manager.start(this)
+        withTimeout(1_000) { while (manager.state.value != WorkerWebSocketState.EXPIRED) delay(5) }
+        assertEquals(listOf("e5-null", "e1-inst2"), received.map { it.eventId })
+    }
+
     private fun readHttpHeaders(input: InputStream): Pair<String, Map<String, String>> {
         val out = ByteArrayOutputStream()
         var matched = 0
