@@ -935,3 +935,66 @@ temporary-database verification. Scheduling, task execution, bulk transfer,
 Windows UI, Android UI, and result aggregation remain unimplemented. This note
 records implementation status only and does not turn planned features into
 completed features.
+
+------------------------------------------------------------------------
+
+## 21. Performance-first desktop architecture addendum (ADR-010)
+
+This addendum records accepted architectural direction for the future Windows
+desktop application and cross-runtime boundaries. It does **not** claim that the
+Windows desktop application, Rust infrastructure, scheduler, or transfer engine
+are implemented yet.
+
+### Preferred technology direction
+
+-   **Windows desktop shell & native layer:** Tauri 2 + Rust (native Windows
+    integration, system monitoring, USB/ADB integration, bounded-memory
+    file-transfer infrastructure, process lifecycle management, background
+    native operations).
+-   **Desktop frontend:** React + TypeScript + Vite + Tailwind CSS + Zustand,
+    with **uPlot** as a lightweight telemetry charting option (dashboard, device
+    management, workload visualization, telemetry, transfer progress).
+-   **Coordinator & orchestration:** Python 3.15.2 + FastAPI + SQLite
+    (authoritative distributed scheduler, compatibility checks, ML integration
+    and execution coordination, task management, result aggregation, worker
+    communication).
+-   **Android worker:** Kotlin + Jetpack Compose (CPU-first device profiling,
+    pairing and connection management, Android-side task execution).
+-   **Communication:** REST and WebSockets.
+
+### Performance priorities
+
+1.  Lightweight application.
+2.  Low idle CPU and RAM consumption.
+3.  Fast and efficient file transfers.
+4.  Low-latency communication.
+5.  Efficient memory utilization.
+6.  Minimal background resource consumption.
+7.  Responsive user interface.
+8.  Scalable heterogeneous device support.
+
+### Constraints
+
+-   Python remains the authoritative distributed scheduler.
+-   Avoid duplicate functionality between Rust and Python (reconcile existing
+    `services/coordinator/adb.py` ownership before building Rust USB/ADB logic).
+-   Do not move ML execution into the frontend.
+-   Keep the Python coordinator independently managed initially.
+-   Prefer event-driven communication over unnecessary polling.
+-   Use bounded-memory streaming for large file transfers.
+-   Preserve existing security, pairing, registered-task execution, and
+    no-arbitrary-code-execution rules.
+-   Avoid unnecessary dependencies and background processes.
+-   Preserve the platform-neutral Master--Worker architecture.
+
+### Proposed performance targets (unverified; not measured results)
+
+-   Idle desktop CPU: below 1--2%.
+-   Idle desktop memory: below 150 MB.
+-   UI interaction latency: below 100 ms.
+-   Near-zero unnecessary background CPU activity.
+-   Bounded-memory file transfers.
+
+Future benchmarks must measure the **complete application** end-to-end, not just
+individual components. See `DECISIONS.md` (ADR-010) for rationale and open items
+requiring future investigation.

@@ -24,6 +24,13 @@ change:
 - FastAPI, Uvicorn, Pydantic v2, and SQLite.
 - Versioned HTTP/WebSocket protocol; HTTP streaming for binary data.
 - React + TypeScript and Tauri 2 for the Windows desktop application.
+  Preferred desktop direction (ADR-010, planned): Rust for native Windows
+  integration, system monitoring, USB/ADB, bounded-memory transfer
+  infrastructure, and process lifecycle; Vite, Tailwind CSS, Zustand, and
+  uPlot (lightweight telemetry charting option) for the frontend. Keep Python
+  as the authoritative scheduler, avoid duplicating Rust/Python functionality,
+  do not move ML execution into the frontend, and keep the coordinator
+  independently managed initially.
 - Kotlin + Jetpack Compose for the Android worker.
 - Initial Android workload execution is CPU-only. GPU acceleration is future
   scope and must use a separate optional backend; OpenGL ES UI support is not

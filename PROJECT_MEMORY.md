@@ -72,6 +72,33 @@ over TCP/HTTP; ADB/port forwarding as an initial USB option; SQLite; PyTorch,
 scikit-learn, and OpenCV on PC as needed; LiteRT or ONNX Runtime on Android only
 after exact compatibility testing; pytest and Android tests.
 
+Incremental performance-first desktop direction (ADR-010; architectural
+preference, **not yet implemented**):
+
+- **Rust + Tauri 2:** native Windows integration, system monitoring, USB/ADB
+  integration, bounded-memory file-transfer infrastructure, process lifecycle
+  management, and background native operations.
+- **React + TypeScript + Vite + Tailwind CSS + Zustand** (with **uPlot** as a
+  lightweight telemetry charting option): desktop UI, dashboard, device
+  management, workload visualization, telemetry, and transfer progress.
+- **Python 3.15.2 + FastAPI + SQLite:** remains the authoritative distributed
+  scheduler, compatibility checker, ML integration/coordination layer, task
+  manager, result aggregator, and worker communicator; keep the coordinator
+  independently managed initially.
+- **Kotlin + Jetpack Compose:** Android worker, device profiling, pairing and
+  connection management, and CPU-first Android-side task execution.
+- **Boundaries & priorities:** prioritize lightweight footprint, low idle CPU/RAM,
+  fast bounded-memory streaming transfers, low-latency event-driven
+  communication (REST + WebSockets over unnecessary polling), responsive UI,
+  minimal background resource use, and scalable heterogeneous support. Avoid
+  duplicating functionality between Rust and Python, never move ML execution
+  into the frontend, avoid unnecessary dependencies/background processes, and
+  preserve existing security and registered-task execution rules.
+- **Proposed targets (unverified, future full-app benchmarks):** idle desktop
+  CPU below 1–2%, idle desktop memory below 150 MB, UI interaction latency below
+  100 ms, near-zero unnecessary background CPU, and bounded-memory file
+  transfers. Measure the complete application, not just isolated components.
+
 Python 3.15.2 is the official runtime for the FastAPI coordinator and all
 Python-based worker components. Use `.venv` and verify dependency support before
 installation; do not silently downgrade to Python 3.11. The Windows Tauri and

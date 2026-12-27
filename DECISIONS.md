@@ -147,3 +147,68 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
 - **Rationale:** Reverse forwarding provides a low-infrastructure physical
   device test path while keeping the coordinator's unauthenticated development
   validation endpoint off the LAN.
+
+## ADR-010: Performance-First Windows Desktop Stack and Technology Boundaries
+
+- **Date:** 2026-12-27
+- **Status:** Accepted architectural direction (Windows desktop application not yet implemented)
+- **Context:** PocketCompute targets an 8 GB RAM Windows laptop alongside a
+  resource-constrained Android device. As planning advances toward the Windows
+  desktop application, the preferred stack, performance priorities, strict
+  cross-runtime boundaries, and proposed benchmark targets need to be recorded
+  without implying that the desktop shell is already implemented.
+- **Decision:** Adopt the following preferred open-source, free-of-cost
+  technology direction and layer boundaries:
+  - **Tauri 2 + Rust (desktop shell & native infrastructure):** native Windows
+    integration, system monitoring, USB/ADB integration, bounded-memory
+    file-transfer infrastructure, process lifecycle management, and background
+    native operations.
+  - **React + TypeScript + Vite + Tailwind CSS + Zustand (desktop UI):**
+    dashboard, device management, workload visualization, telemetry, and
+    transfer progress, with **uPlot** as a lightweight telemetry charting option.
+  - **Python 3.15.2 + FastAPI + SQLite (coordinator & ML orchestration):**
+    authoritative distributed workload scheduling, compatibility checks, ML
+    integration and execution coordination, task management, result aggregation,
+    worker communication, and local persistence.
+  - **Kotlin + Jetpack Compose (Android worker):** CPU-first Android worker,
+    device profiling, pairing and connection management, and Android-side task
+    execution (consistent with ADR-008).
+  - **Communication:** REST and WebSockets, preferring event-driven updates over
+    unnecessary polling, with bounded-memory streaming for large file transfers.
+- **Performance priorities:** (1) lightweight application, (2) low idle CPU and
+  RAM consumption, (3) fast and efficient file transfers, (4) low-latency
+  communication, (5) efficient memory utilization, (6) minimal background
+  resource consumption, (7) responsive UI, and (8) scalable heterogeneous
+  device support.
+- **Constraints:**
+  - Python remains the authoritative distributed scheduler.
+  - Avoid duplicating functionality between Rust and Python.
+  - Do not move ML execution into the frontend.
+  - Keep the Python coordinator independently managed initially.
+  - Prefer event-driven communication over unnecessary polling.
+  - Use bounded-memory streaming for large file transfers.
+  - Preserve existing security, pairing, registered-task execution, and
+    no-arbitrary-code-execution rules.
+  - Avoid unnecessary dependencies and background processes.
+  - Preserve the platform-neutral Master--Worker architecture.
+- **Proposed benchmark targets (unverified — NOT measured results):**
+  - Idle desktop CPU: below 1--2%.
+  - Idle desktop memory: below 150 MB.
+  - UI interaction latency: below 100 ms.
+  - Near-zero unnecessary background CPU activity.
+  - Bounded-memory file transfers.
+  - Future benchmarks must measure the **complete application** end-to-end, not
+    only isolated components.
+- **Open items for future investigation:**
+  - Reconcile USB/ADB ownership between Rust (`apps/windows-desktop`) and the
+    existing Python implementation (`services/coordinator/adb.py`) when the
+    desktop app is introduced, so functionality is not duplicated.
+  - Confirm Tauri--coordinator supervision and IPC design when moving beyond an
+    independently managed coordinator process.
+  - Validate uPlot integration, bundle size, and React/Zustand re-render cost
+    under live telemetry streams.
+  - Install Rust/Cargo/`rustup` (currently missing on the development host) and
+    measure full-application idle CPU/RAM on the 8 GB Windows laptop.
+- **Rationale:** Explicit boundaries and lightweight tooling protect the 8 GB
+  Windows host from unnecessary runtime overhead while keeping Python
+  authoritative for scheduling and ML coordination.
