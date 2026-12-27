@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import py_compile
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SCRIPT = REPO_ROOT / "scripts" / "setup_adb_path.ps1"
@@ -30,6 +33,7 @@ def _get_user_path() -> str | None:
     return res.stdout.rstrip("\r\n")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell 5.1")
 def test_setup_adb_path_script_parses_cleanly_in_powershell() -> None:
     assert SETUP_SCRIPT.is_file()
     parse_cmd = (
@@ -41,6 +45,7 @@ def test_setup_adb_path_script_parses_cleanly_in_powershell() -> None:
     assert res.returncode == 0, f"Parse errors:\n{res.stdout}\n{res.stderr}"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell 5.1")
 def test_setup_adb_path_dry_run_reports_would_add_for_fake_sdk(tmp_path: Path) -> None:
     fake_sdk = tmp_path / "fake-android-sdk"
     fake_adb = fake_sdk / "platform-tools" / "adb.exe"
@@ -66,6 +71,7 @@ def test_setup_adb_path_dry_run_reports_would_add_for_fake_sdk(tmp_path: Path) -
     assert after_user_path == before_user_path
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell 5.1")
 def test_setup_adb_path_dry_run_detects_already_present_user_path_entry() -> None:
     user_path = _get_user_path() or ""
     existing_entry = next((p.strip() for p in user_path.split(";") if p.strip()), "")
@@ -100,6 +106,7 @@ def test_setup_adb_path_dry_run_detects_already_present_user_path_entry() -> Non
         assert "[DryRun] Would append to User PATH:" in res.stdout
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell 5.1")
 def test_setup_adb_path_missing_sdk_fails_cleanly(tmp_path: Path) -> None:
     missing_sdk = tmp_path / "does-not-exist-sdk"
     res = _run_powershell(

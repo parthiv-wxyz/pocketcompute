@@ -18,7 +18,10 @@
     Bind address for the coordinator (default: 127.0.0.1).
 
 .PARAMETER Port
-    TCP port for the coordinator (default: 8000).
+    TCP port for the worker-facing coordinator listener (default: 8000).
+
+.PARAMETER AdminPort
+    TCP port for the loopback-only admin listener (default: 8001). Never exposed via ADB reverse.
 
 .PARAMETER Serial
     Optional explicit Android device serial (overrides POCKETCOMPUTE_ADB_SERIAL).
@@ -26,8 +29,12 @@
 .PARAMETER SkipReverse
     Skip configuring `adb reverse` before launch.
 
+.PARAMETER SkipAppLaunch
+    Skip automatically launching the Android worker app after the coordinator is healthy.
+
 .PARAMETER DryRun
-    Run discovery and validation checks without modifying PATH, reverse mappings, or starting the coordinator.
+    Run discovery and validation checks without modifying PATH, starting the ADB daemon,
+    configuring reverse mappings, launching the Android app, or starting the coordinator.
 
 .PARAMETER NoStart
     Run preflight checks (and optional reverse forwarding) without starting the coordinator.
@@ -39,8 +46,10 @@
 param(
     [string]$HostAddress = "127.0.0.1",
     [int]$Port = 8000,
+    [int]$AdminPort = 8001,
     [string]$Serial = "",
     [switch]$SkipReverse,
+    [switch]$SkipAppLaunch,
     [switch]$DryRun,
     [switch]$NoStart,
     [int]$HealthTimeoutSeconds = 20
@@ -404,6 +413,116 @@ function Invoke-PocketComputeReverseForward {
     return [PSCustomObject]@{ Status = "configured"; Serial = $targetSerial; Reason = "ok" }
 }
 
+function Test-AndroidPackageName {
+    param([string]$PackageName)
+    if ([string]::IsNullOrWhiteSpace($PackageName)) {
+        return $false
+    }
+    return ($PackageName -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')
+}
+
+function Invoke-PocketComputeAndroidAppLaunch {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AdbPath,
+        [AllowEmptyCollection()]
+        [object[]]$Devices = @(),
+        [string]$SelectedSerial = "",
+        [string]$PackageName = "com.pocketcompute.androidworker"
+    )
+
+    if (-not (Test-AndroidPackageName $PackageName)) {
+        Write-Warning "Invalid Android package name '$PackageName'; skipping automatic app launch."
+        return [PSCustomObject]@{ Status = "skipped"; Serial = $null; Reason = "invalid_package_name" }
+    }
+
+    # Only launch on a device that has completed USB-debugging authorization.
+    $authorized = @()
+    if ($null -ne $Devices) {
+        $authorized = @($Devices | Where-Object { $_.State -eq "device" })
+    }
+
+    $targetSerial = $null
+    $explicit = $SelectedSerial.Trim()
+
+    if ($explicit) {
+        if (-not (Test-AdbSerial $explicit)) {
+            Write-Warning "Selected Android serial '$explicit' is invalid; skipping automatic app launch."
+            return [PSCustomObject]@{ Status = "skipped"; Serial = $explicit; Reason = "invalid_serial" }
+        }
+        $match = $null
+        foreach ($device in $authorized) {
+            if ($device.Serial -eq $explicit) {
+                $match = $device
+                break
+            }
+        }
+        if ($null -eq $match) {
+            Write-Warning "Cannot launch PocketCompute: selected device '$explicit' is not connected and authorized."
+            return [PSCustomObject]@{ Status = "skipped"; Serial = $explicit; Reason = "selected_device_unavailable" }
+        }
+        $targetSerial = $match.Serial
+    }
+    elseif ($authorized.Count -eq 1) {
+        $targetSerial = $authorized[0].Serial
+    }
+    elseif ($authorized.Count -eq 0) {
+        Write-Host "[INFO] No authorized Android device available; skipping mobile app launch." -ForegroundColor Yellow
+        return [PSCustomObject]@{ Status = "skipped"; Serial = $null; Reason = "no_authorized_device" }
+    }
+    else {
+        Write-Warning "Multiple authorized Android devices detected. Set -Serial or POCKETCOMPUTE_ADB_SERIAL to select one; skipping automatic app launch."
+        return [PSCustomObject]@{ Status = "skipped"; Serial = $null; Reason = "multiple_authorized_devices" }
+    }
+
+    # PowerShell 7 can promote native stderr into an error record. ADB may emit
+    # harmless diagnostics on stderr, so preserve the caller preference locally.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+
+        Write-Host "`nChecking PocketCompute Android app on $targetSerial..." -ForegroundColor Cyan
+        $packageOutput = @(& $AdbPath -s $targetSerial shell pm path $PackageName 2>&1)
+        $packageExitCode = $LASTEXITCODE
+        $packageLines = @($packageOutput | ForEach-Object { ([string]$_).Trim() })
+        $hasPackage = @($packageLines | Where-Object { $_ -match '^package:' }).Count -gt 0
+
+        if ($packageExitCode -ne 0 -or -not $hasPackage) {
+            Write-Warning "PocketCompute Android app '$PackageName' is not installed on '$targetSerial'. Install the Android worker APK, then run the coordinator again."
+            return [PSCustomObject]@{ Status = "skipped"; Serial = $targetSerial; Reason = "app_not_installed" }
+        }
+
+        Write-Host "[OK] PocketCompute Android app is installed on $targetSerial." -ForegroundColor Green
+        Write-Host "Launching PocketCompute Android app..." -ForegroundColor Cyan
+
+        $launchOutput = @(
+            & $AdbPath -s $targetSerial shell monkey `
+                -p $PackageName `
+                -c android.intent.category.LAUNCHER 1 2>&1
+        )
+        $launchExitCode = $LASTEXITCODE
+
+        if ($launchExitCode -ne 0) {
+            $detail = ($launchOutput | Out-String).Trim()
+            Write-Warning "Could not launch PocketCompute on '$targetSerial'. ADB output: $detail"
+            return [PSCustomObject]@{ Status = "failed"; Serial = $targetSerial; Reason = "launch_failed" }
+        }
+
+        $launchText = ($launchOutput | Out-String).Trim()
+        if ($launchText -match 'No activities found|monkey aborted') {
+            Write-Warning "PocketCompute is installed, but Android did not find a launchable activity. Check the Android launcher activity and manifest. $launchText"
+            return [PSCustomObject]@{ Status = "failed"; Serial = $targetSerial; Reason = "no_launcher_activity" }
+        }
+
+        Write-Host "[OK] PocketCompute Android app launch requested on $targetSerial." -ForegroundColor Green
+        return [PSCustomObject]@{ Status = "launched"; Serial = $targetSerial; Reason = "ok" }
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+}
+
 function Wait-PocketComputeHealth {
     [CmdletBinding()]
     param(
@@ -472,6 +591,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $savedEnv = @{
         "POCKETCOMPUTE_HOST"       = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_HOST", "Process")
         "POCKETCOMPUTE_PORT"       = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_PORT", "Process")
+        "POCKETCOMPUTE_ADMIN_HOST" = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_ADMIN_HOST", "Process")
+        "POCKETCOMPUTE_ADMIN_PORT" = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_ADMIN_PORT", "Process")
         "POCKETCOMPUTE_USB_PORT"   = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_USB_PORT", "Process")
         "POCKETCOMPUTE_ADB_SERIAL" = [Environment]::GetEnvironmentVariable("POCKETCOMPUTE_ADB_SERIAL", "Process")
     }
@@ -483,8 +604,17 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ([string]::IsNullOrWhiteSpace($HostAddress)) {
                 throw "HostAddress must not be empty."
             }
+            if (-not (Test-LoopbackHost $HostAddress)) {
+                throw "HostAddress '$HostAddress' is not loopback. Local USB development transport requires loopback binding (127.0.0.1, ::1, or localhost)."
+            }
             if ($Port -lt 1 -or $Port -gt 65535) {
                 throw "Port must be between 1 and 65535."
+            }
+            if ($AdminPort -lt 1 -or $AdminPort -gt 65535) {
+                throw "AdminPort must be between 1 and 65535."
+            }
+            if ($AdminPort -eq $Port) {
+                throw "AdminPort ($AdminPort) must be different from Port ($Port)."
             }
             if ($HealthTimeoutSeconds -lt 1) {
                 throw "HealthTimeoutSeconds must be a positive integer."
@@ -498,10 +628,6 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Host "       POCKETCOMPUTE COORDINATOR" -ForegroundColor Cyan
             Write-Host "========================================`n" -ForegroundColor Cyan
 
-            if (-not (Test-LoopbackHost $HostAddress)) {
-                Write-Warning "HostAddress '$HostAddress' is not loopback. Local USB development transport has NO TLS."
-            }
-
             # 1. Python environment & dependencies
             $pythonInfo = Resolve-PocketComputePython -ProjectRoot $projectRoot
             Write-Host "[OK] Python ($($pythonInfo.Source)): $($pythonInfo.Version) [$($pythonInfo.Executable)]" -ForegroundColor Green
@@ -509,16 +635,26 @@ if ($MyInvocation.InvocationName -ne '.') {
                 Write-Warning "Expected Python 3.15.x (project baseline: 3.15.2); detected '$($pythonInfo.Version)'."
             }
 
-            # 2. Check coordinator port occupancy BEFORE adb reverse or starting coordinator
+            # 2. Check coordinator worker and admin port occupancy BEFORE adb reverse or starting coordinator
             $portOwner = Get-PocketComputePortOwner -Port $Port
             if ($null -ne $portOwner) {
-                Write-Host "[ERROR] Port $Port is already in use by PID $($portOwner.Pid) ($($portOwner.ProcessName))." -ForegroundColor Red
+                Write-Host "[ERROR] Worker port $Port is already in use by PID $($portOwner.Pid) ($($portOwner.ProcessName))." -ForegroundColor Red
                 Write-Host "        Detected via $($portOwner.Source). This script will NOT terminate existing processes." -ForegroundColor Yellow
                 Write-Host "        Stop the occupying process manually or pass a different -Port value." -ForegroundColor Yellow
                 $exitCode = 1
                 break
             }
-            Write-Host "[OK] Port $Port is available." -ForegroundColor Green
+            Write-Host "[OK] Worker port $Port is available." -ForegroundColor Green
+
+            $adminPortOwner = Get-PocketComputePortOwner -Port $AdminPort
+            if ($null -ne $adminPortOwner) {
+                Write-Host "[ERROR] Admin port $AdminPort is already in use by PID $($adminPortOwner.Pid) ($($adminPortOwner.ProcessName))." -ForegroundColor Red
+                Write-Host "        Detected via $($adminPortOwner.Source). This script will NOT terminate existing processes." -ForegroundColor Yellow
+                Write-Host "        Stop the occupying process manually or pass a different -AdminPort value." -ForegroundColor Yellow
+                $exitCode = 1
+                break
+            }
+            Write-Host "[OK] Admin port $AdminPort is available." -ForegroundColor Green
 
             # 3. ADB discovery reusing services.coordinator.adb.discover_adb_config()
             $adbInfo = Resolve-PocketComputeAdb -ProjectRoot $projectRoot -PythonExe $pythonInfo.Executable
@@ -538,6 +674,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
             }
 
+            $devices = @()
             $effectiveSerial = $Serial.Trim()
             if (-not $effectiveSerial -and $env:POCKETCOMPUTE_ADB_SERIAL) {
                 $effectiveSerial = $env:POCKETCOMPUTE_ADB_SERIAL.Trim()
@@ -551,51 +688,99 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
             else {
                 Write-Host "[OK] ADB ($($adbInfo.Source)): $($adbInfo.Executable) [$($adbInfo.Version)]" -ForegroundColor Green
-                & $adbInfo.Executable version | Out-Host
-                if ($LASTEXITCODE -ne 0) {
+                $previousAdbPreference = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    $adbVersionOutput = @(& $adbInfo.Executable version 2>&1)
+                    $adbVersionExitCode = $LASTEXITCODE
+                }
+                finally {
+                    $ErrorActionPreference = $previousAdbPreference
+                }
+                foreach ($line in $adbVersionOutput) {
+                    Write-Host ([string]$line)
+                }
+                if ($adbVersionExitCode -ne 0) {
                     throw "ADB version check failed."
                 }
 
-                Write-Host "`nChecking Android devices..." -ForegroundColor Cyan
-                $rawDevices = @(& $adbInfo.Executable devices -l 2>&1)
-                if ($LASTEXITCODE -ne 0) {
-                    $devErr = ($rawDevices | Out-String).Trim()
-                    throw "ADB device discovery failed: $devErr"
-                }
-
-                $devices = ConvertFrom-AdbDevicesOutput -Lines $rawDevices
-                if ($devices.Count -eq 0) {
-                    Write-Host "[INFO] No Android devices connected." -ForegroundColor Yellow
+                if ($DryRun) {
+                    Write-Host "[DryRun] Skipping ADB server initialization ('adb start-server'), device enumeration, and reverse forwarding." -ForegroundColor Cyan
                 }
                 else {
-                    foreach ($dev in $devices) {
-                        switch ($dev.State) {
-                            "device" { Write-Host "[OK] Authorized device: $($dev.Raw)" -ForegroundColor Green }
-                            "unauthorized" { Write-Host "[WARNING] Unauthorized device (approve USB debugging on phone): $($dev.Raw)" -ForegroundColor Yellow }
-                            "offline" { Write-Host "[WARNING] Offline device: $($dev.Raw)" -ForegroundColor Yellow }
-                            default { Write-Host "[WARNING] Unknown device state: $($dev.Raw)" -ForegroundColor Yellow }
+                    # Start or reuse the ADB server before asking it for connected devices.
+                    # A fresh ADB server normally prints "daemon not running; starting now";
+                    # that message is informational and must not terminate PowerShell.
+                    Write-Host "`nInitializing ADB server..." -ForegroundColor Cyan
+                    $previousAdbPreference = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = "Continue"
+                        $adbStartOutput = @(& $adbInfo.Executable start-server 2>&1)
+                        $adbStartExitCode = $LASTEXITCODE
+                    }
+                    finally {
+                        $ErrorActionPreference = $previousAdbPreference
+                    }
+
+                    foreach ($line in $adbStartOutput) {
+                        Write-Host ([string]$line)
+                    }
+                    if ($adbStartExitCode -ne 0) {
+                        $adbStartError = ($adbStartOutput | ForEach-Object { [string]$_ } | Out-String).Trim()
+                        throw "ADB server initialization failed (exit code $adbStartExitCode): $adbStartError"
+                    }
+                    Write-Host "[OK] ADB server is running or was started successfully." -ForegroundColor Green
+
+                    Write-Host "`nChecking Android devices..." -ForegroundColor Cyan
+                    $previousAdbPreference = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = "Continue"
+                        $rawDevices = @(& $adbInfo.Executable devices -l 2>&1)
+                        $devicesExitCode = $LASTEXITCODE
+                    }
+                    finally {
+                        $ErrorActionPreference = $previousAdbPreference
+                    }
+                    if ($devicesExitCode -ne 0) {
+                        $devErr = ($rawDevices | ForEach-Object { [string]$_ } | Out-String).Trim()
+                        throw "ADB device discovery failed: $devErr"
+                    }
+
+                    $devices = ConvertFrom-AdbDevicesOutput -Lines $rawDevices
+                    if ($devices.Count -eq 0) {
+                        Write-Host "[INFO] No Android devices connected." -ForegroundColor Yellow
+                    }
+                    else {
+                        foreach ($dev in $devices) {
+                            switch ($dev.State) {
+                                "device" { Write-Host "[OK] Authorized device: $($dev.Raw)" -ForegroundColor Green }
+                                "unauthorized" { Write-Host "[WARNING] Unauthorized device (approve USB debugging on phone): $($dev.Raw)" -ForegroundColor Yellow }
+                                "offline" { Write-Host "[WARNING] Offline device: $($dev.Raw)" -ForegroundColor Yellow }
+                                default { Write-Host "[WARNING] Unknown device state: $($dev.Raw)" -ForegroundColor Yellow }
+                            }
                         }
                     }
-                }
 
-                if ($SkipReverse) {
-                    Write-Host "[INFO] Skipping ADB reverse forwarding (-SkipReverse)." -ForegroundColor Gray
-                }
-                else {
-                    [void](Invoke-PocketComputeReverseForward -AdbPath $adbInfo.Executable -Devices $devices -Port $Port -SelectedSerial $effectiveSerial -DryRun:$DryRun)
+                    if ($SkipReverse) {
+                        Write-Host "[INFO] Skipping ADB reverse forwarding (-SkipReverse)." -ForegroundColor Gray
+                    }
+                    else {
+                        [void](Invoke-PocketComputeReverseForward -AdbPath $adbInfo.Executable -Devices $devices -Port $Port -SelectedSerial $effectiveSerial -DryRun:$DryRun)
+                    }
                 }
             }
 
             $displayHost = $HostAddress.Trim()
             $urlHost = if ($displayHost.Contains(":") -and -not $displayHost.StartsWith("[")) { "[$displayHost]" } else { $displayHost }
             $baseUrl = "http://${urlHost}:$Port"
+            $adminBaseUrl = "http://${urlHost}:$AdminPort"
             $healthUrl = "$baseUrl/health"
 
             Write-Host "`n========================================" -ForegroundColor Cyan
             Write-Host "         STARTUP CONFIGURATION" -ForegroundColor Cyan
             Write-Host "========================================" -ForegroundColor Cyan
             Write-Host "Coordinator : $baseUrl"
-            Write-Host "Admin       : $baseUrl/admin"
+            Write-Host "Admin       : $adminBaseUrl/admin"
             Write-Host "Health      : $healthUrl"
 
             if ($DryRun -or $NoStart) {
@@ -613,6 +798,8 @@ if ($MyInvocation.InvocationName -ne '.') {
 
             $env:POCKETCOMPUTE_HOST = $displayHost
             $env:POCKETCOMPUTE_PORT = [string]$Port
+            $env:POCKETCOMPUTE_ADMIN_HOST = $displayHost
+            $env:POCKETCOMPUTE_ADMIN_PORT = [string]$AdminPort
             $env:POCKETCOMPUTE_USB_PORT = [string]$Port
             if ($effectiveSerial) {
                 $env:POCKETCOMPUTE_ADB_SERIAL = $effectiveSerial
@@ -646,6 +833,19 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
 
             Write-Host "[OK] Coordinator is healthy at $healthUrl" -ForegroundColor Green
+
+            # Open the Android worker app after the backend is ready. A missing or
+            # disconnected phone is non-fatal: the Windows coordinator stays running.
+            if ($SkipAppLaunch) {
+                Write-Host "[INFO] Skipping Android app launch (-SkipAppLaunch)." -ForegroundColor Gray
+            }
+            elseif ($null -ne $adbInfo -and -not $DryRun) {
+                [void](Invoke-PocketComputeAndroidAppLaunch `
+                    -AdbPath $adbInfo.Executable `
+                    -Devices $devices `
+                    -SelectedSerial $effectiveSerial `
+                    -PackageName "com.pocketcompute.androidworker")
+            }
 
             while (-not $coordinatorProcess.HasExited) {
                 Start-Sleep -Milliseconds 300

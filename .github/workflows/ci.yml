@@ -1,4 +1,4 @@
-name: Python CI
+name: CI
 
 on:
   push:
@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 jobs:
-  coordinator:
-    name: Coordinator and protocol checks
+  coordinator-ubuntu:
+    name: Coordinator and protocol checks (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -48,3 +48,81 @@ jobs:
       - name: Check dependency consistency
         working-directory: ${{ github.workspace }}
         run: python -m pip check
+
+  coordinator-windows:
+    name: Coordinator and PowerShell script checks (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.15.2
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.15.2'
+          cache: pip
+          cache-dependency-path: services/coordinator/requirements.txt
+
+      - name: Show Python version
+        working-directory: ${{ github.workspace }}
+        run: python --version
+
+      - name: Install coordinator and test dependencies
+        working-directory: ${{ github.workspace }}
+        run: |
+          python -m pip install -r services/coordinator/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install pytest httpx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        working-directory: ${{ github.workspace }}
+        run: python -m pytest -v
+
+      - name: Compile Python sources
+        working-directory: ${{ github.workspace }}
+        run: python -m compileall -q shared services tests
+
+      - name: Check dependency consistency
+        working-directory: ${{ github.workspace }}
+        run: python -m pip check
+
+  android:
+    name: Android unit tests and debug build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK platform 35
+        working-directory: ${{ github.workspace }}
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "Android SDK environment variable not found." >&2
+            exit 1
+          fi
+          echo "Using Android SDK at $SDK_ROOT"
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            if [ -x "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --licenses > /dev/null || true
+              "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            else
+              echo "sdkmanager not found at $SDKMANAGER and Android API 35 SDK components are missing." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Run Android unit tests and assemble debug APK
+        working-directory: ${{ github.workspace }}
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon

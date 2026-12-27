@@ -7,14 +7,18 @@ import os
 import re
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell 5.1")
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = PROJECT_ROOT / "scripts" / "start_coordinator.ps1"
-PYTHON_EXE = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+_VENV_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+PYTHON_EXE = _VENV_PYTHON if _VENV_PYTHON.is_file() else Path(sys.executable)
 POWERSHELL = "powershell.exe"
 
 
@@ -52,10 +56,22 @@ def free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def make_fake_adb_cmd(tmp_path: Path, name: str, *, reverses: list[str] | None = None, reverse_exit: int = 0) -> tuple[Path, Path]:
-    """Create a fake adb.cmd shim that logs invocations and simulates version/reverse."""
+def make_fake_adb_cmd(
+    tmp_path: Path,
+    name: str,
+    *,
+    reverses: list[str] | None = None,
+    reverse_exit: int = 0,
+    pm_path_lines: list[str] | None = None,
+    pm_path_exit: int = 0,
+    monkey_lines: list[str] | None = None,
+    monkey_exit: int = 0,
+) -> tuple[Path, Path]:
+    """Create a fake adb.cmd shim that logs invocations and simulates adb subcommands."""
     log_file = tmp_path / f"{name}.log"
     state_lines = "\n".join(f"echo {line}" for line in (reverses or []))
+    pm_lines = "\n".join(f"echo {line}" for line in (pm_path_lines or []))
+    mk_lines = "\n".join(f"echo {line}" for line in (monkey_lines or []))
     cmd_path = tmp_path / f"{name}.cmd"
     cmd_path.write_text(
         "@echo off\n"
@@ -65,12 +81,27 @@ def make_fake_adb_cmd(tmp_path: Path, name: str, *, reverses: list[str] | None =
         "  echo Version 35.0.2-test\n"
         "  exit /b 0\n"
         ")\n"
+        'if "%1"=="start-server" (\n'
+        "  exit /b 0\n"
+        ")\n"
+        'if "%1"=="devices" (\n'
+        "  echo List of devices attached\n"
+        "  exit /b 0\n"
+        ")\n"
         'if "%1"=="-s" if "%3"=="reverse" if "%4"=="--list" (\n'
         f"{state_lines}\n"
         "  exit /b 0\n"
         ")\n"
         'if "%1"=="-s" if "%3"=="reverse" (\n'
         f"  exit /b {reverse_exit}\n"
+        ")\n"
+        'if "%1"=="-s" if "%3"=="shell" if "%4"=="pm" if "%5"=="path" (\n'
+        f"{pm_lines}\n"
+        f"  exit /b {pm_path_exit}\n"
+        ")\n"
+        'if "%1"=="-s" if "%3"=="shell" if "%4"=="monkey" (\n'
+        f"{mk_lines}\n"
+        f"  exit /b {monkey_exit}\n"
         ")\n"
         "exit /b 0\n",
         encoding="ascii",
@@ -130,20 +161,26 @@ def test_clear_startup_env_removes_token_restores_saved_and_keeps_unrelated():
         $env:POCKETCOMPUTE_ADMIN_TOKEN = "ephemeral-secret"
         $env:POCKETCOMPUTE_HOST = "0.0.0.0"
         $env:POCKETCOMPUTE_PORT = "19999"
+        $env:POCKETCOMPUTE_ADMIN_HOST = "0.0.0.0"
+        $env:POCKETCOMPUTE_ADMIN_PORT = "19998"
         $env:POCKETCOMPUTE_ADB_SERIAL = "temp-serial"
         $env:UNRELATED_KEEP_ME = "still-here"
         $saved = @{
             "POCKETCOMPUTE_HOST"       = "127.0.0.1"
             "POCKETCOMPUTE_PORT"       = $null
+            "POCKETCOMPUTE_ADMIN_HOST" = "127.0.0.1"
+            "POCKETCOMPUTE_ADMIN_PORT" = $null
             "POCKETCOMPUTE_ADB_SERIAL" = $null
         }
         Clear-PocketComputeStartupEnv -SavedEnv $saved
         [PSCustomObject]@{
-            token     = $env:POCKETCOMPUTE_ADMIN_TOKEN
-            host      = $env:POCKETCOMPUTE_HOST
-            port      = $env:POCKETCOMPUTE_PORT
-            serial    = $env:POCKETCOMPUTE_ADB_SERIAL
-            unrelated = $env:UNRELATED_KEEP_ME
+            token      = $env:POCKETCOMPUTE_ADMIN_TOKEN
+            host       = $env:POCKETCOMPUTE_HOST
+            port       = $env:POCKETCOMPUTE_PORT
+            admin_host = $env:POCKETCOMPUTE_ADMIN_HOST
+            admin_port = $env:POCKETCOMPUTE_ADMIN_PORT
+            serial     = $env:POCKETCOMPUTE_ADB_SERIAL
+            unrelated  = $env:UNRELATED_KEEP_ME
         } | ConvertTo-Json -Compress
         """,
         env=env,
@@ -153,6 +190,8 @@ def test_clear_startup_env_removes_token_restores_saved_and_keeps_unrelated():
     assert data["token"] is None
     assert data["host"] == "127.0.0.1"
     assert data["port"] is None
+    assert data["admin_host"] == "127.0.0.1"
+    assert data["admin_port"] is None
     assert data["serial"] is None
     assert data["unrelated"] == "still-here"
 
@@ -459,9 +498,10 @@ def test_occupied_port_detected_and_not_killed():
         run_env.pop("POCKETCOMPUTE_ADMIN_TOKEN", None)
         run_env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
         run_env["TEST_PORT"] = str(port)
+        run_env["TEST_ADMIN_PORT"] = str(free_loopback_port())
         res = run_ps(
             """
-            & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -SkipReverse
+            & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -AdminPort ([int]$env:TEST_ADMIN_PORT) -SkipReverse
             $code = $LASTEXITCODE
             Write-Output "TOKEN_AFTER=$($env:POCKETCOMPUTE_ADMIN_TOKEN)"
             exit $code
@@ -482,15 +522,17 @@ def test_occupied_port_detected_and_not_killed():
 
 def test_invalid_explicit_adb_path_exits_nonzero_without_leaking_token(tmp_path: Path):
     port = free_loopback_port()
+    admin_port = free_loopback_port()
     env = os.environ.copy()
     env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
     env["TEST_PORT"] = str(port)
+    env["TEST_ADMIN_PORT"] = str(admin_port)
     env["POCKETCOMPUTE_ADB_PATH"] = str(tmp_path / "nonexistent_adb.exe")
     env.pop("POCKETCOMPUTE_ADMIN_TOKEN", None)
 
     result = run_ps(
         """
-        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -SkipReverse
+        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -AdminPort ([int]$env:TEST_ADMIN_PORT) -SkipReverse
         $code = $LASTEXITCODE
         Write-Output "TOKEN_AFTER=$($env:POCKETCOMPUTE_ADMIN_TOKEN)"
         exit $code
@@ -511,9 +553,11 @@ def test_invalid_port_and_empty_host_exit_nonzero(args: list[str]):
 
 def test_premature_child_exit_cleans_up_without_leaving_token(tmp_path: Path):
     port = free_loopback_port()
+    admin_port = free_loopback_port()
     env = os.environ.copy()
     env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
     env["TEST_PORT"] = str(port)
+    env["TEST_ADMIN_PORT"] = str(admin_port)
     # Point database path to an existing directory so SQLite initialization fails immediately.
     env["POCKETCOMPUTE_DATABASE"] = str(tmp_path)
     env["POCKETCOMPUTE_USB_AUTO_MONITOR"] = "false"
@@ -521,7 +565,7 @@ def test_premature_child_exit_cleans_up_without_leaving_token(tmp_path: Path):
 
     result = run_ps(
         """
-        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -SkipReverse -HealthTimeoutSeconds 5
+        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -AdminPort ([int]$env:TEST_ADMIN_PORT) -SkipReverse -HealthTimeoutSeconds 5
         $code = $LASTEXITCODE
         Write-Output "TOKEN_AFTER=$($env:POCKETCOMPUTE_ADMIN_TOKEN)"
         exit $code
@@ -587,3 +631,200 @@ def test_static_security_and_ps51_compatibility():
     )
     assert tok_check.returncode == 0, tok_check.stdout + tok_check.stderr
     assert "TOKENS_OK" in tok_check.stdout
+
+
+def test_android_app_launch_authorized_single_device(tmp_path: Path):
+    fake_adb, log_file = make_fake_adb_cmd(
+        tmp_path,
+        "adb_launch_ok",
+        pm_path_lines=["package:/data/app/com.pocketcompute.androidworker/base.apk"],
+        monkey_lines=["Events injected: 1"],
+    )
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    env["TEST_ADB"] = str(fake_adb)
+    result = run_ps(
+        """
+        . $env:TEST_SCRIPT_PATH
+        $devices = @([PSCustomObject]@{ Serial = "dev-1"; State = "device"; Raw = "dev-1 device" })
+        Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices $devices -PackageName "com.pocketcompute.androidworker" | ConvertTo-Json -Compress
+        """,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["Status"] == "launched"
+    assert out["Serial"] == "dev-1"
+    log_text = log_file.read_text(encoding="ascii")
+    assert "shell pm path com.pocketcompute.androidworker" in log_text
+    assert "shell monkey -p com.pocketcompute.androidworker -c android.intent.category.LAUNCHER 1" in log_text
+
+
+def test_android_app_launch_not_installed_skips_even_with_non_package_noise(tmp_path: Path):
+    fake_adb, log_file = make_fake_adb_cmd(
+        tmp_path,
+        "adb_launch_missing",
+        pm_path_lines=["WARNING: harmless stdout diagnostic"],
+        pm_path_exit=0,
+    )
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    env["TEST_ADB"] = str(fake_adb)
+    result = run_ps(
+        """
+        . $env:TEST_SCRIPT_PATH
+        $devices = @([PSCustomObject]@{ Serial = "dev-1"; State = "device"; Raw = "dev-1 device" })
+        Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices $devices | ConvertTo-Json -Compress
+        """,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["Status"] == "skipped"
+    assert out["Reason"] == "app_not_installed"
+    assert "shell monkey" not in log_file.read_text(encoding="ascii")
+
+
+def test_android_app_launch_no_launcher_activity_fails(tmp_path: Path):
+    fake_adb, _ = make_fake_adb_cmd(
+        tmp_path,
+        "adb_launch_no_act",
+        pm_path_lines=["package:/data/app/com.pocketcompute.androidworker/base.apk"],
+        monkey_lines=["** No activities found to run, monkey aborted."],
+        monkey_exit=0,
+    )
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    env["TEST_ADB"] = str(fake_adb)
+    result = run_ps(
+        """
+        . $env:TEST_SCRIPT_PATH
+        $devices = @([PSCustomObject]@{ Serial = "dev-1"; State = "device"; Raw = "dev-1 device" })
+        Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices $devices | ConvertTo-Json -Compress
+        """,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["Status"] == "failed"
+    assert out["Reason"] == "no_launcher_activity"
+
+
+def test_android_app_launch_multiple_and_no_devices_skip(tmp_path: Path):
+    fake_adb, log_file = make_fake_adb_cmd(tmp_path, "adb_launch_skip")
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    env["TEST_ADB"] = str(fake_adb)
+    result = run_ps(
+        """
+        . $env:TEST_SCRIPT_PATH
+        $multi = @(
+            [PSCustomObject]@{ Serial = "dev-1"; State = "device"; Raw = "dev-1 device" },
+            [PSCustomObject]@{ Serial = "dev-2"; State = "device"; Raw = "dev-2 device" }
+        )
+        $r1 = Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices $multi
+        $r2 = Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices @()
+        @($r1, $r2) | ConvertTo-Json -Compress
+        """,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    r1, r2 = json.loads(result.stdout.strip().splitlines()[-1])
+    assert r1["Status"] == "skipped" and r1["Reason"] == "multiple_authorized_devices"
+    assert r2["Status"] == "skipped" and r2["Reason"] == "no_authorized_device"
+    assert not log_file.exists()
+
+
+@pytest.mark.parametrize("bad_pkg", ["", "com;id", "com/evil", "../app", "single", "1bad.pkg"])
+def test_android_app_launch_rejects_invalid_package_name(tmp_path: Path, bad_pkg: str):
+    fake_adb, log_file = make_fake_adb_cmd(tmp_path, "adb_launch_badpkg")
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    env["TEST_ADB"] = str(fake_adb)
+    env["TEST_BAD_PKG"] = bad_pkg
+    result = run_ps(
+        """
+        . $env:TEST_SCRIPT_PATH
+        $devices = @([PSCustomObject]@{ Serial = "dev-1"; State = "device"; Raw = "dev-1 device" })
+        Invoke-PocketComputeAndroidAppLaunch -AdbPath $env:TEST_ADB -Devices $devices -PackageName $env:TEST_BAD_PKG | ConvertTo-Json -Compress
+        """,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["Status"] == "skipped"
+    assert out["Reason"] == "invalid_package_name"
+    assert not log_file.exists()
+
+
+def test_skip_app_launch_switch_and_dry_run_skips_adb_start_server(tmp_path: Path):
+    fake_adb, log_file = make_fake_adb_cmd(tmp_path, "adb_dry_run")
+    port = free_loopback_port()
+    admin_port = free_loopback_port()
+    env = os.environ.copy()
+    env["POCKETCOMPUTE_ADB_PATH"] = str(fake_adb)
+    result = run_script(
+        ["-Port", str(port), "-AdminPort", str(admin_port), "-DryRun", "-SkipAppLaunch"],
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"http://127.0.0.1:{admin_port}/admin" in result.stdout
+    log_text = log_file.read_text(encoding="ascii") if log_file.exists() else ""
+    assert "start-server" not in log_text
+    assert "reverse" not in log_text
+    assert "monkey" not in log_text
+
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "if ($SkipAppLaunch)" in source
+    assert "elseif ($null -ne $adbInfo -and -not $DryRun)" in source
+
+
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "192.168.1.10", "::", "example.com"])
+def test_non_loopback_host_fails_closed(bad_host: str):
+    result = run_script(["-HostAddress", bad_host, "-SkipReverse", "-DryRun"])
+    assert result.returncode != 0
+    assert "loopback" in (result.stdout + result.stderr).lower()
+
+
+def test_admin_port_default_conflict_and_occupancy():
+    # Default AdminPort is 8001.
+    env = os.environ.copy()
+    env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
+    default_check = run_ps(
+        r"""
+        $cmd = Get-Command $env:TEST_SCRIPT_PATH
+        $param = $cmd.Parameters['AdminPort']
+        $ast = (Get-Content -Raw $env:TEST_SCRIPT_PATH)
+        if ($ast -match '\[int\]\$AdminPort\s*=\s*(\d+)') {
+            Write-Output $Matches[1]
+        } else {
+            exit 1
+        }
+        """,
+        env=env,
+    )
+    assert default_check.returncode == 0, default_check.stdout + default_check.stderr
+    assert default_check.stdout.strip() == "8001"
+
+    # Equal Port and AdminPort must fail non-zero.
+    conflict = run_script(["-Port", "18001", "-AdminPort", "18001", "-SkipReverse", "-DryRun"])
+    assert conflict.returncode != 0
+    assert "different" in (conflict.stdout + conflict.stderr).lower()
+
+    # Occupied AdminPort must be detected and NOT killed.
+    worker_port = free_loopback_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        admin_port = int(listener.getsockname()[1])
+        my_pid = os.getpid()
+
+        res = run_script(["-Port", str(worker_port), "-AdminPort", str(admin_port), "-SkipReverse", "-DryRun"])
+        assert res.returncode != 0
+        assert str(admin_port) in res.stdout
+        assert str(my_pid) in res.stdout
+
+        with socket.create_connection(("127.0.0.1", admin_port), timeout=2) as client:
+            conn, _ = listener.accept()
+            conn.close()
+            assert client is not None
