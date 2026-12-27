@@ -416,8 +416,24 @@ Completed prior to Stage 4 (no Stage 4 execution/scheduler work started):
     (`CoordinatorIdentityVerifierTest`: 4, `WorkerAuthTest`: 26,
     `CoordinatorConnectivityTest`: 43, `WorkerWebSocketTest`: 17,
     `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
-  - Physical-device check (Infinix X6815B `0788731237162842`): USB detection
-    and `adb reverse tcp:8000 tcp:8000` verified read-only; live E2E of the
-    hardened APK/dual-listener coordinator is **NOT VERIFIED** because a
-    pre-existing coordinator process (PID `11780`) is running on
-    `127.0.0.1:8000` and was intentionally left undisturbed.
+  - **Final physical-device E2E verification (2026-12-27, Infinix X6815B `0788731237162842`):**
+    - Stopped confirmed old single-listener coordinator (PID `11780` / shim `6164`).
+    - Started hardened dual-listener coordinator via `scripts/start_coordinator.ps1 -SkipAppLaunch`: worker `127.0.0.1:8000`, admin `127.0.0.1:8001` (never passed to `adb reverse`).
+    - Confirmed worker `/api/v1/handshake` advertises worker routes only + ECDSA P-256 SPKI & fingerprint `sha256:1283809cae52533c12f4bf9c6f60b5b2421060511826f9ce6ee851d830addeb0`; admin routes return `404` on `:8000`; `/admin` serves CSP nonce + `X-Frame-Options: DENY` + `nosniff` + `no-store` on `:8001`; non-ASCII admin token returns `401`; bad `Host`/cross `Origin` return `403`; 70 KiB POST body returns `413`; `POST /api/v1/auth/challenge` signature verifies; `data/coordinator_identity_p256.pem` ACL restricted to current user (`PARTHIV\ppart:(F)`).
+    - Live SQLite DB migrated cleanly `user_version: 0 -> 2`, preserving node `android-e2bb5ed951fbde09e2d7aee9b3682d3c` and active session `5db0c30f-5c80-4798-a8e4-37469c61adbb`.
+    - Installed hardened debug APK in place (`adb install -r`, preserving `firstInstallTime=2026-12-22 21:47:38`, node ID, and Keystore credentials). Pre-pin UI displayed the exact matching fingerprint and refused to send bearer credentials (`Control channel: DISCONNECTED`, coordinator showed `connected: false`).
+    - After owner-approved **Trust & Pin Coordinator**: `AUTHENTICATED`, `Control channel: CONNECTED`, fresh `Last heartbeat ack`, same session `5db0c30f-5c80-4798-a8e4-37469c61adbb` (`2026-12-28T05:58:07.987028Z`), no re-pairing.
+    - Controlled coordinator restart (`instance_id` `52e0c5e2...` -> `f9a0f382...`, identity key SHA-256 unchanged): automatic reconnection in ~1 s, same node & session reused, fresh `Last heartbeat ack`, `status='available'`, `availability_state='active'`, `execution_load='idle'`, `connected=true`, `session_active=true`.
+    - Logcat scan (`3302` lines): `has_admin_token=False`, `has_bearer_literal=False`, `has_fatal_pocketcompute=False`. Coordinator sanitized log: `token_leaked_in_log=False`.
+    - Isolated live Uvicorn renewal smoke test (ephemeral ports `18100`/`18101`, temp SQLite DB): challenge verify, missing SAS `409`, SAS confirm `200`, claim, `X-Idempotency-Key` renew + retry, old-token `401` on `/sessions/me`, confirm closes grace, single active session, immediate admin revoke (`PASS`).
+  - **Verification fixes & final regression (`4d6b7bf`, `e4b8c17`):**
+    - Fixed `SessionCleanupGate._last_cleanup = None` (previously `0.0`, skipping first cleanup on fresh CI VMs with monotonic uptime `< 60s`) + regression test.
+    - Isolated `test_premature_child_exit_cleans_up_without_leaving_token` from real `adb start-server` daemon handles on `windows-latest`; added job `timeout-minutes` guards in `.github/workflows/ci.yml`.
+    - Added `*.pem` and `data/` to `.gitignore` (`e4b8c17`) so local ECDSA identity private keys cannot be accidentally committed.
+    - Local Python 3.15.2 `pytest -v`: **256 passed, 1 warning in 162.70s** (`compileall`, `pip check`, `git diff --check` all exit 0).
+    - Local Android `:app:testDebugUnitTest :app:assembleDebug`: **BUILD SUCCESSFUL** (**94 passed, 0 failed, 0 errors, 0 skipped**).
+  - **Remote GitHub Actions CI (run `52141845172`, commit `e4b8c17`):**
+    - `Coordinator and protocol checks (Ubuntu)` (`161233758395`): **success** in `39s` (`218 passed, 38 skipped, 1 warning in 13.76s`).
+    - `Coordinator and PowerShell script checks (Windows)` (`161233757284`): **success** in `2m14s` (`255 passed, 1 skipped, 1 warning in 65.11s`; skipped `test_backup_copy_of_repo_database_preserves_original` because `data/` is gitignored).
+    - `Android unit tests and debug build` (`161233755691`): **success** in `1m22s` on rerun (initial attempt hit a pre-existing timing race in `CoordinatorConnectivityTest.backgroundForegroundTransitionsPreserveManualDisconnect`, where `reconnected.complete(Unit)` fires before `state` transitions to `CONNECTED` — noted as a Low test-reliability item).
+  - **Final status:** All Foundation Hardening acceptance gates **PASSED**; ready for owner authorization to begin **Stage 4 — Workload Execution Framework**.
