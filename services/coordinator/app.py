@@ -861,6 +861,32 @@ def create_app(
         ws_connected_published = False
         close_code: int | None = None
         close_reason = "client_disconnect"
+
+        def _finalize_connection_if_current(*, reason: str | None = None) -> bool:
+            removed = app.state.connections.remove_if_current(connection.connection_id, node_id)
+            if not removed:
+                return False
+            disconnect_time = utc_now()
+            # Persist offline synchronously with no suspension point so task
+            # cancellation during disconnect/shutdown cannot leave the DB stuck
+            # at "busy"/"available" after removing the connection from the
+            # registry, and so a replacement connection cannot interleave.
+            database.update_heartbeat(node_id, "offline", disconnect_time)
+            if ws_connected_published:
+                event_payload: dict[str, object] = {
+                    "connection_id": connection.connection_id,
+                    "status": "offline",
+                }
+                if reason is not None:
+                    event_payload["reason"] = reason
+                event_hub.publish(
+                    "worker.websocket.disconnected",
+                    node_id=node_id,
+                    payload=event_payload,
+                    occurred_at=disconnect_time,
+                )
+            return True
+
         try:
             refreshed, refresh_error_code, _ = await asyncio.to_thread(
                 authenticate_token_with_reason, database, token, app.state.session_cleanup
@@ -869,16 +895,7 @@ def create_app(
                 reason = refresh_error_code or "invalid_authentication"
                 close_code = 4401
                 close_reason = reason
-                if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                    disconnect_time = utc_now()
-                    if ws_connected_published:
-                        event_hub.publish(
-                            "worker.websocket.disconnected",
-                            node_id=node_id,
-                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": reason},
-                            occurred_at=disconnect_time,
-                        )
-                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                _finalize_connection_if_current(reason=reason)
                 logger.warning(
                     "WS post-accept auth rejected node_id=%s connection_id=%s code=4401 reason=%s",
                     node_id,
@@ -890,16 +907,7 @@ def create_app(
             if refreshed.session_id != principal.session_id or refreshed.node["node_id"] != node_id:
                 close_code = 4401
                 close_reason = "session_revoked"
-                if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                    disconnect_time = utc_now()
-                    if ws_connected_published:
-                        event_hub.publish(
-                            "worker.websocket.disconnected",
-                            node_id=node_id,
-                            payload={"connection_id": connection.connection_id, "status": "offline", "reason": "session_revoked"},
-                            occurred_at=disconnect_time,
-                        )
-                    await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                _finalize_connection_if_current(reason="session_revoked")
                 logger.warning(
                     "WS post-accept session changed node_id=%s connection_id=%s code=4401 reason=session_revoked",
                     node_id,
@@ -1011,16 +1019,7 @@ def create_app(
                     reason = current_error_code or "invalid_authentication"
                     close_code = 4401
                     close_reason = reason
-                    if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                        disconnect_time = utc_now()
-                        if ws_connected_published:
-                            event_hub.publish(
-                                "worker.websocket.disconnected",
-                                node_id=node_id,
-                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": reason},
-                                occurred_at=disconnect_time,
-                            )
-                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                    _finalize_connection_if_current(reason=reason)
                     logger.info(
                         "WS heartbeat auth failed node_id=%s connection_id=%s code=4401 reason=%s",
                         node_id,
@@ -1032,16 +1031,7 @@ def create_app(
                 if current_principal.session_id != principal.session_id or current_principal.node["node_id"] != node_id:
                     close_code = 4401
                     close_reason = "session_revoked"
-                    if app.state.connections.remove_if_current(connection.connection_id, node_id):
-                        disconnect_time = utc_now()
-                        if ws_connected_published:
-                            event_hub.publish(
-                                "worker.websocket.disconnected",
-                                node_id=node_id,
-                                payload={"connection_id": connection.connection_id, "status": "offline", "reason": "session_revoked"},
-                                occurred_at=disconnect_time,
-                            )
-                        await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
+                    _finalize_connection_if_current(reason="session_revoked")
                     logger.info(
                         "WS heartbeat session rotated/revoked node_id=%s connection_id=%s code=4401",
                         node_id,
@@ -1115,7 +1105,7 @@ def create_app(
         except (OSError, RuntimeError):
             close_reason = "transport_error"
         finally:
-            removed = app.state.connections.remove_if_current(connection.connection_id, node_id)
+            removed = _finalize_connection_if_current()
             logger.info(
                 "WS closed node_id=%s connection_id=%s code=%s reason=%s current=%s",
                 node_id,
@@ -1124,16 +1114,6 @@ def create_app(
                 close_reason,
                 removed,
             )
-            if removed:
-                disconnect_time = utc_now()
-                if ws_connected_published:
-                    event_hub.publish(
-                        "worker.websocket.disconnected",
-                        node_id=node_id,
-                        payload={"connection_id": connection.connection_id, "status": "offline"},
-                        occurred_at=disconnect_time,
-                    )
-                await asyncio.to_thread(database.update_heartbeat, node_id, "offline", disconnect_time)
 
     return app
 

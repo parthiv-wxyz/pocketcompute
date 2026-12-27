@@ -343,7 +343,112 @@ def test_websocket_typed_error_and_reconnect_race_does_not_mark_new_connection_o
             assert websocket.receive_json()["type"] == "error"
             websocket.send_json(heartbeat_payload("busy"))
             assert websocket.receive_json()["type"] == "heartbeat.ack"
+            assert app.state.database.get_node("android-1")["status"] == "busy"
     assert app.state.database.get_node("android-1")["status"] == "offline"
+    assert app.state.connections.has_current("android-1") is False
+
+
+@pytest.mark.parametrize("status", ["busy", "available", "paused"])
+def test_websocket_disconnect_after_heartbeat_marks_node_offline_and_emits_event(app, status: str):
+    token, _, _ = pair(app)
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as websocket:
+            ready = websocket.receive_json()
+            connection_id = ready["payload"]["connection_id"]
+            websocket.send_json(heartbeat_payload(status))
+            assert websocket.receive_json()["type"] == "heartbeat.ack"
+            assert app.state.database.get_node("android-1")["status"] == status
+            assert app.state.connections.has_current("android-1") is True
+    assert app.state.database.get_node("android-1")["status"] == "offline"
+    assert app.state.connections.has_current("android-1") is False
+    events = [
+        ev for ev in app.state.events.recent_events(limit=50)
+        if ev.node_id == "android-1" and ev.event_type == "worker.websocket.disconnected"
+    ]
+    assert len(events) == 1
+    assert events[0].payload["connection_id"] == connection_id
+    assert events[0].payload["status"] == "offline"
+
+
+def test_websocket_disconnect_cleanup_is_idempotent_and_reconnect_restores_online(app):
+    token, _, _ = pair(app)
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws1:
+            ready1 = ws1.receive_json()
+            conn1_id = ready1["payload"]["connection_id"]
+            ws1.send_json(heartbeat_payload("busy"))
+            assert ws1.receive_json()["type"] == "heartbeat.ack"
+            assert app.state.database.get_node("android-1")["status"] == "busy"
+        assert app.state.database.get_node("android-1")["status"] == "offline"
+        # Duplicate cleanup for an already-removed connection must be a no-op.
+        assert app.state.connections.remove_if_current(conn1_id, "android-1") is False
+        assert app.state.database.get_node("android-1")["status"] == "offline"
+        disconnect_events = [
+            ev for ev in app.state.events.recent_events(limit=50)
+            if ev.node_id == "android-1" and ev.event_type == "worker.websocket.disconnected"
+        ]
+        assert len(disconnect_events) == 1
+
+        # Reconnect after disconnect restores online state and registry tracking.
+        with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws2:
+            ready2 = ws2.receive_json()
+            assert ready2["payload"]["connection_id"] != conn1_id
+            assert app.state.database.get_node("android-1")["status"] == "available"
+            assert app.state.connections.has_current("android-1") is True
+            ws2.send_json(heartbeat_payload("busy"))
+            assert ws2.receive_json()["type"] == "heartbeat.ack"
+            assert app.state.database.get_node("android-1")["status"] == "busy"
+        assert app.state.database.get_node("android-1")["status"] == "offline"
+        assert app.state.connections.has_current("android-1") is False
+
+
+def test_websocket_disconnect_persists_offline_under_immediate_task_cancellation(app):
+    """Repeated rapid context-manager exits (which trigger cancel immediately) never stay busy."""
+    token, _, _ = pair(app)
+    with TestClient(app) as client:
+        for _ in range(15):
+            with client.websocket_connect("/api/v1/ws/worker/android-1", headers={"Authorization": f"Bearer {token}"}) as ws:
+                ws.receive_json()
+                ws.send_text("not-json")
+                assert ws.receive_json()["type"] == "error"
+                ws.send_json(heartbeat_payload("busy"))
+                assert ws.receive_json()["type"] == "heartbeat.ack"
+            assert app.state.database.get_node("android-1")["status"] == "offline"
+            assert app.state.connections.has_current("android-1") is False
+
+
+def test_websocket_and_transport_disconnect_events_remain_distinct(tmp_path: Path):
+    import subprocess
+    from services.coordinator.adb import AdbClient, AdbConfig, UsbTransportManager
+
+    class FakeAdbRunner:
+        def __init__(self) -> None:
+            self.connected = True
+
+        def __call__(self, args, **kwargs):
+            if args[1:3] == ["devices", "-l"]:
+                out = "List of devices attached\nSER123\tdevice\n" if self.connected else "List of devices attached\n"
+                return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+            if args[-2:] == ["reverse", "--list"]:
+                return subprocess.CompletedProcess(args, 0, stdout="UsbFfs tcp:8000 tcp:8000\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    runner = FakeAdbRunner()
+    manager = UsbTransportManager(AdbClient(AdbConfig(executable="adb", reverse_port=8000), runner=runner))
+    cfg = CoordinatorConfig(database_path=tmp_path / "events.sqlite3", admin_token=ADMIN)
+    evt_app = create_app(config=cfg)
+    manager.set_state_change_callback(
+        lambda forwarded, snap: evt_app.state.events.publish(
+            "worker.transport.connected" if forwarded else "worker.transport.disconnected",
+            payload={"state": snap.get("state"), "forwarded": forwarded},
+        )
+    )
+    manager.reconcile()
+    runner.connected = False
+    manager.mark_disconnected(reason="usb_unplugged")
+    types = [ev.event_type for ev in evt_app.state.events.recent_events(limit=20)]
+    assert "worker.transport.connected" in types
+    assert "worker.transport.disconnected" in types
 
 
 def test_application_websocket_reconnect_does_not_allow_old_disconnect_to_mark_new_offline(tmp_path: Path):
