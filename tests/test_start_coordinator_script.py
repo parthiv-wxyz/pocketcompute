@@ -552,12 +552,14 @@ def test_invalid_port_and_empty_host_exit_nonzero(args: list[str]):
 
 
 def test_premature_child_exit_cleans_up_without_leaving_token(tmp_path: Path):
+    fake_adb, _ = make_fake_adb_cmd(tmp_path, "adb_premature_exit")
     port = free_loopback_port()
     admin_port = free_loopback_port()
     env = os.environ.copy()
     env["TEST_SCRIPT_PATH"] = str(SCRIPT_PATH)
     env["TEST_PORT"] = str(port)
     env["TEST_ADMIN_PORT"] = str(admin_port)
+    env["POCKETCOMPUTE_ADB_PATH"] = str(fake_adb)
     # Point database path to an existing directory so SQLite initialization fails immediately.
     env["POCKETCOMPUTE_DATABASE"] = str(tmp_path)
     env["POCKETCOMPUTE_USB_AUTO_MONITOR"] = "false"
@@ -565,7 +567,7 @@ def test_premature_child_exit_cleans_up_without_leaving_token(tmp_path: Path):
 
     result = run_ps(
         """
-        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -AdminPort ([int]$env:TEST_ADMIN_PORT) -SkipReverse -HealthTimeoutSeconds 5
+        & $env:TEST_SCRIPT_PATH -Port ([int]$env:TEST_PORT) -AdminPort ([int]$env:TEST_ADMIN_PORT) -SkipReverse -SkipAppLaunch -HealthTimeoutSeconds 5
         $code = $LASTEXITCODE
         Write-Output "TOKEN_AFTER=$($env:POCKETCOMPUTE_ADMIN_TOKEN)"
         exit $code

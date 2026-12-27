@@ -302,3 +302,18 @@ def test_admin_ui_renders_sas_controls_and_strict_csp() -> None:
     assert "verification_code" in html_doc
     assert "sasDrafts" in html_doc
     assert "innerHTML" not in html_doc
+
+
+def test_session_cleanup_gate_claims_immediately_at_low_monotonic_uptime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.coordinator.security import SessionCleanupGate
+
+    current = 12.5  # Simulate fresh CI VM with monotonic uptime < 60s.
+    monkeypatch.setattr("services.coordinator.security.time.monotonic", lambda: current)
+    gate = SessionCleanupGate(interval_seconds=60.0)
+
+    assert gate.claim() is True
+    assert gate.claim() is False
+    current = 72.4
+    assert gate.claim() is False
+    current = 72.5
+    assert gate.claim() is True

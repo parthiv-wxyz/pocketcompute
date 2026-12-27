@@ -109,12 +109,12 @@ class SessionCleanupGate:
     def __init__(self, interval_seconds: float = 60.0) -> None:
         self.interval_seconds = interval_seconds
         self._lock = threading.Lock()
-        self._last_cleanup = 0.0
+        self._last_cleanup: float | None = None
 
     def claim(self) -> bool:
         now = time.monotonic()
         with self._lock:
-            if now - self._last_cleanup < self.interval_seconds:
+            if self._last_cleanup is not None and now - self._last_cleanup < self.interval_seconds:
                 return False
             self._last_cleanup = now
             return True

@@ -16,6 +16,7 @@ jobs:
   coordinator-ubuntu:
     name: Coordinator and protocol checks (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -52,6 +53,7 @@ jobs:
   coordinator-windows:
     name: Coordinator and PowerShell script checks (Windows)
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -90,6 +92,7 @@ jobs:
   android:
     name: Android unit tests and debug build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
