@@ -936,12 +936,19 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
             if (!cleared) {
                 when (stateEvent.eventType) {
                     "worker.session.revoked", "worker.removed" -> {
+                        executionCoordinator.stop()
                         scheduleCoalescedAuthSync()
                     }
                     "worker.session.renewed" -> {
                         if (authCoordinator.state.value != WorkerAuthState.AUTHENTICATING) {
                             scheduleCoalescedAuthSync()
                         }
+                    }
+                    "work.available" -> {
+                        executionCoordinator.onWorkAvailable()
+                    }
+                    "work.cancelled" -> {
+                        executionCoordinator.onWorkCancelled(stateEvent.attemptId)
                     }
                     else -> Unit
                 }
@@ -956,7 +963,39 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         },
     )
 
+    private val executionCoordinator = com.pocketcompute.androidworker.execution.WorkerExecutionCoordinator(
+        client = com.pocketcompute.androidworker.execution.WorkerWorkloadClient(
+            endpoint.baseUrl,
+            authTransport.asAuthorizedTransport(),
+        ),
+        nodeIdProvider = { authCoordinator.nodeId.value },
+        accessTokenProvider = { credentialStore.load().accessToken },
+        canExecute = {
+            !cleared &&
+                isForeground &&
+                monitoringEnabled.value &&
+                state.value == ConnectivityState.CONNECTED &&
+                authCoordinator.state.value == WorkerAuthState.AUTHENTICATED &&
+                !authCoordinator.coordinatorTrustRequired.value &&
+                !authCoordinator.coordinatorIdentityMismatch.value
+        },
+        verifyCoordinator = {
+            val expectedGen = synchronized(authJobLock) { authLifecycleGeneration }
+            authCoordinator.verifyCoordinatorIdentity(
+                shouldApply = { isAuthGenerationCurrent(expectedGen) },
+            )
+        },
+    )
+
     val coordinatorEndpoint: StateFlow<String> = MutableStateFlow(endpoint.baseUrl).asStateFlow()
+    val executionEnabled: StateFlow<Boolean> = executionCoordinator.executionEnabled
+    val executionState: StateFlow<com.pocketcompute.androidworker.execution.WorkerExecutionState> = executionCoordinator.state
+    val executionProgressPercent: StateFlow<Int> = executionCoordinator.progressPercent
+    val executionCompletedUnits: StateFlow<Int> = executionCoordinator.completedUnits
+    val executionFailedUnits: StateFlow<Int> = executionCoordinator.failedUnits
+    val executionLastResultSha256: StateFlow<String?> = executionCoordinator.lastResultSha256
+    val executionMessage: StateFlow<String?> = executionCoordinator.message
+    val executionHandlerLabel: String = executionCoordinator.supportedHandlerLabel
     val authState: StateFlow<WorkerAuthState> = authCoordinator.state
     val authMessage: StateFlow<String?> = authCoordinator.message
     val workerNodeId: StateFlow<String> = authCoordinator.nodeId
@@ -990,6 +1029,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
                     stopPairingWatcher()
                     stopAuthSyncWatcher()
                     stopRenewalTimer()
+                    executionCoordinator.stop()
                     wsManager.stop(resetState = true)
                     notifyAuthDisconnected()
                 }
@@ -1011,6 +1051,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
             cleared = true
             isForeground = false
             stopRenewalTimer()
+            executionCoordinator.stop()
             wsManager.stop(resetState = true)
             cancelAuthWork()
             authTransport.close()
@@ -1038,8 +1079,10 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
                         wsManager.state.value == WorkerWebSocketState.AUTH_FAILED ||
                         wsManager.state.value == WorkerWebSocketState.AUTHENTICATION_REQUIRED
                     if (!keepTerminalState || currentAuth == WorkerAuthState.UNPAIRED) {
+                        executionCoordinator.stop()
                         wsManager.stop(resetState = true)
                     } else {
+                        executionCoordinator.stop()
                         wsManager.stop(resetState = false)
                     }
                     evaluateAuthSyncWatcher()
@@ -1072,6 +1115,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         stopPairingWatcher()
         stopAuthSyncWatcher()
         stopRenewalTimer()
+        executionCoordinator.stop()
         wsManager.stop(resetState = true)
         notifyAuthDisconnected()
         controller.onBackground()
@@ -1089,6 +1133,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         stopPairingWatcher()
         stopAuthSyncWatcher()
         stopRenewalTimer()
+        executionCoordinator.stop()
         wsManager.stop(resetState = true)
         notifyAuthDisconnected()
         controller.disconnect()
@@ -1127,10 +1172,19 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         }
     }
 
+    fun setExecutionEnabled(enabled: Boolean) {
+        executionCoordinator.setExecutionEnabled(enabled, viewModelScope)
+    }
+
+    fun cancelCurrentWork() {
+        executionCoordinator.cancelCurrentWork()
+    }
+
     fun clearLocalPairing() {
         stopAuthSyncWatcher()
         stopPairingWatcher()
         stopRenewalTimer()
+        executionCoordinator.stop()
         wsManager.stop(resetState = true)
         cancelPendingDisconnectAndBumpGeneration()
         launchAuthWork(requireConnected = false) { authCoordinator.clearLocalPairing() }
@@ -1357,9 +1411,11 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
             monitoringEnabled.value &&
             state.value == ConnectivityState.CONNECTED &&
             authCoordinator.state.value == WorkerAuthState.AUTHENTICATED &&
-            !authCoordinator.coordinatorTrustRequired.value
+            !authCoordinator.coordinatorTrustRequired.value &&
+            !authCoordinator.coordinatorIdentityMismatch.value
         ) {
             wsManager.start(viewModelScope)
+            executionCoordinator.start(viewModelScope)
         }
     }
 

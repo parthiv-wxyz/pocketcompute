@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.pocketcompute.androidworker.auth.WorkerAuthState
 import com.pocketcompute.androidworker.connectivity.ConnectivityState
 import com.pocketcompute.androidworker.connectivity.CoordinatorConnectivityViewModel
+import com.pocketcompute.androidworker.execution.WorkerExecutionState
 import com.pocketcompute.androidworker.ws.WorkerWebSocketState
 import com.pocketcompute.androidworker.profile.AndroidCapabilityProfile
 
@@ -75,6 +76,13 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile?, connectiv
     val wsMessage by connectivityViewModel.wsMessage.collectAsState()
     val wsLastHeartbeatAckAt by connectivityViewModel.wsLastHeartbeatAckAt.collectAsState()
     val coordinatorEndpoint by connectivityViewModel.coordinatorEndpoint.collectAsState()
+    val executionEnabled by connectivityViewModel.executionEnabled.collectAsState()
+    val executionState by connectivityViewModel.executionState.collectAsState()
+    val executionProgress by connectivityViewModel.executionProgressPercent.collectAsState()
+    val executionCompleted by connectivityViewModel.executionCompletedUnits.collectAsState()
+    val executionFailed by connectivityViewModel.executionFailedUnits.collectAsState()
+    val executionLastSha by connectivityViewModel.executionLastResultSha256.collectAsState()
+    val executionMessage by connectivityViewModel.executionMessage.collectAsState()
     val statusSuffix = if (connectionState == ConnectivityState.DISCONNECTED && !monitoringEnabled) " (paused)" else ""
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
@@ -138,6 +146,21 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile?, connectiv
                 Spacer(modifier = Modifier.height(16.dp))
                 HorizontalDivider()
                 Spacer(modifier = Modifier.height(12.dp))
+                WorkloadExecutionSection(
+                    handlerLabel = connectivityViewModel.executionHandlerLabel,
+                    executionEnabled = executionEnabled,
+                    executionState = executionState,
+                    progressPercent = executionProgress,
+                    completedUnits = executionCompleted,
+                    failedUnits = executionFailed,
+                    lastResultSha256 = executionLastSha,
+                    message = executionMessage,
+                    onToggleEnabled = { connectivityViewModel.setExecutionEnabled(!executionEnabled) },
+                    onCancelWork = connectivityViewModel::cancelCurrentWork,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
                 if (profile != null) {
                     ProfileRow("Android", "${profile.osVersion} (API ${profile.apiLevel})")
                     ProfileRow("CPU architecture", profile.cpuArchitecture ?: "Unavailable")
@@ -151,6 +174,45 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile?, connectiv
                 } else {
                     Text(text = "Loading capability profile...", style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkloadExecutionSection(
+    handlerLabel: String,
+    executionEnabled: Boolean,
+    executionState: WorkerExecutionState,
+    progressPercent: Int,
+    completedUnits: Int,
+    failedUnits: Int,
+    lastResultSha256: String?,
+    message: String?,
+    onToggleEnabled: () -> Unit,
+    onCancelWork: () -> Unit,
+) {
+    Text(text = "Workload Execution (CPU)", style = MaterialTheme.typography.titleMedium)
+    Spacer(modifier = Modifier.height(4.dp))
+    ProfileRow("Handler", handlerLabel)
+    ProfileRow("Execution state", executionState.name)
+    ProfileRow("Tile progress", "$progressPercent%")
+    ProfileRow("Completed / Failed", "$completedUnits / $failedUnits")
+    if (lastResultSha256 != null) {
+        ProfileRow("Last result hash", lastResultSha256.take(27) + "...")
+    }
+    if (message != null) {
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(text = message, style = MaterialTheme.typography.bodySmall)
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = onToggleEnabled) {
+            Text(text = if (executionEnabled) "Pause Work" else "Resume Work")
+        }
+        if (executionState == WorkerExecutionState.RUNNING) {
+            OutlinedButton(onClick = onCancelWork) {
+                Text(text = "Cancel Tile")
             }
         }
     }

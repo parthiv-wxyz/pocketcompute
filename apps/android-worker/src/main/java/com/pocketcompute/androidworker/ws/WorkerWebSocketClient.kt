@@ -85,6 +85,7 @@ data class WsStateEvent(
     val nodeId: String?,
     val sequence: Long,
     val eventId: String?,
+    val attemptId: String? = null,
 )
 
 sealed class WsServerEvent {
@@ -618,6 +619,8 @@ private class SocketWebSocketConnection(
                 val instanceId = (payload.opt("instance_id") as? String)?.takeIf { it.isNotBlank() }
                 val nodeId = (payload.opt("node_id") as? String)?.takeIf { it.isNotBlank() }
                 val eventId = (payload.opt("event_id") as? String)?.takeIf { it.isNotBlank() }
+                val nestedPayload = payload.optJSONObject("payload")
+                val attemptId = (nestedPayload?.opt("attempt_id") as? String)?.takeIf { it.isNotBlank() }
                 WsServerEvent.StateEvent(
                     WsStateEvent(
                         eventType = sanitizeWsMessage(eventType, accessToken),
@@ -625,6 +628,7 @@ private class SocketWebSocketConnection(
                         nodeId = nodeId?.let { sanitizeWsMessage(it, accessToken) },
                         sequence = sequence,
                         eventId = eventId?.let { sanitizeWsMessage(it, accessToken) },
+                        attemptId = attemptId?.let { sanitizeWsMessage(it, accessToken) },
                     ),
                 )
             }
