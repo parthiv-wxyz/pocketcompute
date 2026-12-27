@@ -2,7 +2,7 @@
 
 PocketCompute is a local-first, zero-licensing-cost heterogeneous computing platform that distributes compatible, independent machine-learning and data-processing workloads across a **Windows PC** (coordinator, scheduler, local worker, desktop UI) and a **connected Android phone** (secondary worker, capability reporter, mobile UI).
 
-> **Status:** Milestone 1 and Milestone 2 Stages 1–3 (USB connectivity, pairing & authentication, and authenticated WebSocket control channel) are implemented and validated on a real Infinix X6815B device over USB loopback (`adb reverse`, no TLS). Physical USB unplug/replug and device-side RSA revocation checks remain pending human testing. LAN TLS is design-only ([docs/LAN_TLS_PROPOSAL.md](docs/LAN_TLS_PROPOSAL.md)); task scheduling, workload execution, bulk transfer, and Tauri desktop UI are not implemented. See [PROGRESS.md](PROGRESS.md) and [docs/STAGE_3_VALIDATION.md](docs/STAGE_3_VALIDATION.md).
+> **Status:** Milestone 1, Milestone 2 Stages 1–3, and the **Foundation Hardening Milestone** (separate loopback worker/admin listeners, ECDSA P-256 coordinator identity & challenge-response, local+server SAS pairing confirmation, scheduled/idempotent session renewal, worker state separation & restart recovery, strict input/Host/Origin/auth hardening, Android rotation fix, and cross-platform CI) are implemented. LAN TLS is design-only ([docs/LAN_TLS_PROPOSAL.md](docs/LAN_TLS_PROPOSAL.md)); OkHttp migration, Android Foreground Service, task scheduling, workload execution, bulk transfer, and Tauri desktop UI remain out of scope / planned. See [PROGRESS.md](PROGRESS.md) and [DECISIONS.md](DECISIONS.md) (ADR-011, ADR-012).
 
 ## First-Release Scope
 
@@ -22,23 +22,24 @@ pocketcompute/
 ├── .gitignore
 │
 ├── shared/
-│   └── protocol/                        # Versioned JSON Schemas, OpenAPI specs,
-│                                        # task manifest definitions, and fixtures
+│   └── protocol/                        # Versioned Pydantic v2 protocol models
+│                                        # (connectivity, events, pairing, identity)
 │
 ├── services/
-│   └── coordinator/                     # Python 3.15.2 + FastAPI coordinator,
-│                                        # SQLite store, pairing, profiles, heartbeats
+│   └── coordinator/                     # Python 3.15.2 + FastAPI coordinator
+│                                        # (worker listener :8000, admin listener :8001,
+│                                        # SQLite v2 store, ECDSA P-256 identity, SAS)
 │
 ├── apps/
-│   ├── windows-desktop/                 # React + TypeScript + Tauri 2 desktop UI
+│   ├── windows-desktop/                 # Planned placeholder (not yet populated)
 │   └── android-worker/                  # Kotlin + Jetpack Compose Android worker app
 │
-├── tests/
-│   ├── contract/                        # Cross-language protocol schema tests
-│   └── integration/                     # End-to-end & benchmark verification
+├── scripts/                             # Startup, ADB PATH setup, and E2E scripts
 │
-└── docs/
-    └── compatibility-matrix.md          # Tested devices, runtimes, and task handlers
+├── tests/                               # Coordinator, security, DB, script, & WS tests
+│                                        # (tests/contract/ and tests/integration/ reserved)
+│
+└── docs/                                # Architecture, specs, validation, & dev guides
 ```
 
 Milestone 1 implements the platform-neutral protocol models and the Windows
@@ -80,25 +81,31 @@ coordinator ADB discovery, sets up `adb reverse` safely, launches
 .\scripts\start_coordinator.ps1
 ```
 
-Available endpoints:
+Available endpoints (strictly separated onto two loopback-only listeners):
 
+**Worker listener (`127.0.0.1:8000`, exposed via `adb reverse`):**
 - `GET /health`
-- `GET /api/v1/handshake`
-- `GET /admin` (loopback-only self-contained pairing & device management console; strict CSP nonce, `textContent` rendering, in-memory admin token)
-- `POST /api/v1/pair/request` (rate-limited; accepts optional `capability_profile`)
-- `POST /api/v1/pair/status` (rate-limited; requires `claim_token`, never discloses approval state on mismatch)
-- `GET /api/v1/pair/requests` (requires `X-Coordinator-Token`; never exposes `claim_token` or `token_hash`)
-- `POST /api/v1/pair/confirm` (requires `X-Coordinator-Token`)
+- `GET /api/v1/handshake` (worker routes only + ECDSA P-256 SPKI & fingerprint)
+- `POST /api/v1/auth/challenge` (signed nonce challenge-response, rate-limited)
+- `POST /api/v1/pair/request` (rate-limited; returns `verification_code` SAS + coordinator identity)
+- `POST /api/v1/pair/status` (rate-limited; requires `claim_token`; returns `verification_code`)
 - `POST /api/v1/pair/claim` (rate-limited; atomic single-use claim returning session bearer token)
-- `GET /api/v1/sessions/me` (bearer session auth)
-- `POST /api/v1/sessions/renew` (bearer session auth; atomic token rotation)
+- `GET /api/v1/sessions/me` (bearer session auth; confirms renewed sessions)
+- `POST /api/v1/sessions/renew` (bearer session auth; atomic rotation + `X-Idempotency-Key` bounded grace retry)
 - `PUT /api/v1/nodes/{node_id}/profile` (bearer session auth)
-- `GET /api/v1/nodes` (requires `X-Coordinator-Token`; includes `connected` and `session_active`)
 - `POST /api/v1/nodes/{node_id}/heartbeat` (bearer session auth)
-- `POST /api/v1/nodes/{node_id}/sessions/revoke` (requires `X-Coordinator-Token`)
-- `DELETE /api/v1/nodes/{node_id}` (requires `X-Coordinator-Token`)
 - `POST /api/v1/connectivity/announce` (loopback-only USB development validation)
-- `WS /api/v1/ws/worker/{node_id}` (hardened authenticated control channel: `Authorization: Bearer` header only, query-param token rejection, `connection.ready`/`heartbeat`/`heartbeat.ack`, rate limiting, duplicate `message_id` rejection, 64 KiB cap, mid-connection session re-auth)
+- `WS /api/v1/ws/worker/{node_id}` (hardened authenticated control channel: `Authorization: Bearer` header only, case-insensitive scheme, query-param token rejection, `Origin` rejection, `connection.ready`/`heartbeat`/`heartbeat.ack`, rate limiting, duplicate `message_id` rejection, 64 KiB frame cap, `ws_per_message_deflate=False`, mid-connection session re-auth)
+
+**Admin listener (`127.0.0.1:8001`, never exposed via `adb reverse`):**
+- `GET /health`
+- `GET /admin` (loopback-only self-contained pairing & device management console; strict CSP nonce, `X-Frame-Options: DENY`, `textContent` rendering, in-memory admin token, SAS confirmation input)
+- `GET /api/v1/admin/snapshot`, `GET /api/v1/events/recent`, `GET /api/v1/events/stream` (loopback-only + `X-Coordinator-Token`)
+- `GET /api/v1/pair/requests` (loopback-only + `X-Coordinator-Token`; includes `verification_code`, never exposes `claim_token` or `token_hash`)
+- `POST /api/v1/pair/confirm` (loopback-only + `X-Coordinator-Token`; requires matching `verification_code` on `approve=True`)
+- `GET /api/v1/nodes` (loopback-only + `X-Coordinator-Token`; includes live `connected` and `session_active`)
+- `POST /api/v1/nodes/{node_id}/sessions/revoke` (loopback-only + `X-Coordinator-Token`)
+- `DELETE /api/v1/nodes/{node_id}` (loopback-only + `X-Coordinator-Token`)
 
 Pair confirmation, pending-request listing, and node management require
 `X-Coordinator-Token`; paired-node session status/renewal, profile, and
@@ -161,11 +168,13 @@ The coordinator foundation does not require OpenCV. If a future backend module
 does require it, use `opencv-python-headless` in its dependency manifest rather
 than the GUI-enabled package.
 
-The coordinator binds to `127.0.0.1:8000` by default and refuses to start
-without an explicit admin token. Configure `POCKETCOMPUTE_ADMIN_TOKEN` or
-`POCKETCOMPUTE_ADMIN_TOKEN_FILE`; for an intentional LAN development bind,
-also set `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT` explicitly. LAN TLS and
-certificate verification remain future security work.
+The coordinator binds strictly to loopback (`127.0.0.1:8000` worker,
+`127.0.0.1:8001` admin) and refuses non-loopback host bindings (`0.0.0.0`,
+`::`, LAN IPs) or startup without an explicit admin token. Configure
+`POCKETCOMPUTE_ADMIN_TOKEN` or `POCKETCOMPUTE_ADMIN_TOKEN_FILE` (and optionally
+`POCKETCOMPUTE_ADMIN_HOST`, `POCKETCOMPUTE_ADMIN_PORT`, and
+`POCKETCOMPUTE_IDENTITY_KEY_PATH`). LAN TLS and certificate verification remain
+future security work ([docs/LAN_TLS_PROPOSAL.md](docs/LAN_TLS_PROPOSAL.md)).
 
 For Android builds, configure `ANDROID_HOME` and `ANDROID_SDK_ROOT` to the
 installed SDK directory. If persistent environment variables are not desired,
@@ -261,11 +270,5 @@ production transport.
 1. Always read [POCKETCOMPUTE_AI_PROJECT_MEMORY.md](POCKETCOMPUTE_AI_PROJECT_MEMORY.md), [PROJECT_MEMORY.md](PROJECT_MEMORY.md), [PROGRESS.md](PROGRESS.md), and [DECISIONS.md](DECISIONS.md) before making changes.
 2. Check `git status` and `git log` before editing; work in isolated feature branches/commits when parallelizing tasks.
 3. Never report planned, mocked, or unmeasured behavior as completed or verified.
-4. Codex is the primary IDE, main development environment, implementation
-   owner, and source of truth for status, architecture, integration, and final
-   verification.
-5. Antigravity is a secondary reviewer or explicitly assigned isolated-task
-   assistant. It must not overwrite or restructure Codex implementation without
-   approval; its findings require review before integration.
-6. Avoid concurrent edits to the same files and document every lasting
-   architectural or workflow decision.
+4. Implementation ownership follows the project owner's explicit assignment: historically Codex (ADR-006, commits `e63033c`–`c4521f5`), superseded for the Foundation Hardening Milestone by Antigravity (ADR-011).
+5. Avoid concurrent edits to the same files, preserve single-owner integration and final verification, and document every lasting architectural or workflow decision.

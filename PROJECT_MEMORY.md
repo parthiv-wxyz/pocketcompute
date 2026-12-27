@@ -122,19 +122,13 @@ into a record of completed work.
 
 ## Development workflow ownership
 
-Codex is the primary IDE and main development environment and is the source of
-truth for implementation status. Codex owns the main implementation workflow,
-architecture and technical decisions, FastAPI coordinator, shared protocol,
-Windows and Android components, Git, tests, integration, documentation,
-`PROGRESS.md`, and project memory.
-
-Antigravity is a secondary assistant. It may perform independent reviews,
-identify bugs, security issues, and performance problems, suggest alternatives,
-or handle explicitly assigned isolated tasks. It must not overwrite or
-restructure Codex implementation without approval. Both assistants must inspect
-the latest repository state first, avoid concurrent edits to the same files,
-document lasting decisions, and have Antigravity findings reviewed before
-integration. Codex performs final integration and verification.
+Historically, ADR-006 designated Codex as primary implementation owner and
+Antigravity as secondary reviewer. **ADR-011** supersedes ADR-006 for the
+Foundation Hardening Milestone, assigning Antigravity as implementation owner
+under explicit project-owner direction. Both assistants must inspect the
+latest repository state first, avoid concurrent edits to the same files,
+document lasting decisions, and keep one integration owner responsible for
+final verification and status records.
 
 ## Milestone 1 & Milestone 2 (Stages 1–3) implementation status
 

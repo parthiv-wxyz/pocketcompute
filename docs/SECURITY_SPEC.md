@@ -31,18 +31,71 @@ identity and cannot select handlers, paths, resource limits, or other nodes.
 Use established cryptography such as Python `secrets` for random tokens and a
 standard cryptographic hash/HMAC comparison. Do not invent a protocol.
 
-> **Implemented in Stage 2:** `POST /api/v1/pair/request` accepts an optional
-> `capability_profile`; `POST /api/v1/pair/status` verifies `claim_token` via
-> constant-time comparison (`tokens_match`) before disclosing status;
-> `GET /api/v1/pair/requests` requires `X-Coordinator-Token` and never returns
-> `claim_token` or `token_hash`; `approve_pairing` persists capability profiles
-> and revokes prior sessions (`revoked_reason = 'repaired'`); bounded
-> in-memory `PairingRateLimiter` throttles pairing request/poll/claim endpoints
-> with HTTP `429` + `Retry-After`. The loopback-only `GET /admin` console uses
-> a per-request CSP nonce, `X-Content-Type-Options: nosniff`,
-> `Cache-Control: no-store`, an in-memory password input (no Web Storage, URL,
-> or cookies), and strict `textContent` DOM rendering (no `innerHTML` with API
-> data).
+> **Implemented in Stage 2 & Foundation Hardening:** `POST /api/v1/pair/request`
+> accepts an optional `capability_profile`; `POST /api/v1/pair/status` verifies
+> `claim_token` via constant-time comparison (`tokens_match`) before disclosing
+> status; `GET /api/v1/pair/requests` requires `X-Coordinator-Token` on the
+> separate loopback-only admin listener and never returns `claim_token` or
+> `token_hash`. Both coordinator and Android worker compute a deterministic
+> 6-digit SAS `verification_code` (`NNN-NNN`, domain
+> `pocketcompute-pair-sas-v1` over `request_id`, `node_id`,
+> `coordinator_fingerprint_sha256`, and `token_hash`). Android displays and
+> verifies the SAS locally (plus short fingerprint snippet) during
+> `PAIRING_PENDING`; `POST /api/v1/pair/confirm` requires a constant-time
+> matching `verification_code` when `approve=True` (`409
+> verification_code_required` / `verification_code_mismatch`).
+> `approve_pairing` persists capability profiles and revokes prior sessions
+> (`revoked_reason = 'repaired'`), clearing any renewal grace window. Bounded
+> in-memory rate limiters throttle pairing, challenge, admin auth, and general
+> endpoints with HTTP `429` + `Retry-After`. The loopback-only `GET /admin`
+> console runs on its dedicated admin listener (default `127.0.0.1:8001`, never
+> exposed through `adb reverse`) with a per-request CSP nonce,
+> `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+> `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, an in-memory
+> password input (no Web Storage, URL, or cookies), and strict `textContent`
+> DOM rendering.
+
+### Coordinator identity verification
+
+- The coordinator persists an ECDSA P-256 (`secp256r1`, `SHA256withECDSA`)
+  keypair (`coordinator_identity_p256.pem`, owner-only permissions) and exposes
+  its X.509 SPKI DER public key and `sha256:<64 hex>` fingerprint on
+  `GET /api/v1/handshake` and pairing responses.
+- `POST /api/v1/auth/challenge` signs a client-supplied 32-byte random hex
+  nonce with canonical domain separation
+  (`pocketcompute-coord-challenge-v1\n{coordinator_id}\n{nonce}\n{issued_at_utc}`).
+- Android verifies the signature, nonce echo, bounded clock skew (±300s), and
+  constant-time pinned SPKI fingerprint before transmitting `Authorization: Bearer`
+  credentials on **both** HTTP requests and every WebSocket connect/reconnect.
+- On pinned-identity mismatch, Android refuses to send credentials, preserves
+  stored credentials, and stops background auto-retries until user action.
+  Existing paired devices without a stored pin enter a non-destructive
+  `"Trust & Pin Coordinator"` confirmation flow rather than silent TOFU or
+  credential wiping.
+- Limitation: without TLS, challenge-response proves private-key possession at
+  handshake time only; it does not encrypt traffic or defend against stream
+  hijacking on an untrusted LAN. `docs/LAN_TLS_PROPOSAL.md` remains mandatory
+  before non-loopback deployment.
+
+### Listener isolation, input limits, and header hardening
+
+- Coordinator binding is strictly loopback-only (`127.0.0.1`, `::1`,
+  `localhost`); non-loopback bindings (`0.0.0.0`, `::`, LAN IPs) are rejected
+  at config validation and startup script level.
+- Worker (`127.0.0.1:8000`) and admin (`127.0.0.1:8001`) run as separate ASGI
+  apps and Uvicorn listeners sharing one `CoordinatorRuntime`. Worker
+  `/api/v1/handshake` advertises worker routes only; every admin route requires
+  both loopback client IP and constant-time UTF-8 `admin_tokens_match` (safe
+  against non-ASCII HTTP 500s, control chars, and oversized headers).
+- Streaming ASGI `SecurityBoundaryMiddleware` enforces a strict `Host`
+  allowlist, worker `Origin` rejection / admin exact same-origin validation,
+  64 KiB pre-buffer HTTP body cap (`413 payload_too_large` for both
+  `Content-Length` and chunked bodies), `X-Request-ID` sanitization, and
+  security headers on all HTTP responses.
+- Uvicorn transport sets `ws_max_size=65536`, `ws_max_queue=16`,
+  `ws_per_message_deflate=False`, `server_header=False`, and bounded
+  `limit_concurrency`. WebSocket bearer parsing is RFC 7235 case-insensitive
+  with CRLF/control-char rejection and expanded forbidden query-param keys.
 
 ### Sessions
 

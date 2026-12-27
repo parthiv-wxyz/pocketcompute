@@ -346,3 +346,78 @@ future work.
   `adb reverse tcp:8000 tcp:8000`, WebSocket
   `ws://127.0.0.1:8000/api/v1/ws/worker/{node_id}`.
 - **Live check status:** Pending final verification once integration completes.
+
+## Foundation Hardening Milestone (2026-12-27)
+
+Completed prior to Stage 4 (no Stage 4 execution/scheduler work started):
+
+- **CI & script hardening (`P0-1`):** Split `.github/workflows/ci.yml` into
+  `coordinator-ubuntu` (`ubuntu-latest`), `coordinator-windows`
+  (`windows-latest`), and `android` (`ubuntu-latest`, JDK 17 + Gradle 8.10)
+  with read-only permissions. Marked Windows PowerShell tests with
+  `skipif(sys.platform != "win32")` (keeping the cross-platform leak check on
+  Ubuntu) and added Python fallback to `sys.executable` when `.venv` is absent.
+  Hardened `scripts/start_coordinator.ps1` (preserving local Android auto-launch
+  changes): added `-AdminPort` (default `8001`), `-SkipAppLaunch`, fail-closed
+  non-loopback rejection, `-DryRun` skipping `adb start-server`, package-name
+  allowlist + `^package:` check, and consistent PS7 stderr guards.
+- **Database & worker state (`P0-2`, `P0-3`, Section 8):** Centralized SQLite
+  `_open_connection()` PRAGMAs (`busy_timeout=10000`, `synchronous=NORMAL`,
+  `foreign_keys=ON`), transactional `PRAGMA user_version` migrations
+  (`v0 -> v1 -> v2`, no `executescript()` inside migrations),
+  `immediate_transaction()` on atomic writes, `_is_expired_timestamp()` for
+  sessions/claims, non-destructive terminal-record retention pruning,
+  startup recovery of stale `available`/`busy` nodes to `offline`/`idle`
+  (preserving `pending`/`paused`), separated `availability_state` and
+  `execution_load` columns, synchronous `ConnectionRegistry.pop_node()`
+  preserving `bcfea41` disconnect safety, and restricted-endpoint idempotent
+  renewal grace window (`X-Idempotency-Key`, fixed 60s window, max 3 retries,
+  immediate revocation on all other endpoints, immediate grace clearing on
+  confirm/revoke/re-pair/unpair).
+- **Security & transport boundaries (`P1-1`):** Strict loopback-only binding
+  enforcement (`0.0.0.0`, `::`, LAN IPs rejected); separate `create_worker_app`
+  (`127.0.0.1:8000`) and `create_admin_app` (`127.0.0.1:8001`) listeners
+  sharing one `CoordinatorRuntime`; worker-only `/api/v1/handshake`; approved
+  `cryptography==51.0.1` ECDSA P-256 coordinator identity &
+  `POST /api/v1/auth/challenge`; deterministic 6-digit SAS pairing code
+  (`pocketcompute-pair-sas-v1`, verified locally on Android and required on
+  `POST /api/v1/pair/confirm` when `approve=True`); streaming 64 KiB HTTP body
+  cap (`413`), Uvicorn `ws_max_size=65536` / `ws_max_queue=16` /
+  `ws_per_message_deflate=False` / `server_header=False` /
+  `limit_concurrency`; strict `Host`/`Origin` middleware; UTF-8 safe
+  `admin_tokens_match` (fixes non-ASCII HTTP 500); expanded WS query-param
+  rejection; case-insensitive Bearer parsing; sanitized `X-Request-ID` and WS
+  log `node_id`; security headers on all HTTP responses.
+- **Android hardening:** Pure-JCA `CoordinatorIdentityVerifier` (native on
+  `minSdk=31`, static P-256 order constant) verifying challenge **before**
+  sending bearer tokens on HTTP and every WS connect/reconnect; non-destructive
+  `"Trust & Pin Coordinator"` migration preserving existing Infinix Keystore
+  credentials; mismatch stops auto-retries without wiping credentials; local
+  SAS verification + fingerprint display; scheduled pre-expiry renewal timer
+  with single-flight coalescing, TOCTOU fixes, `AUTHENTICATING` during manual
+  renew, `shouldApply` guards, `.commit()` credential persistence, and
+  `pendingRenewalKey` retry; `if (!isChangingConfigurations)` rotation fix;
+  off-UI-thread profiler; CRLF token checks; best-effort WS Close frame.
+- **Documentation & ADRs:** Added ADR-011 (superseding ADR-006 for this
+  milestone) and ADR-012; synced `README.md`, `PROJECT_MEMORY.md`,
+  `docs/development.md`, `docs/SECURITY_SPEC.md`, and
+  `docs/android-worker-architecture.md`.
+- **Deferred:** OkHttp migration, Android Foreground Service (avoid `dataSync`
+  6h/24h cap on API 35), LAN TLS (`docs/LAN_TLS_PROPOSAL.md`), and Stage 4
+  execution/scheduler.
+- **Verification (2026-12-27):**
+  - Python 3.15.2 `.\.venv\Scripts\python.exe -m pytest -v`: **255 passed, 1
+    warning** (`123.66s`, pre-existing `StarletteDeprecationWarning`).
+  - `compileall -q shared services tests scripts`: passed (exit 0).
+  - `pip check`: `No broken requirements found.` (exit 0, includes
+    `cryptography==51.0.1`).
+  - Android `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug`:
+    `BUILD SUCCESSFUL`; **94 passed, 0 failed, 0 errors, 0 skipped**
+    (`CoordinatorIdentityVerifierTest`: 4, `WorkerAuthTest`: 26,
+    `CoordinatorConnectivityTest`: 43, `WorkerWebSocketTest`: 17,
+    `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+  - Physical-device check (Infinix X6815B `0788731237162842`): USB detection
+    and `adb reverse tcp:8000 tcp:8000` verified read-only; live E2E of the
+    hardened APK/dual-listener coordinator is **NOT VERIFIED** because a
+    pre-existing coordinator process (PID `11780`) is running on
+    `127.0.0.1:8000` and was intentionally left undisturbed.

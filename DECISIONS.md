@@ -212,3 +212,27 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
 - **Rationale:** Explicit boundaries and lightweight tooling protect the 8 GB
   Windows host from unnecessary runtime overhead while keeping Python
   authoritative for scheduling and ML coordination.
+
+## ADR-011: Supersede ADR-006 — Foundation Hardening Milestone Ownership
+
+- **Date:** 2026-12-27
+- **Status:** Accepted (supersedes ADR-006 for the Foundation Hardening Milestone workflow; ADR-006 is retained for historical accuracy)
+- **Context:** ADR-006 assigned Codex as the sole primary implementation owner and Antigravity as a secondary reviewer. For the Foundation Hardening Milestone, the project owner explicitly assigned Antigravity (`/swarm` coordinated workflow) as implementation owner to harden the existing repository prior to Stage 4.
+- **Decision:** Antigravity acts as the implementation owner, integrator, verifier, and commit decision-maker for the Foundation Hardening Milestone under explicit project-owner assignment. Historical Codex milestones (`e63033c`–`c4521f5`) and independent review principles remain intact. Future milestones follow whichever implementation owner the project owner explicitly assigns while keeping single-owner integration and conflict-free file ownership.
+- **Rationale:** Records the actual governance change cleanly in a superseding ADR rather than silently rewriting ADR-006 history.
+
+## ADR-012: Foundation Hardening — Security, Transport, Renewal, State, and Android Networking Decisions
+
+- **Date:** 2026-12-27
+- **Status:** Accepted and implemented
+- **Context:** Audit of commit `c4521f5` identified gaps in cross-platform CI, loopback enforcement, admin/worker listener isolation, coordinator authentication, pairing verification, input/Host/Origin limits, session renewal lost-response recovery, worker state persistence, Android rotation lifecycle, and documentation consistency.
+- **Decision:**
+  1. **Strict loopback-only binding:** `CoordinatorConfig` rejects non-loopback `host`/`admin_host` bindings (`0.0.0.0`, `::`, LAN IPs) and `scripts/start_coordinator.ps1` fails closed until LAN TLS (`docs/LAN_TLS_PROPOSAL.md`) is implemented in a future milestone.
+  2. **Separate loopback listeners:** Worker traffic runs on `127.0.0.1:8000` (exposed via `adb reverse`); admin UI/API runs on `127.0.0.1:8001` (`POCKETCOMPUTE_ADMIN_HOST`/`POCKETCOMPUTE_ADMIN_PORT`), never passed to `adb reverse`. Both share one in-process `CoordinatorRuntime`.
+  3. **ECDSA P-256 coordinator identity (`cryptography==51.0.1`):** Approved free/open-source prebuilt `cp315` wheel on Python 3.15.2 (matching Android `minSdk=31` native `SHA256withECDSA` and `docs/LAN_TLS_PROPOSAL.md`). Android verifies a domain-separated `POST /api/v1/auth/challenge` signature against its pinned SPKI SHA-256 fingerprint before sending bearer credentials on HTTP or WebSocket connect/reconnect. Existing unpinned paired devices undergo explicit non-destructive `"Trust & Pin Coordinator"` migration rather than silent TOFU or credential wiping.
+  4. **Human-verifiable pairing SAS:** Deterministic 6-digit `NNN-NNN` verification code derived from `pocketcompute-pair-sas-v1` over `request_id`, `node_id`, `coordinator_fingerprint_sha256`, and `token_hash`. Android computes and checks it locally; `POST /api/v1/pair/confirm` requires a matching `verification_code` on approval (`409` on missing/mismatch).
+  5. **Idempotent renewal grace window:** `POST /api/v1/sessions/renew` accepts `X-Idempotency-Key`, revokes the old session immediately for all other HTTP/WS endpoints, and permits bounded retries (default 60s fixed window, max 3 retries) solely on `/sessions/renew` until the new session is confirmed or an admin revokes/repairs/unpairs the node.
+  6. **Authoritative worker state dimensions:** Connectivity is derived live from `ConnectionRegistry`. SQLite tracks `availability_state` (`pending`, `active`, `paused`) and `execution_load` (`idle`, `busy`, `unknown`) alongside backward-compatible `nodes.status`. Startup recovers stale `available`/`busy` rows to `offline`/`idle` while preserving `pending`/`paused`. Task execution states remain future Stage 4 scope.
+  7. **Android networking & lifecycle:** **Defer OkHttp migration** (the pure-JDK RFC 6455 client enforces a pre-allocation 64 KiB frame cap that OkHttp WS does not expose publicly; revisit for LAN TLS / binary transfer) and **defer Foreground Service** (no background compute tasks exist yet; on `targetSdk=35`, avoid `dataSync`'s 6h/24h timeout cap and evaluate `specialUse` / `connectedDevice` in Stage 4+). Fix configuration-change teardown with `if (!isChangingConfigurations)` in `MainActivity.onStop()`.
+  8. **Python runtime:** Retain Python 3.15.2 (do not downgrade to 3.11 or upgrade to 3.15.3 without explicit approval and verification).
+- **Rationale:** Establishes a verifiable, minimal-dependency, secure foundation before starting Stage 4 workload execution.

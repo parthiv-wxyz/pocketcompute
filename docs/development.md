@@ -31,20 +31,32 @@ compatible wheel, record the exact package/version failure and investigate an
 alternative before changing the runtime or dependency set.
 
 The Milestone 1 coordinator manifest is
-`services/coordinator/requirements.txt`. It intentionally contains only the
-backend foundation dependencies. OpenCV is not used by this coordinator yet;
-when a future backend component requires it, add `opencv-python-headless`, not
-the GUI-enabled `opencv-python` package. The explicit `websockets` dependency
-provides Uvicorn's WebSocket backend for local worker connections and smoke
-tests.
+`services/coordinator/requirements.txt` (updated in Foundation Hardening to
+include approved `cryptography==51.0.1` for ECDSA P-256 coordinator identity
+verification, installed via prebuilt `cp315` wheel). OpenCV is not used by this
+coordinator yet; when a future backend component requires it, add
+`opencv-python-headless`, not the GUI-enabled `opencv-python` package. The
+explicit `websockets` dependency provides Uvicorn's WebSocket backend for local
+worker connections and smoke tests.
 
 ## Coordinator startup configuration
 
 `python -m services.coordinator` requires `POCKETCOMPUTE_ADMIN_TOKEN` or
 `POCKETCOMPUTE_ADMIN_TOKEN_FILE`; it does not create an inaccessible ephemeral
-admin credential. The safe default bind is `127.0.0.1:8000`. For deliberate
-LAN development, set both `POCKETCOMPUTE_HOST` and `POCKETCOMPUTE_PORT`
-explicitly, and do not treat network location as authentication.
+admin credential. Binding is **strictly loopback-only**: worker traffic binds
+to `127.0.0.1:8000` (`POCKETCOMPUTE_HOST`, `POCKETCOMPUTE_PORT`) and admin
+UI/API binds to `127.0.0.1:8001` (`POCKETCOMPUTE_ADMIN_HOST`,
+`POCKETCOMPUTE_ADMIN_PORT`, must differ from worker port and is never exposed
+via `adb reverse`). Non-loopback bindings (`0.0.0.0`, `::`, LAN IPs) are
+rejected until LAN TLS (`docs/LAN_TLS_PROPOSAL.md`) is implemented.
+
+Additional Foundation Hardening environment variables:
+- `POCKETCOMPUTE_IDENTITY_KEY_PATH`: optional path for the persistent ECDSA
+  P-256 coordinator identity PEM (default `coordinator_identity_p256.pem` next
+  to the SQLite DB).
+- `POCKETCOMPUTE_SESSION_RENEWAL_GRACE_SECONDS` (default `60.0`),
+  `POCKETCOMPUTE_SESSION_RENEWAL_MAX_RETRIES` (default `3`),
+  `POCKETCOMPUTE_RETENTION_DAYS` (default `30`).
 
 For local Windows development, `scripts/start_coordinator.ps1` (PowerShell 5.1+)
 wraps startup safely:
@@ -53,18 +65,22 @@ wraps startup safely:
 .\scripts\start_coordinator.ps1
 ```
 
-Key options: `-HostAddress "127.0.0.1"`, `-Port 8000`, `-Serial ""` (selects an
-Android device when multiple authorized devices are attached), `-SkipReverse`,
-`-DryRun`, `-NoStart`, and `-HealthTimeoutSeconds 20`. It prefers
-`.venv\Scripts\python.exe` (warns if not Python `3.15.x`), verifies required
-imports (`fastapi`, `uvicorn`, `pydantic`, `services.coordinator`), checks port
-occupancy without killing any process, reuses
+Key options: `-HostAddress "127.0.0.1"` (fails closed on non-loopback),
+`-Port 8000` (worker), `-AdminPort 8001` (admin, never reverse-forwarded),
+`-Serial ""` (selects an Android device when multiple authorized devices are
+attached), `-SkipReverse`, `-SkipAppLaunch`, `-DryRun` (skips `adb
+start-server`, `adb reverse`, and app launch), `-NoStart`, and
+`-HealthTimeoutSeconds 20`. It prefers `.venv\Scripts\python.exe` (warns if not
+Python `3.15.x`), verifies required imports (`fastapi`, `uvicorn`, `pydantic`,
+`services.coordinator`), checks port occupancy for both worker and admin ports
+without killing any process, reuses
 `services.coordinator.adb.discover_adb_config()` (fails loudly on an invalid
 `POCKETCOMPUTE_ADB_PATH`), preserves valid existing `adb reverse` mappings
 without touching Android preferences/Keystore, generates a 32-byte CSPRNG
 base64url `POCKETCOMPUTE_ADMIN_TOKEN` displayed once and cleared from the
 parent session on exit, passes configuration via environment variables (no CLI
-flags), and waits for `GET /health` HTTP 200 before reporting ready.
+flags), waits for `GET /health` HTTP 200 on the worker port, and optionally
+launches the installed Android worker app.
 
 ## Android worker foundation
 
@@ -156,18 +172,24 @@ before it is enabled.
 With the coordinator running on loopback (`127.0.0.1:8000`) and
 `POCKETCOMPUTE_ADMIN_TOKEN` (or `POCKETCOMPUTE_ADMIN_TOKEN_FILE`) configured:
 
-1. Open `http://127.0.0.1:8000/admin` in a local browser (loopback-only; non-loopback
-   clients receive HTTP `403 admin_ui_requires_loopback`).
+1. Open `http://127.0.0.1:8001/admin` in a local browser (separate loopback-only
+   admin listener, never exposed through `adb reverse`; non-loopback clients
+   receive HTTP `403 admin_ui_requires_loopback`).
 2. Enter your coordinator admin token into the password field (held in page JS
    memory only — never stored in `localStorage`, `sessionStorage`, URLs, or
    cookies).
-3. On the Android worker (connected via ADB reverse forwarding), tap
-   **Request Pairing**. The device submits its identity and optional CPU-only
-   capability profile to `POST /api/v1/pair/request` and enters
+3. On the Android worker (connected via ADB reverse forwarding to worker port
+   `8000`), tap **Request Pairing**. The device submits its identity and
+   optional CPU-only capability profile to `POST /api/v1/pair/request`,
+   verifies the 6-digit SAS `verification_code` (`NNN-NNN`) locally, displays
+   it alongside the short coordinator fingerprint snippet, and enters
    `PAIRING_PENDING`.
 4. Refresh the `/admin` console to inspect the pending request (no
-   `claim_token` or `token_hash` is ever exposed) and click **Approve** or
-   **Reject** (`POST /api/v1/pair/confirm`).
+   `claim_token` or `token_hash` is ever exposed), verify the displayed
+   `verification_code` matches the Android screen, type it into the
+   confirmation input, and click **Approve** or **Reject**
+   (`POST /api/v1/pair/confirm` requires a matching `verification_code` on
+   `approve=True`).
 5. On Android, tap **Check Status** (or wait for reconnect sync). On approval,
    the worker calls `POST /api/v1/pair/claim`, deletes its one-time
    `claim_token`, persists the session token in Android Keystore, uploads its
@@ -305,6 +327,21 @@ client/manager, and physical-device E2E validation (see
   `CoordinatorConnectivityTest`: 39, `CapabilityProfileTest`: 3,
   `ProtocolCapabilityMapperTest`: 1).
 - Android `:app:assembleDebug`: `BUILD SUCCESSFUL`.
+
+Foundation Hardening Milestone (2026-12-27):
+
+- Added `cryptography==51.0.1` (`cffi-2.1.1`, `pycparser-3.12`, prebuilt `cp315`
+  wheel on Python 3.15.2) to `services/coordinator/requirements.txt`; `pip check`
+  clean (`No broken requirements found.`).
+- Python 3.15.2 full suite (`pytest -v`): **255 passed, 1 warning**
+  (`123.66s`, exit 0; pre-existing `StarletteDeprecationWarning`).
+- `compileall -q shared services tests scripts`, `pip check`: passed.
+- Android JVM `testDebugUnitTest`: **94 passed, 0 failed, 0 errors, 0 skipped**
+  (`CoordinatorIdentityVerifierTest`: 4, `WorkerAuthTest`: 26,
+  `CoordinatorConnectivityTest`: 43, `WorkerWebSocketTest`: 17,
+  `CapabilityProfileTest`: 3, `ProtocolCapabilityMapperTest`: 1).
+- Android `:app:assembleDebug`: `BUILD SUCCESSFUL`.
+
 HTTP tests use `httpx.AsyncClient` with `ASGITransport` because Starlette's
 `TestClient` emits a deprecation warning with the installed httpx stack. The
 WebSocket tests necessarily use `TestClient` and currently produce that single

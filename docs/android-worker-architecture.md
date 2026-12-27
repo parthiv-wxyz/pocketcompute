@@ -192,6 +192,49 @@ Under `com.pocketcompute.androidworker.ws`:
 - **Integration (`CoordinatorConnectivity.kt`, `MainActivity.kt`):**
   `CoordinatorConnectivityViewModel` starts the WebSocket only when foreground,
   not cleared, `monitoringEnabled`, `state == CONNECTED`, and
-  `authState == AUTHENTICATED`. Restarts cleanly with the rotated token after
-  session renewal, stops on disconnect/background/unpair, and surfaces safe
-  **WebSocket Control Channel** status lines inside `AuthTrustSection`.
+  `authState == AUTHENTICATED` (and no identity mismatch is active). Restarts
+  cleanly with the rotated token after session renewal, stops on
+  disconnect/background/unpair, and surfaces safe **WebSocket Control Channel**
+  status lines inside `AuthTrustSection`.
+
+## Foundation Hardening Additions
+
+- **Coordinator identity verification (`auth/CoordinatorIdentityVerifier.kt`):**
+  Pure-JCA ECDSA P-256 (`SHA256withECDSA`, native on `minSdk=31`, static NIST
+  P-256 curve order constant) verifies `POST /api/v1/auth/challenge` responses
+  (nonce echo, ±300s clock skew, constant-time `sha256:` SPKI fingerprint & pin
+  check, DER signature) **before** sending bearer tokens on HTTP requests or
+  every WebSocket connect/reconnect. Existing unpinned paired credentials are
+  never wiped or silently TOFU-pinned; instead, the UI presents an explicit
+  **"Trust & Pin Coordinator"** flow displaying the coordinator fingerprint.
+  Mismatch halts background auto-retries (`coordinatorIdentityMismatch`) while
+  preserving stored credentials.
+- **Local SAS pairing verification:** `CoordinatorIdentityVerifier.kt` computes
+  the identical `pocketcompute-pair-sas-v1` 6-digit `NNN-NNN` verification code
+  locally from `request_id`, `node_id`, `coordinator_fingerprint_sha256`, and
+  `sha256(claim_token)`, failing closed if the server code disagrees or the
+  coordinator omits its identity key.
+- **Scheduled & idempotent session renewal:** `CoordinatorConnectivityViewModel`
+  schedules pre-expiry renewal while foregrounded and connected (5-minute lead,
+  5-second floor, bounded retry backoff on transient errors without emitting
+  `AUTHENTICATED` on a dying token), coalesces concurrent auth sync triggers,
+  eliminates TOCTOU token reads outside `WorkerAuthCoordinator.mutex`, sets
+  `AUTHENTICATING` during manual renewal, and guards mutating calls with
+  `shouldApply` lifecycle checks. `pendingRenewalKey` is persisted via
+  synchronous `.commit()` before calling `/sessions/renew` with
+  `X-Idempotency-Key` so lost renewal responses recover cleanly within the
+  coordinator's bounded grace window.
+- **Lifecycle & transport hygiene:** `MainActivity.onStop()` skips teardown on
+  configuration changes (`if (!isChangingConfigurations)`). Capability
+  profiling runs off the UI thread. `WorkerWebSocketClient` and
+  `UrlConnectionTransport` reject CRLF/control characters in `accessToken` and
+  headers; `SocketWebSocketConnection.close()` sends a best-effort RFC 6455
+  Close frame before TCP close.
+- **Deferred decisions (ADR-012):**
+  - **OkHttp migration:** Deferred to the LAN TLS / binary transfer milestone
+    because OkHttp WebSocket lacks a public pre-allocation frame-size cap
+    equivalent to the existing pure-JDK 64 KiB check.
+  - **Foreground Service:** Deferred until Stage 4+ background execution
+    exists. On `targetSdk=35`, avoid `dataSync` (6h/24h timeout limit and
+    `onTimeout()` enforcement); evaluate `specialUse` (with declared subtype)
+    or verified `connectedDevice` when implementing background compute.
