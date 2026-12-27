@@ -437,3 +437,57 @@ Completed prior to Stage 4 (no Stage 4 execution/scheduler work started):
     - `Coordinator and PowerShell script checks (Windows)` (`161233757284`): **success** in `2m14s` (`255 passed, 1 skipped, 1 warning in 65.11s`; skipped `test_backup_copy_of_repo_database_preserves_original` because `data/` is gitignored).
     - `Android unit tests and debug build` (`161233755691`): **success** in `1m22s` on rerun (initial attempt hit a pre-existing timing race in `CoordinatorConnectivityTest.backgroundForegroundTransitionsPreserveManualDisconnect`, where `reconnected.complete(Unit)` fires before `state` transitions to `CONNECTED` — noted as a Low test-reliability item).
   - **Final status:** All Foundation Hardening acceptance gates **PASSED**; ready for owner authorization to begin **Stage 4 — Workload Execution Framework**.
+
+## Stage 4 — Workload Execution Framework (2026-12-27)
+
+Implemented and physically verified across Windows x86_64 and Infinix X6815B
+ARM64 (no push to GitHub):
+
+- **Shared protocol & golden fixture:** Added
+  `shared/protocol/workloads.py` (versioned Pydantic v2 models, `extra="forbid"`,
+  Q28 bounds, task/unit/attempt states) and
+  `shared/protocol/fixtures/mandelbrot_golden_v1.json` (bit-for-bit parity
+  verified in both Python and Kotlin JVM tests). Extended
+  `shared/protocol/events.py` with `task.*` and `work.*` events.
+- **Allow-listed handler registry & Q28 Mandelbrot:** Added
+  `services/execution/handlers.py` and Android
+  `execution/WorkloadHandlers.kt` implementing
+  `pocketcompute.mandelbrot.fixed_point@1.0.0` (pure signed 64-bit Q28 integer
+  arithmetic, zero floating point, big-endian uint16 Base64 tile outputs with
+  SHA-256 verification). Unknown handlers are rejected everywhere.
+- **Persistent task lifecycle (SQLite v3):** Upgraded `services/coordinator/db.py`
+  to `SCHEMA_VERSION = 3` (`node_handlers`, `tasks`, `work_units`,
+  `work_attempts`) with transactional `BEGIN IMMEDIATE` transitions,
+  `idempotency_key` dedup, single-unit-per-worker concurrency, lease/deadline
+  expiry, retry bounds, stale/duplicate rejection, and synchronous disconnect
+  + startup recovery preserving `bcfea41`.
+- **Coordinator routes:** Separated admin task routes (`/api/v1/tasks`,
+  `/api/v1/tasks/{id}`, `/api/v1/tasks/{id}/cancel`, `/api/v1/work/reclaim`) on
+  `:8001` from worker routes (`/api/v1/handlers`, `/api/v1/nodes/{id}/handlers`,
+  `/api/v1/work/claim`, `/api/v1/work/progress`, `/api/v1/work/result`) on
+  `:8000`, with WS `work.available`/`work.cancelled` wakeups and deterministic
+  out-of-lock aggregation.
+- **Workers:** Added standalone subprocess-isolated Windows worker
+  (`services/worker/`) with timeout/cancel/crash handling, throttled ≥25%
+  progress reporting, and bounded 30s challenge cache; added foreground-scoped
+  Android CPU worker (`apps/android-worker/.../execution/`) + minimal
+  **Workload Execution (CPU)** UI card (zero new Gradle deps, zero GPU
+  compute, zero Foreground Service).
+- **Verification (2026-12-27):**
+  - Python 3.15.2 `pytest -v`: **264 passed, 1 warning in 160.72s**
+    (`compileall`, `pip check`, `git diff --check` all exit 0).
+  - Android `:app:testDebugUnitTest :app:assembleDebug`: **BUILD SUCCESSFUL**
+    (**99 passed, 0 failed, 0 errors, 0 skipped**, including
+    `WorkloadExecutionTest` 5/5).
+  - **Physical distributed E2E (`python -m scripts.demo_stage4_distributed`):**
+    `task-a6ea69b4788647158ab1` (`128x128`, 16 `32x32` tiles, `max_iterations=256`)
+    -> `COMPLETED` (`16/16`, `failed=0`, `11,192ms`),
+    `executed_by_nodes={'android-e2bb5ed951fbde09e2d7aee9b3682d3c': 8, 'windows-demo-worker': 8}`,
+    exact match to single-device reference SHA-256
+    `sha256:2edb37c80b68d677cdd384178cbadc4c6c4fbc6055567fdd68811c8345962f69`
+    (`min=1`, `max=256`, `checksum_sum_u64=783496`). Live DB migrated `v2 -> v3`
+    preserving the real Infinix node, pin, and active session; temporary
+    Windows demo worker cleaned up.
+- **Docs & ADR:** Added `docs/STAGE_4_WORKLOAD_EXECUTION.md` and ADR-013;
+  updated `README.md` and `PROGRESS.md`.
+- **Remote CI:** Not pushed (per instruction — awaiting owner authorization).

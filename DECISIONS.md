@@ -236,3 +236,15 @@ This file records lasting architectural, tooling, and protocol decisions for Poc
   7. **Android networking & lifecycle:** **Defer OkHttp migration** (the pure-JDK RFC 6455 client enforces a pre-allocation 64 KiB frame cap that OkHttp WS does not expose publicly; revisit for LAN TLS / binary transfer) and **defer Foreground Service** (no background compute tasks exist yet; on `targetSdk=35`, avoid `dataSync`'s 6h/24h timeout cap and evaluate `specialUse` / `connectedDevice` in Stage 4+). Fix configuration-change teardown with `if (!isChangingConfigurations)` in `MainActivity.onStop()`.
   8. **Python runtime:** Retain Python 3.15.2 (do not downgrade to 3.11 or upgrade to 3.15.3 without explicit approval and verification).
 - **Rationale:** Establishes a verifiable, minimal-dependency, secure foundation before starting Stage 4 workload execution.
+
+## ADR-013: Stage 4 — Deterministic Q28 Mandelbrot, Pull-Based Execution, and SQLite v3
+
+- **Date:** 2026-12-27
+- **Status:** Accepted and implemented
+- **Decision:**
+  1. **Pull-based HTTP work plane + WS signalling:** Work claims, progress, and results use authenticated loopback HTTP (`<= 64 KiB` cap); existing WebSocket carries only `work.available` and `work.cancelled` wake/cancel signals.
+  2. **Deterministic Q28 integer Mandelbrot (`pocketcompute.mandelbrot.fixed_point@1.0.0`):** Use signed 64-bit Q28 arithmetic (`SCALE = 1 << 28`, escape `1 << 58`, overflow-safe bounds) with big-endian uint16 Base64 tile outputs and SHA-256 verification so Python and Kotlin match bit-for-bit across architectures.
+  3. **SQLite schema v3:** Persist `node_handlers`, `tasks`, `work_units`, and `work_attempts` via transactional `PRAGMA user_version = 3` migration with `BEGIN IMMEDIATE` state transitions, single-unit-per-worker concurrency, lease/deadline expiry, and synchronous disconnect/startup recovery.
+  4. **Isolated Windows worker & foreground Android CPU worker:** Windows executes units in spawned `multiprocessing` child processes outside the coordinator event loop (`services/worker/`); Android runs foreground-scoped on `Dispatchers.Default` with zero new Gradle dependencies, zero GPU compute, and zero Foreground Service.
+  5. **Bounded 30s execution-loop challenge cache:** Both workers cache verified coordinator challenge results for up to 30 seconds inside active execution loops (while still verifying unconditionally on startup, reconnect, and every WebSocket upgrade) and throttle progress to ≥25% increments to stay safely within the shared loopback `120/60s` rate limit.
+- **Rationale:** Delivers a provably exact, safe, resource-bounded distributed execution baseline across Windows and Android without introducing premature schedulers, blob servers, or background services.
