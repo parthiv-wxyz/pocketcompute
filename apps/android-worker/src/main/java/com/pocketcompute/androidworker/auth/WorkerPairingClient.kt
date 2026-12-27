@@ -47,10 +47,14 @@ data class PairRequestInfo(
     val status: String,
     val expiresAt: String,
     val claimToken: String,
+    val verificationCode: String? = null,
+    val coordinatorPublicKeySpkiB64: String? = null,
+    val coordinatorFingerprintSha256: String? = null,
 ) {
     override fun toString(): String =
         "PairRequestInfo(requestId=$requestId, nodeId=$nodeId, status=$status, " +
-            "expiresAt=$expiresAt, claimToken=<redacted>)"
+            "expiresAt=$expiresAt, claimToken=<redacted>, verificationCode=$verificationCode, " +
+            "coordinatorFingerprintSha256=$coordinatorFingerprintSha256)"
 }
 
 data class PairStatusInfo(
@@ -58,6 +62,9 @@ data class PairStatusInfo(
     val nodeId: String,
     val status: String,
     val expiresAt: String,
+    val verificationCode: String? = null,
+    val coordinatorPublicKeySpkiB64: String? = null,
+    val coordinatorFingerprintSha256: String? = null,
 )
 
 data class SessionStatusInfo(
@@ -137,6 +144,9 @@ class WorkerPairingClient(
                 status = json.requireNonBlankString("status"),
                 expiresAt = json.requireNonBlankString("expires_at"),
                 claimToken = json.requireNonBlankString("claim_token"),
+                verificationCode = json.optValidVerificationCode("verification_code"),
+                coordinatorPublicKeySpkiB64 = json.optNonBlankString("coordinator_public_key_spki_b64"),
+                coordinatorFingerprintSha256 = json.optNonBlankString("coordinator_fingerprint_sha256"),
             )
         }
     }
@@ -169,6 +179,9 @@ class WorkerPairingClient(
                 nodeId = responseNodeId,
                 status = json.requireNonBlankString("status"),
                 expiresAt = json.requireNonBlankString("expires_at"),
+                verificationCode = json.optValidVerificationCode("verification_code"),
+                coordinatorPublicKeySpkiB64 = json.optNonBlankString("coordinator_public_key_spki_b64"),
+                coordinatorFingerprintSha256 = json.optNonBlankString("coordinator_fingerprint_sha256"),
             )
         }
     }
@@ -208,6 +221,30 @@ class WorkerPairingClient(
         }
     }
 
+    suspend fun requestAuthChallenge(nonce: String): AuthApiResult<CoordinatorIdentityChallenge> {
+        require(CHALLENGE_NONCE_PATTERN.matches(nonce)) { "Invalid challenge nonce format" }
+        val payload = JSONObject().apply {
+            put("nonce", nonce)
+        }
+        return executeJson(
+            method = "POST",
+            path = "/api/v1/auth/challenge",
+            body = payload.toString(),
+            headers = JSON_HEADERS,
+            secrets = emptyList(),
+        ) { json ->
+            CoordinatorIdentityChallenge(
+                coordinatorId = json.requireNonBlankString("coordinator_id"),
+                coordinatorPublicKeySpkiB64 = json.requireNonBlankString("coordinator_public_key_spki_b64"),
+                coordinatorFingerprintSha256 = json.requireNonBlankString("coordinator_fingerprint_sha256"),
+                nonce = json.requireNonBlankString("nonce"),
+                issuedAtUtc = json.requireNonBlankString("issued_at_utc"),
+                signatureAlgorithm = json.requireNonBlankString("signature_algorithm"),
+                signatureB64 = json.requireNonBlankString("signature_b64"),
+            )
+        }
+    }
+
     suspend fun verifySession(accessToken: String): AuthApiResult<SessionStatusInfo> = executeJson(
         method = "GET",
         path = "/api/v1/sessions/me",
@@ -224,21 +261,32 @@ class WorkerPairingClient(
         )
     }
 
-    suspend fun renewSession(accessToken: String): AuthApiResult<SessionGrant> = executeJson(
-        method = "POST",
-        path = "/api/v1/sessions/renew",
-        body = null,
-        headers = bearerHeaders(accessToken),
-        secrets = listOf(accessToken),
-    ) { json ->
-        val session = json.requireObject("session")
-        SessionGrant(
-            nodeId = json.requireNonBlankString("node_id"),
-            status = json.requireNonBlankString("status"),
-            sessionId = session.requireNonBlankString("session_id"),
-            expiresAt = session.requireNonBlankString("expires_at"),
-            accessToken = json.requireNonBlankString("access_token"),
-        )
+    suspend fun renewSession(
+        accessToken: String,
+        idempotencyKey: String? = null,
+    ): AuthApiResult<SessionGrant> {
+        val headers = buildMap {
+            putAll(bearerHeaders(accessToken))
+            if (idempotencyKey != null) {
+                put("X-Idempotency-Key", validateHeaderSafeToken(idempotencyKey, "idempotencyKey"))
+            }
+        }
+        return executeJson(
+            method = "POST",
+            path = "/api/v1/sessions/renew",
+            body = null,
+            headers = headers,
+            secrets = listOf(accessToken),
+        ) { json ->
+            val session = json.requireObject("session")
+            SessionGrant(
+                nodeId = json.requireNonBlankString("node_id"),
+                status = json.requireNonBlankString("status"),
+                sessionId = session.requireNonBlankString("session_id"),
+                expiresAt = session.requireNonBlankString("expires_at"),
+                accessToken = json.requireNonBlankString("access_token"),
+            )
+        }
     }
 
     suspend fun uploadProfile(
@@ -403,8 +451,9 @@ class WorkerPairingClient(
         accessToken: String,
         includeContentType: Boolean = false,
     ): Map<String, String> = buildMap {
+        val safeToken = validateHeaderSafeToken(accessToken)
         put("Accept", "application/json")
-        put("Authorization", "Bearer $accessToken")
+        put("Authorization", "Bearer $safeToken")
         if (includeContentType) {
             put("Content-Type", "application/json")
         }
@@ -464,6 +513,28 @@ private fun JSONObject.requireObject(field: String): JSONObject {
         throw JSONException("Missing or invalid object field: $field")
     }
     return value
+}
+
+private fun JSONObject.optNonBlankString(field: String): String? {
+    val value = opt(field)
+    return (value as? String)?.takeIf { it.isNotBlank() }
+}
+
+private fun JSONObject.optValidVerificationCode(field: String): String? {
+    val value = optNonBlankString(field) ?: return null
+    return value.takeIf { PAIRING_SAS_PATTERN.matches(it) }
+}
+
+internal fun containsHeaderControlChars(value: String): Boolean =
+    value.any { it == '\r' || it == '\n' || it == '\u0000' || it.code < 0x20 || it.code == 0x7F }
+
+internal fun validateHeaderSafeToken(token: String, fieldName: String = "accessToken"): String {
+    require(token.isNotBlank()) { "$fieldName must not be blank" }
+    require(!containsHeaderControlChars(token) && token.none { it.isWhitespace() }) {
+        "$fieldName contains invalid header characters"
+    }
+    require(token.length <= 512) { "$fieldName exceeds maximum allowed length" }
+    return token
 }
 
 internal fun sanitizeAuthMessage(message: String, secrets: Collection<String?>): String {

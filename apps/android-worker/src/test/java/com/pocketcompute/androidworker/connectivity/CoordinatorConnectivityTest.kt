@@ -1573,4 +1573,47 @@ class CoordinatorConnectivityTest {
             assertEquals(0, store.putCalls)
         }
     }
+
+    @Test
+    fun urlConnectionTransportRejectsCrlfHeaders() = runBlocking {
+        val fake = FakeHttpURLConnection(responseBody = health)
+        val transport = UrlConnectionTransport { fake }
+        assertFailsWith<IllegalArgumentException> {
+            transport.request(
+                method = "GET",
+                url = "http://127.0.0.1:8000/health",
+                body = null,
+                headers = mapOf("Authorization" to "Bearer bad\r\nEvil: true"),
+                connectTimeoutMillis = 1_000,
+                readTimeoutMillis = 1_000,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            transport.request(
+                method = "GET",
+                url = "http://127.0.0.1:8000/health",
+                body = null,
+                headers = mapOf("X-Bad\nName" to "value"),
+                connectTimeoutMillis = 1_000,
+                readTimeoutMillis = 1_000,
+            )
+        }
+    }
+
+    @Test
+    fun preExpiryRenewalDelayComputesLeadTimeAndMinimumFloor() {
+        val now = java.time.Instant.parse("2026-12-27T10:00:00Z")
+        val threshold = java.time.Duration.ofMinutes(5)
+
+        assertEquals(
+            15 * 60 * 1_000L,
+            computePreExpiryRenewalDelayMillis("2026-12-27T10:20:00Z", threshold, now),
+        )
+        assertEquals(
+            5_000L,
+            computePreExpiryRenewalDelayMillis("2026-12-27T10:03:00Z", threshold, now),
+        )
+        assertNull(computePreExpiryRenewalDelayMillis("not-a-timestamp", threshold, now))
+        assertNull(computePreExpiryRenewalDelayMillis(null, threshold, now))
+    }
 }

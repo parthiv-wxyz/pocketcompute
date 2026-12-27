@@ -15,14 +15,23 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+sealed class WsCoordinatorVerification {
+    data object Ok : WsCoordinatorVerification()
+    data class IdentityMismatch(val message: String) : WsCoordinatorVerification()
+    data class TrustRequired(val message: String) : WsCoordinatorVerification()
+    data class TransientError(val message: String) : WsCoordinatorVerification()
+}
+
 class WorkerWebSocketManager(
     private val connector: WebSocketConnector,
     private val wsUrlProvider: () -> String,
     private val accessTokenProvider: () -> String?,
     private val expectedNodeIdProvider: () -> String,
     private val canConnect: () -> Boolean,
+    private val verifyCoordinatorBeforeConnect: (suspend () -> WsCoordinatorVerification)? = null,
     private val onAuthSignal: (WorkerWebSocketState, String?) -> Unit = { _, _ -> },
     private val onStateEvent: (WsStateEvent) -> Unit = { _ -> },
+    private val onConnected: () -> Unit = {},
     private val initialBackoffMillis: Long = 1_000L,
     private val maxBackoffMillis: Long = 30_000L,
     private val defaultHeartbeatIntervalMillis: Long = 20_000L,
@@ -149,6 +158,45 @@ class WorkerWebSocketManager(
             var connection: WebSocketConnection? = null
             var shouldRetry = true
             try {
+                if (verifyCoordinatorBeforeConnect != null) {
+                    when (val verification = verifyCoordinatorBeforeConnect.invoke()) {
+                        is WsCoordinatorVerification.Ok -> Unit
+                        is WsCoordinatorVerification.IdentityMismatch -> {
+                            val safeMsg = sanitizeWsMessage(verification.message, accessToken)
+                            logSafe("stage=coordinator_identity_mismatch attempt=$attempt reason=$safeMsg", accessToken)
+                            publishIfCurrent(gen, WorkerWebSocketState.AUTH_FAILED, safeMsg)
+                            if (isGenerationCurrent(gen)) {
+                                onAuthSignal(WorkerWebSocketState.AUTH_FAILED, "coordinator_identity_mismatch")
+                            }
+                            return
+                        }
+                        is WsCoordinatorVerification.TrustRequired -> {
+                            val safeMsg = sanitizeWsMessage(verification.message, accessToken)
+                            logSafe("stage=coordinator_trust_required attempt=$attempt", accessToken)
+                            publishIfCurrent(gen, WorkerWebSocketState.AUTH_FAILED, safeMsg)
+                            if (isGenerationCurrent(gen)) {
+                                onAuthSignal(WorkerWebSocketState.AUTH_FAILED, "coordinator_trust_required")
+                            }
+                            return
+                        }
+                        is WsCoordinatorVerification.TransientError -> {
+                            val safeMsg = sanitizeWsMessage(verification.message, accessToken)
+                            logSafe(
+                                "stage=coordinator_challenge_transient attempt=$attempt retry_delay_ms=$backoff reason=$safeMsg",
+                                accessToken,
+                            )
+                            publishIfCurrent(gen, WorkerWebSocketState.RECONNECTING, safeMsg)
+                            if (!isGenerationCurrent(gen) || !canConnect()) return
+                            delayFn(backoff)
+                            backoff = nextBackoff(backoff)
+                            continue
+                        }
+                    }
+                    if (!isGenerationCurrent(gen) || !canConnect()) {
+                        publishIfCurrent(gen, WorkerWebSocketState.DISCONNECTED, null)
+                        return
+                    }
+                }
                 val connected = connector.connect(url, accessToken, nodeId)
                 val accepted = synchronized(lock) {
                     if (stopped || generation != gen || !canConnect()) {
@@ -167,6 +215,13 @@ class WorkerWebSocketManager(
                 backoff = initialBackoffMillis
                 recordCoordinatorInstance(connected.ready.coordinatorInstanceId, accessToken)
                 publishIfCurrent(gen, WorkerWebSocketState.CONNECTED, "Control channel connected")
+                try {
+                    onConnected()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Post-connect confirmation hooks must not drop an established socket.
+                }
                 logSafe(
                     "stage=connected attempt=$attempt endpoint=$safeEndpoint " +
                         "connection_id=${sanitizeWsMessage(connected.ready.connectionId, accessToken)} " +
@@ -407,6 +462,17 @@ class WorkerWebSocketManager(
                 publishIfCurrent(gen, WorkerWebSocketState.AUTH_FAILED, "Protocol version mismatch")
                 onAuthSignal(WorkerWebSocketState.AUTH_FAILED, "protocol_version_mismatch")
                 false
+            }
+            code == 4001 && (reason == "session renewed" || reason == "session_renewed") -> {
+                logSafe("stage=session_renewed_close", accessToken)
+                onAuthSignal(WorkerWebSocketState.RECONNECTING, "session_renewed")
+                if (!canConnect()) {
+                    publishIfCurrent(gen, WorkerWebSocketState.DISCONNECTED, "Refreshing session")
+                    false
+                } else {
+                    publishIfCurrent(gen, WorkerWebSocketState.RECONNECTING, "Session renewed; reconnecting")
+                    true
+                }
             }
             code == 1008 || code == 1009 -> {
                 val safeMsg = sanitizeWsMessage(

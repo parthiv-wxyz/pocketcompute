@@ -1,6 +1,7 @@
 package com.pocketcompute.androidworker.ws
 
 import com.pocketcompute.androidworker.auth.sanitizeAuthMessage
+import com.pocketcompute.androidworker.auth.validateHeaderSafeToken
 import com.pocketcompute.androidworker.auth.validateNodeId
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -231,9 +232,18 @@ private object WsSocketCloser {
         ThreadPoolExecutor.DiscardOldestPolicy(),
     ).apply { allowCoreThreadTimeOut(true) }
 
-    fun closeAsync(socket: Socket) {
+    fun closeAsync(socket: Socket, sendCloseFrame: (() -> Unit)? = null) {
         try {
-            executor.execute { safelyClose(socket) }
+            executor.execute {
+                if (sendCloseFrame != null) {
+                    try {
+                        sendCloseFrame()
+                    } catch (_: Exception) {
+                        // Best-effort RFC 6455 close frame before closing TCP socket.
+                    }
+                }
+                safelyClose(socket)
+            }
         } catch (_: Exception) {
             safelyClose(socket)
         }
@@ -267,7 +277,7 @@ class WorkerWebSocketClient(
         expectedNodeId: String,
     ): WebSocketConnection {
         currentCoroutineContext().ensureActive()
-        require(accessToken.isNotBlank()) { "accessToken must not be blank" }
+        val safeToken = validateHeaderSafeToken(accessToken)
         val validated = validateLoopbackWebSocketUrl(url, expectedNodeId)
 
         val socket = socketFactory()
@@ -290,7 +300,7 @@ class WorkerWebSocketClient(
                 append("Connection: Upgrade\r\n")
                 append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
                 append("Sec-WebSocket-Version: 13\r\n")
-                append("Authorization: Bearer ").append(accessToken).append("\r\n")
+                append("Authorization: Bearer ").append(safeToken).append("\r\n")
                 append("\r\n")
             }
             out.write(upgradeRequest.toByteArray(Charsets.US_ASCII))
@@ -538,7 +548,17 @@ private class SocketWebSocketConnection(
 
     override fun close(code: Int, reason: String) {
         if (!closed.compareAndSet(false, true)) return
-        WsSocketCloser.closeAsync(socket)
+        val closeCode = if (code in 1000..4999) code else 1000
+        val reasonBytes = reason.toByteArray(Charsets.UTF_8).let { bytes ->
+            if (bytes.size > MAX_CONTROL_FRAME_BYTES - 2) bytes.copyOf(MAX_CONTROL_FRAME_BYTES - 2) else bytes
+        }
+        val payload = ByteArray(2 + reasonBytes.size)
+        payload[0] = ((closeCode ushr 8) and 0xFF).toByte()
+        payload[1] = (closeCode and 0xFF).toByte()
+        System.arraycopy(reasonBytes, 0, payload, 2, reasonBytes.size)
+        WsSocketCloser.closeAsync(socket) {
+            sendFrame(OPCODE_CLOSE, payload)
+        }
     }
 
     private fun parseServerJsonEvent(raw: String): WsServerEvent {

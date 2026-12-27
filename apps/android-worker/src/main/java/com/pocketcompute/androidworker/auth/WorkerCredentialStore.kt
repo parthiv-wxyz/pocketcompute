@@ -30,13 +30,19 @@ data class WorkerCredentials(
     val accessToken: String? = null,
     val sessionExpiresAt: String? = null,
     val pairingStatus: String? = null,
+    val coordinatorPublicKeySpkiB64: String? = null,
+    val coordinatorFingerprintSha256: String? = null,
+    val pendingRenewalKey: String? = null,
+    val pendingRenewalTokenHash: String? = null,
 ) {
     override fun toString(): String =
         "WorkerCredentials(nodeId=$nodeId, requestId=$requestId, " +
             "claimToken=${if (claimToken != null) "<redacted>" else "null"}, " +
             "sessionId=$sessionId, " +
             "accessToken=${if (accessToken != null) "<redacted>" else "null"}, " +
-            "sessionExpiresAt=$sessionExpiresAt, pairingStatus=$pairingStatus)"
+            "sessionExpiresAt=$sessionExpiresAt, pairingStatus=$pairingStatus, " +
+            "coordinatorFingerprintSha256=$coordinatorFingerprintSha256, " +
+            "pendingRenewalKey=${if (pendingRenewalKey != null) "<redacted>" else "null"})"
 }
 
 interface CredentialStore {
@@ -108,6 +114,8 @@ class InMemoryCredentialStore(
                 sessionId = null,
                 accessToken = null,
                 sessionExpiresAt = null,
+                pendingRenewalKey = null,
+                pendingRenewalTokenHash = null,
             )
         }
     }
@@ -156,7 +164,11 @@ class AndroidKeystoreCredentialStore(
             putOrRemoveString(editor, KEY_ACCESS_TOKEN, encryptedAccessToken)
             putOrRemoveString(editor, KEY_SESSION_EXPIRES_AT, credentials.sessionExpiresAt)
             putOrRemoveString(editor, KEY_PAIRING_STATUS, credentials.pairingStatus)
-            editor.apply()
+            putOrRemoveString(editor, KEY_COORDINATOR_PUBLIC_KEY_SPKI_B64, credentials.coordinatorPublicKeySpkiB64)
+            putOrRemoveString(editor, KEY_COORDINATOR_FINGERPRINT_SHA256, credentials.coordinatorFingerprintSha256)
+            putOrRemoveString(editor, KEY_PENDING_RENEWAL_KEY, credentials.pendingRenewalKey)
+            putOrRemoveString(editor, KEY_PENDING_RENEWAL_TOKEN_HASH, credentials.pendingRenewalTokenHash)
+            editor.commit()
         }
     }
 
@@ -166,7 +178,7 @@ class AndroidKeystoreCredentialStore(
                 .remove(KEY_REQUEST_ID)
                 .remove(KEY_CLAIM_TOKEN)
                 .remove(KEY_PAIRING_STATUS)
-                .apply()
+                .commit()
         }
     }
 
@@ -176,7 +188,9 @@ class AndroidKeystoreCredentialStore(
                 .remove(KEY_SESSION_ID)
                 .remove(KEY_ACCESS_TOKEN)
                 .remove(KEY_SESSION_EXPIRES_AT)
-                .apply()
+                .remove(KEY_PENDING_RENEWAL_KEY)
+                .remove(KEY_PENDING_RENEWAL_TOKEN_HASH)
+                .commit()
         }
     }
 
@@ -271,6 +285,10 @@ class AndroidKeystoreCredentialStore(
         internal const val KEY_ACCESS_TOKEN = "access_token_enc"
         internal const val KEY_SESSION_EXPIRES_AT = "session_expires_at"
         internal const val KEY_PAIRING_STATUS = "pairing_status"
+        internal const val KEY_COORDINATOR_PUBLIC_KEY_SPKI_B64 = "coordinator_public_key_spki_b64"
+        internal const val KEY_COORDINATOR_FINGERPRINT_SHA256 = "coordinator_fingerprint_sha256"
+        internal const val KEY_PENDING_RENEWAL_KEY = "pending_renewal_key"
+        internal const val KEY_PENDING_RENEWAL_TOKEN_HASH = "pending_renewal_token_hash"
 
         internal fun loadCredentialsFromStore(
             nodeId: String,
@@ -288,8 +306,15 @@ class AndroidKeystoreCredentialStore(
             }
             val encodedAccessToken = readString(KEY_ACCESS_TOKEN)
             val accessToken = encodedAccessToken?.let { decryptValue(it) }
+            val accessTokenMissingOrCorrupt = encodedAccessToken == null || accessToken == null
             if (encodedAccessToken != null && accessToken == null) {
                 keysToRemove += KEY_ACCESS_TOKEN
+            }
+            if (accessTokenMissingOrCorrupt) {
+                if (readString(KEY_SESSION_ID) != null) keysToRemove += KEY_SESSION_ID
+                if (readString(KEY_SESSION_EXPIRES_AT) != null) keysToRemove += KEY_SESSION_EXPIRES_AT
+                if (readString(KEY_PENDING_RENEWAL_KEY) != null) keysToRemove += KEY_PENDING_RENEWAL_KEY
+                if (readString(KEY_PENDING_RENEWAL_TOKEN_HASH) != null) keysToRemove += KEY_PENDING_RENEWAL_TOKEN_HASH
             }
             if (keysToRemove.isNotEmpty()) {
                 removeKeys(keysToRemove)
@@ -298,10 +323,14 @@ class AndroidKeystoreCredentialStore(
                 nodeId = nodeId,
                 requestId = readString(KEY_REQUEST_ID),
                 claimToken = claimToken,
-                sessionId = readString(KEY_SESSION_ID),
+                sessionId = if (accessTokenMissingOrCorrupt) null else readString(KEY_SESSION_ID),
                 accessToken = accessToken,
-                sessionExpiresAt = readString(KEY_SESSION_EXPIRES_AT),
+                sessionExpiresAt = if (accessTokenMissingOrCorrupt) null else readString(KEY_SESSION_EXPIRES_AT),
                 pairingStatus = readString(KEY_PAIRING_STATUS),
+                coordinatorPublicKeySpkiB64 = readString(KEY_COORDINATOR_PUBLIC_KEY_SPKI_B64),
+                coordinatorFingerprintSha256 = readString(KEY_COORDINATOR_FINGERPRINT_SHA256),
+                pendingRenewalKey = if (accessTokenMissingOrCorrupt) null else readString(KEY_PENDING_RENEWAL_KEY),
+                pendingRenewalTokenHash = if (accessTokenMissingOrCorrupt) null else readString(KEY_PENDING_RENEWAL_TOKEN_HASH),
             )
         }
     }

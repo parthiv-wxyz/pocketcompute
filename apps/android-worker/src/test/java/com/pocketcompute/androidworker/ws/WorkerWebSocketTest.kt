@@ -773,6 +773,143 @@ class WorkerWebSocketTest {
         assertEquals(listOf("e5-null", "e1-inst2"), received.map { it.eventId })
     }
 
+    @Test
+    fun clientRejectsCrlfTokenAndSendsCloseFrameAndManagerHandles4001Renewed(): Unit = runBlocking {
+        val client = WorkerWebSocketClient()
+        assertFailsWith<IllegalArgumentException> {
+            client.connect(
+                "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId",
+                "bad\r\nX-Injected: 1",
+                testNodeId,
+            )
+        }
+
+        // Loopback server observes RFC 6455 Close opcode when client calls close().
+        val observedCloseOpcode = CompletableDeferred<Int>()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val serverJob = launch(Dispatchers.IO) {
+            server.accept().use { socket ->
+                val headers = readHttpHeaders(socket.getInputStream())
+                val accept = computeWebSocketAccept(headers.second["sec-websocket-key"]!!)
+                val out = socket.getOutputStream()
+                out.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+                writeUnmaskedFrame(
+                    out,
+                    0x1,
+                    JSONObject().apply {
+                        put("message_id", "ready-close")
+                        put("protocol_version", "1.0.0")
+                        put("timestamp_utc", "2026-12-27T10:00:00Z")
+                        put("type", "connection.ready")
+                        put("payload", JSONObject().apply {
+                            put("node_id", testNodeId)
+                            put("connection_id", "conn-close")
+                        })
+                    }.toString().toByteArray(Charsets.UTF_8),
+                )
+                val closeFrame = readMaskedClientFrame(socket.getInputStream())
+                observedCloseOpcode.complete(closeFrame.first)
+            }
+        }
+        try {
+            val conn = client.connect(
+                "ws://127.0.0.1:${server.localPort}/api/v1/ws/worker/$testNodeId",
+                testToken,
+                testNodeId,
+            )
+            conn.close(1000, "bye")
+            assertEquals(0x8, withTimeout(2_000) { observedCloseOpcode.await() })
+        } finally {
+            server.close()
+            serverJob.join()
+        }
+
+        // Manager handles 4001 "session renewed" and fires onConnected on ready.
+        var connectedCount = 0
+        var allowConnect = true
+        val signals = CopyOnWriteArrayList<Pair<WorkerWebSocketState, String?>>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                object : WebSocketConnection {
+                    override val ready = WsReadyInfo(testNodeId, "conn-ren", 20)
+                    override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                    override suspend fun readEvent(): WsServerEvent {
+                        allowConnect = false
+                        return WsServerEvent.Closed(WsDisconnect(4001, "session renewed"))
+                    }
+                    override fun close(code: Int, reason: String) = Unit
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { allowConnect },
+            onAuthSignal = { s, r -> signals += s to r },
+            onConnected = { connectedCount += 1 },
+            delayFn = { delay(5) },
+        )
+        manager.start(this)
+        withTimeout(1_000) {
+            while (manager.state.value != WorkerWebSocketState.DISCONNECTED || connectedCount == 0) delay(5)
+        }
+        assertEquals(1, connectedCount)
+        assertEquals(WorkerWebSocketState.RECONNECTING to "session_renewed", signals.single())
+    }
+
+    @Test
+    fun managerVerifiesCoordinatorBeforeEveryConnectAndStopsOnMismatchWithoutSendingToken(): Unit = runBlocking {
+        val verifyAttempts = AtomicInteger(0)
+        val connectAttempts = AtomicInteger(0)
+        val signals = CopyOnWriteArrayList<Pair<WorkerWebSocketState, String?>>()
+        val manager = WorkerWebSocketManager(
+            connector = WebSocketConnector { _, _, _ ->
+                if (connectAttempts.incrementAndGet() == 1) {
+                    object : WebSocketConnection {
+                        override val ready = WsReadyInfo(testNodeId, "conn-v1", 20)
+                        override suspend fun sendHeartbeat(status: String, messageId: String) = Unit
+                        override suspend fun readEvent(): WsServerEvent =
+                            WsServerEvent.Closed(WsDisconnect(1012, "restart"))
+                        override fun close(code: Int, reason: String) = Unit
+                    }
+                } else {
+                    error("Must not open WS after coordinator identity mismatch")
+                }
+            },
+            wsUrlProvider = { "ws://127.0.0.1:8000/api/v1/ws/worker/$testNodeId" },
+            accessTokenProvider = { testToken },
+            expectedNodeIdProvider = { testNodeId },
+            canConnect = { true },
+            verifyCoordinatorBeforeConnect = {
+                when (verifyAttempts.incrementAndGet()) {
+                    1 -> WsCoordinatorVerification.TransientError("restarting")
+                    2 -> WsCoordinatorVerification.Ok
+                    else -> WsCoordinatorVerification.IdentityMismatch("fingerprint changed")
+                }
+            },
+            onAuthSignal = { s, r -> signals += s to r },
+            initialBackoffMillis = 5L,
+            maxBackoffMillis = 10L,
+            delayFn = { delay(it) },
+        )
+
+        manager.start(this)
+        withTimeout(2_000) {
+            while (manager.state.value != WorkerWebSocketState.AUTH_FAILED) delay(5)
+        }
+        delay(30)
+        assertEquals(3, verifyAttempts.get())
+        assertEquals(1, connectAttempts.get(), "WS must only connect when challenge succeeded")
+        assertEquals(WorkerWebSocketState.AUTH_FAILED to "coordinator_identity_mismatch", signals.single())
+    }
+
     private fun readHttpHeaders(input: InputStream): Pair<String, Map<String, String>> {
         val out = ByteArrayOutputStream()
         var matched = 0

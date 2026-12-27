@@ -25,7 +25,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.activity.viewModels
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,7 +34,6 @@ import com.pocketcompute.androidworker.connectivity.ConnectivityState
 import com.pocketcompute.androidworker.connectivity.CoordinatorConnectivityViewModel
 import com.pocketcompute.androidworker.ws.WorkerWebSocketState
 import com.pocketcompute.androidworker.profile.AndroidCapabilityProfile
-import com.pocketcompute.androidworker.profile.AndroidHardwareProfiler
 
 class MainActivity : ComponentActivity() {
     private val connectivityViewModel: CoordinatorConnectivityViewModel by viewModels()
@@ -43,7 +41,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val profile = remember { AndroidHardwareProfiler(applicationContext).profile() }
+            val profile by connectivityViewModel.capabilityProfile.collectAsState()
             PocketComputeWorkerApp(profile, connectivityViewModel)
         }
     }
@@ -54,13 +52,15 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        connectivityViewModel.onBackground()
+        if (!isChangingConfigurations) {
+            connectivityViewModel.onBackground()
+        }
         super.onStop()
     }
 }
 
 @Composable
-private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivityViewModel: CoordinatorConnectivityViewModel) {
+private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile?, connectivityViewModel: CoordinatorConnectivityViewModel) {
     val connectionState by connectivityViewModel.state.collectAsState()
     val connectionError by connectivityViewModel.error.collectAsState()
     val monitoringEnabled by connectivityViewModel.monitoringEnabled.collectAsState()
@@ -68,6 +68,9 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
     val authMessage by connectivityViewModel.authMessage.collectAsState()
     val workerNodeId by connectivityViewModel.workerNodeId.collectAsState()
     val sessionExpiresAt by connectivityViewModel.sessionExpiresAt.collectAsState()
+    val verificationCode by connectivityViewModel.verificationCode.collectAsState()
+    val coordinatorTrustRequired by connectivityViewModel.coordinatorTrustRequired.collectAsState()
+    val pendingCoordinatorFingerprint by connectivityViewModel.pendingCoordinatorFingerprint.collectAsState()
     val wsState by connectivityViewModel.wsState.collectAsState()
     val wsMessage by connectivityViewModel.wsMessage.collectAsState()
     val wsLastHeartbeatAckAt by connectivityViewModel.wsLastHeartbeatAckAt.collectAsState()
@@ -118,6 +121,9 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
                     authState = authState,
                     workerNodeId = workerNodeId,
                     sessionExpiresAt = sessionExpiresAt,
+                    verificationCode = verificationCode,
+                    coordinatorTrustRequired = coordinatorTrustRequired,
+                    pendingCoordinatorFingerprint = pendingCoordinatorFingerprint,
                     authMessage = authMessage,
                     wsState = wsState,
                     wsMessage = wsMessage,
@@ -125,21 +131,26 @@ private fun PocketComputeWorkerApp(profile: AndroidCapabilityProfile, connectivi
                     isConnected = connectionState == ConnectivityState.CONNECTED,
                     onRequestPairing = connectivityViewModel::requestPairing,
                     onCheckStatus = connectivityViewModel::checkPairingStatus,
+                    onTrustCoordinator = connectivityViewModel::trustAndPinCoordinator,
                     onRenewSession = connectivityViewModel::renewSession,
                     onClearPairing = connectivityViewModel::clearLocalPairing,
                 )
                 Spacer(modifier = Modifier.height(16.dp))
                 HorizontalDivider()
                 Spacer(modifier = Modifier.height(12.dp))
-                ProfileRow("Android", "${profile.osVersion} (API ${profile.apiLevel})")
-                ProfileRow("CPU architecture", profile.cpuArchitecture ?: "Unavailable")
-                ProfileRow("Logical processors", profile.logicalCores?.toString() ?: "Unavailable")
-                ProfileRow("CPU topology", profile.cpuTopology ?: "Unavailable")
-                ProfileRow("Memory", memoryText(profile))
-                ProfileRow("Storage available", bytesText(profile.storageFreeBytes))
-                ProfileRow("Battery", batteryText(profile))
-                ProfileRow("Thermal status", profile.thermalState ?: "Unavailable")
-                ProfileRow("GPU renderer", profile.gpuRenderer ?: "Unavailable (metadata only)")
+                if (profile != null) {
+                    ProfileRow("Android", "${profile.osVersion} (API ${profile.apiLevel})")
+                    ProfileRow("CPU architecture", profile.cpuArchitecture ?: "Unavailable")
+                    ProfileRow("Logical processors", profile.logicalCores?.toString() ?: "Unavailable")
+                    ProfileRow("CPU topology", profile.cpuTopology ?: "Unavailable")
+                    ProfileRow("Memory", memoryText(profile))
+                    ProfileRow("Storage available", bytesText(profile.storageFreeBytes))
+                    ProfileRow("Battery", batteryText(profile))
+                    ProfileRow("Thermal status", profile.thermalState ?: "Unavailable")
+                    ProfileRow("GPU renderer", profile.gpuRenderer ?: "Unavailable (metadata only)")
+                } else {
+                    Text(text = "Loading capability profile...", style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }
@@ -196,6 +207,9 @@ private fun AuthTrustSection(
     authState: WorkerAuthState,
     workerNodeId: String,
     sessionExpiresAt: String?,
+    verificationCode: String?,
+    coordinatorTrustRequired: Boolean,
+    pendingCoordinatorFingerprint: String?,
     authMessage: String?,
     wsState: WorkerWebSocketState,
     wsMessage: String?,
@@ -203,6 +217,7 @@ private fun AuthTrustSection(
     isConnected: Boolean,
     onRequestPairing: () -> Unit,
     onCheckStatus: () -> Unit,
+    onTrustCoordinator: () -> Unit,
     onRenewSession: () -> Unit,
     onClearPairing: () -> Unit,
 ) {
@@ -212,6 +227,40 @@ private fun AuthTrustSection(
     ProfileRow("Worker ID", workerNodeId.take(16))
     if (authState == WorkerAuthState.AUTHENTICATED && sessionExpiresAt != null) {
         ProfileRow("Session expires", sessionExpiresAt)
+    }
+    if (authState == WorkerAuthState.PAIRING_PENDING && verificationCode != null) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Verification code: $verificationCode",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        if (pendingCoordinatorFingerprint != null) {
+            Text(
+                text = "Coordinator fingerprint: ${pendingCoordinatorFingerprint.take(27)}...",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Text(
+            text = "Confirm this code matches the Windows coordinator admin console before approving.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    if (coordinatorTrustRequired) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Existing paired credentials preserved. Verify coordinator fingerprint before pinning:",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (pendingCoordinatorFingerprint != null) {
+            Text(
+                text = pendingCoordinatorFingerprint,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Button(onClick = onTrustCoordinator, enabled = isConnected) {
+            Text(text = "Trust & Pin Coordinator")
+        }
     }
     if (authMessage != null) {
         Spacer(modifier = Modifier.height(2.dp))
