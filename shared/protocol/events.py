@@ -34,6 +34,17 @@ StateEventType = Literal[
     "worker.heartbeat.updated",
     "worker.removed",
     "worker.capabilities.updated",
+    "task.created",
+    "task.updated",
+    "task.completed",
+    "task.failed",
+    "task.cancelled",
+    "task.expired",
+    "work.available",
+    "work.assigned",
+    "work.cancelled",
+    "work.completed",
+    "work.failed",
 ]
 
 WORKER_SCOPED_PUSH_EVENTS: frozenset[str] = frozenset(
@@ -42,6 +53,9 @@ WORKER_SCOPED_PUSH_EVENTS: frozenset[str] = frozenset(
         "worker.session.renewed",
         "worker.session.revoked",
         "worker.removed",
+        "work.available",
+        "work.assigned",
+        "work.cancelled",
     }
 )
 

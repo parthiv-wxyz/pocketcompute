@@ -67,6 +67,10 @@ class ConnectionRegistry:
         with self._lock:
             return node_id in self._current_by_node
 
+    def connected_node_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._current_by_node.keys())
+
 
 async def close_websocket(websocket: Any, *, code: int = 4001, reason: str = "") -> None:
     """Close a socket without letting an already-closed transport block control routes."""

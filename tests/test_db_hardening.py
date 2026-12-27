@@ -62,7 +62,7 @@ def _seed_paired_node(db: Database, node_id: str = "node-1", session_id: str = "
 
 def test_pragma_consistency_across_all_connection_helpers(tmp_path: Path):
     db = Database(tmp_path / "pragmas.sqlite3")
-    assert db.get_schema_version() == SCHEMA_VERSION == 2
+    assert db.get_schema_version() == SCHEMA_VERSION == 3
 
     with db.connection() as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -151,7 +151,7 @@ def test_v0_legacy_database_migrates_to_v2_preserving_data(tmp_path: Path):
         conn.commit()
 
     db = Database(db_path)
-    assert db.get_schema_version() == 2
+    assert db.get_schema_version() == SCHEMA_VERSION
 
     # Existing Infinix node, session, profile, and pending pairing are all preserved.
     node = db.get_node("infinix-x6815b")
@@ -183,7 +183,7 @@ def test_v0_legacy_database_migrates_to_v2_preserving_data(tmp_path: Path):
 
     # Re-initializing is idempotent.
     db2 = Database(db_path)
-    assert db2.get_schema_version() == 2
+    assert db2.get_schema_version() == SCHEMA_VERSION
 
 
 def test_v1_to_v2_migration_backfills_all_node_states(tmp_path: Path):
@@ -239,7 +239,7 @@ def test_v1_to_v2_migration_backfills_all_node_states(tmp_path: Path):
         conn.commit()
 
     db = Database(db_path)
-    assert db.get_schema_version() == 2
+    assert db.get_schema_version() == SCHEMA_VERSION
     assert (db.get_node("n-pending")["availability_state"], db.get_node("n-pending")["execution_load"]) == ("pending", "unknown")
     assert (db.get_node("n-paused")["availability_state"], db.get_node("n-paused")["execution_load"]) == ("paused", "idle")
     assert (db.get_node("n-busy")["availability_state"], db.get_node("n-busy")["execution_load"]) == ("active", "busy")

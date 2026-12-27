@@ -64,6 +64,28 @@ from shared.protocol.models import (
     UnpairResponse,
     WebSocketErrorMessage,
 )
+from shared.protocol.workloads import (
+    CreateTaskRequest,
+    HandlerDescriptor,
+    HandlerRegistrationRef,
+    TaskDetailResponse,
+    TaskErrorInfo,
+    TaskListResponse,
+    TaskResultSummary,
+    TaskSummary,
+    WorkAssignment,
+    WorkClaimRequest,
+    WorkClaimResponse,
+    WorkerHandlersUpdateRequest,
+    WorkerHandlersUpdateResponse,
+    WorkProgressRequest,
+    WorkProgressResponse,
+    WorkResultRequest,
+    WorkResultResponse,
+    WorkUnitSummary,
+    canonical_json,
+)
+from services.execution import HandlerValidationError, UnknownHandlerError, build_default_registry
 
 from .adb import (
     AdbClient,
@@ -120,6 +142,8 @@ _ADMIN_EXACT_PATHS = frozenset(
         "/api/v1/pair/requests",
         "/api/v1/pair/confirm",
         "/api/v1/nodes",
+        "/api/v1/tasks",
+        "/api/v1/work/reclaim",
     }
 )
 _SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -139,6 +163,11 @@ _WORKER_SUPPORTED_ENDPOINTS: list[str] = [
     "POST /api/v1/sessions/renew",
     "PUT /api/v1/nodes/{node_id}/profile",
     "POST /api/v1/nodes/{node_id}/heartbeat",
+    "GET /api/v1/handlers",
+    "PUT /api/v1/nodes/{node_id}/handlers",
+    "POST /api/v1/work/claim",
+    "POST /api/v1/work/progress",
+    "POST /api/v1/work/result",
     "WS /api/v1/ws/worker/{node_id}",
 ]
 
@@ -171,6 +200,7 @@ class CoordinatorRuntime:
         self.identity = identity
         self.events = CoordinatorEventHub()
         self.connections = ConnectionRegistry()
+        self.handler_registry = build_default_registry()
         self.session_cleanup = SessionCleanupGate()
         self.retention_cleanup = SessionCleanupGate(interval_seconds=3600.0)
         self.pair_request_ip_limiter = PairingRateLimiter(
@@ -334,6 +364,14 @@ def build_runtime(
     recovered = database.recover_stale_node_states(now)
     if recovered:
         logger.info("Recovered %d stale online/busy node state(s) to offline on startup", recovered)
+    work_recovery = database.recover_active_work_on_startup(now)
+    if work_recovery["requeued"] or work_recovery["failed"] or work_recovery["expired_tasks"]:
+        logger.info(
+            "Recovered workload state on startup (requeued=%d, failed=%d, expired_tasks=%d)",
+            work_recovery["requeued"],
+            work_recovery["failed"],
+            work_recovery["expired_tasks"],
+        )
     cutoff = now - timedelta(days=config.retention_days)
     pruned_pairings = database.prune_terminal_pairings(cutoff)
     pruned_sessions = database.prune_ended_sessions(cutoff, now=now)
@@ -359,11 +397,84 @@ def build_runtime(
 def _is_admin_route(method: str, path: str) -> bool:
     if path in _ADMIN_EXACT_PATHS:
         return True
+    if path.startswith("/api/v1/tasks/"):
+        return True
     if path.startswith("/api/v1/nodes/") and path.endswith("/sessions/revoke"):
         return True
     if method.upper() == "DELETE" and path.startswith("/api/v1/nodes/"):
         return True
     return False
+
+
+def _task_summary_from_row(row: sqlite3.Row) -> TaskSummary:
+    error_info = None
+    if row["error_code"]:
+        error_info = TaskErrorInfo(
+            code=str(row["error_code"]),
+            message=str(row["error_message"] or row["error_code"]),
+        )
+    return TaskSummary(
+        task_id=str(row["task_id"]),
+        handler_id=str(row["handler_id"]),
+        handler_version=str(row["handler_version"]),
+        status=row["status"],
+        total_units=int(row["total_units"]),
+        completed_units=int(row["completed_units"]),
+        failed_units=int(row["failed_units"]),
+        deadline_at=decode_time(row["deadline_at"]),
+        lease_seconds=int(row["lease_seconds"]),
+        max_attempts=int(row["max_attempts"]),
+        result_sha256=row["result_sha256"],
+        error=error_info,
+        created_at=decode_time(row["created_at"]),
+        updated_at=decode_time(row["updated_at"]),
+        completed_at=decode_time(row["completed_at"]),
+    )
+
+
+def _work_unit_summary_from_row(row: sqlite3.Row) -> WorkUnitSummary:
+    error_info = None
+    if row["error_code"]:
+        error_info = TaskErrorInfo(
+            code=str(row["error_code"]),
+            message=str(row["error_message"] or row["error_code"]),
+        )
+    return WorkUnitSummary(
+        work_unit_id=str(row["work_unit_id"]),
+        task_id=str(row["task_id"]),
+        unit_index=int(row["unit_index"]),
+        status=row["status"],
+        target_role=row["target_role"],
+        input_sha256=str(row["input_sha256"]),
+        attempt_count=int(row["attempt_count"]),
+        max_attempts=int(row["max_attempts"]),
+        current_attempt_id=row["current_attempt_id"],
+        assigned_node_id=row["assigned_node_id"],
+        lease_expires_at=decode_time(row["lease_expires_at"]),
+        progress_percent=int(row["progress_percent"]),
+        result_sha256=row["result_sha256"],
+        error=error_info,
+        updated_at=decode_time(row["updated_at"]),
+        completed_at=decode_time(row["completed_at"]),
+    )
+
+
+async def _push_worker_state_event(runtime: CoordinatorRuntime, node_id: str, event) -> None:
+    envelope = WorkerStateEventMessage(
+        protocol_version=runtime.config.protocol_version,
+        timestamp_utc=event.occurred_at,
+        payload={
+            "event_id": event.event_id,
+            "event_type": event.event_type,
+            "schema_version": event.schema_version,
+            "instance_id": event.instance_id,
+            "node_id": event.node_id,
+            "sequence": event.sequence,
+            "occurred_at": encode_time(event.occurred_at),
+            "payload": event.payload,
+        },
+    ).model_dump(mode="json")
+    await runtime.connections.send_json_to_node(node_id, envelope)
 
 
 def _allowed_host_values(port: int, configured_allowed_hosts: tuple[str, ...] | None) -> frozenset[str]:
@@ -1129,6 +1240,306 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             session_active=database.has_active_session(node_id, now),
         )
 
+    @app.get("/api/v1/handlers", response_model=list[HandlerDescriptor])
+    def list_worker_handlers() -> list[HandlerDescriptor]:
+        return runtime.handler_registry.descriptors()
+
+    @app.put("/api/v1/nodes/{node_id}/handlers", response_model=WorkerHandlersUpdateResponse)
+    def update_node_handlers(
+        node_id: str,
+        payload: WorkerHandlersUpdateRequest,
+        request: Request,
+        principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)],
+    ) -> WorkerHandlersUpdateResponse:
+        _enforce_rate_limit(runtime.general_limiter, request, node_id=node_id)
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        if principal.node["node_id"] != node_id:
+            raise api_error(403, "node_access_denied", "Session cannot update another node's handlers")
+        accepted: list[HandlerRegistrationRef] = []
+        rejected: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for ref in payload.handlers:
+            key = (ref.handler_id, ref.handler_version)
+            if key in seen:
+                continue
+            seen.add(key)
+            if runtime.handler_registry.supports(ref.handler_id, ref.handler_version):
+                accepted.append(ref)
+            else:
+                rejected.append(f"{ref.handler_id}@{ref.handler_version}")
+        now = utc_now()
+        database.set_node_handlers(
+            node_id,
+            [(r.handler_id, r.handler_version) for r in accepted],
+            now,
+        )
+        event_hub.publish(
+            "worker.capabilities.updated",
+            node_id=node_id,
+            payload={"handlers": [f"{r.handler_id}@{r.handler_version}" for r in accepted]},
+            occurred_at=now,
+        )
+        return WorkerHandlersUpdateResponse(
+            node_id=node_id,
+            accepted_handlers=accepted,
+            rejected_handlers=rejected,
+        )
+
+    @app.post("/api/v1/work/claim", response_model=WorkClaimResponse)
+    def claim_work_unit(
+        payload: WorkClaimRequest,
+        request: Request,
+        principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)],
+    ) -> WorkClaimResponse:
+        node_id = str(principal.node["node_id"])
+        _enforce_rate_limit(runtime.general_limiter, request, node_id=node_id)
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        supported = [
+            (r.handler_id, r.handler_version)
+            for r in payload.supported_handlers
+            if runtime.handler_registry.supports(r.handler_id, r.handler_version)
+        ]
+        if not supported:
+            return WorkClaimResponse(assignment=None)
+        now = utc_now()
+        attempt_id = f"att-{uuid4().hex[:24]}"
+        claimed = database.claim_next_work_unit(
+            node_id=node_id,
+            supported_handlers=supported,
+            worker_role_tag=payload.worker_role_tag,
+            attempt_id=attempt_id,
+            now=now,
+        )
+        if claimed is None:
+            return WorkClaimResponse(assignment=None)
+        event_hub.publish(
+            "work.assigned",
+            node_id=node_id,
+            payload={
+                "task_id": claimed["task_id"],
+                "work_unit_id": claimed["work_unit_id"],
+                "attempt_id": claimed["attempt_id"],
+                "attempt_number": claimed["attempt_number"],
+                "handler_id": claimed["handler_id"],
+                "handler_version": claimed["handler_version"],
+            },
+            occurred_at=now,
+        )
+        return WorkClaimResponse(
+            assignment=WorkAssignment(
+                protocol_version=runtime_config.protocol_version,
+                task_id=claimed["task_id"],
+                work_unit_id=claimed["work_unit_id"],
+                attempt_id=claimed["attempt_id"],
+                attempt_number=claimed["attempt_number"],
+                handler_id=claimed["handler_id"],
+                handler_version=claimed["handler_version"],
+                input_sha256=claimed["input_sha256"],
+                payload=claimed["payload"],
+                lease_expires_at=claimed["lease_expires_at"],
+                deadline_at=claimed["deadline_at"],
+                timeout_seconds=claimed["timeout_seconds"],
+            )
+        )
+
+    @app.post("/api/v1/work/progress", response_model=WorkProgressResponse)
+    def report_work_progress(
+        payload: WorkProgressRequest,
+        request: Request,
+        principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)],
+    ) -> WorkProgressResponse:
+        node_id = str(principal.node["node_id"])
+        _enforce_rate_limit(runtime.general_limiter, request, node_id=node_id)
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        res = database.record_work_progress(
+            task_id=payload.task_id,
+            work_unit_id=payload.work_unit_id,
+            attempt_id=payload.attempt_id,
+            node_id=node_id,
+            progress_percent=payload.progress_percent,
+            now=utc_now(),
+        )
+        return WorkProgressResponse(
+            accepted=bool(res["accepted"]),
+            status=res["status"],
+            cancelled=bool(res["cancelled"]),
+            lease_expires_at=res["lease_expires_at"],
+        )
+
+    @app.post("/api/v1/work/result", response_model=WorkResultResponse)
+    async def submit_work_result(
+        payload: WorkResultRequest,
+        request: Request,
+        principal: Annotated[AuthenticatedPrincipal, Depends(authenticated_principal)],
+    ) -> WorkResultResponse:
+        node_id = str(principal.node["node_id"])
+        _enforce_rate_limit(runtime.general_limiter, request, node_id=node_id)
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        try:
+            handler = runtime.handler_registry.get(payload.handler_id, payload.handler_version)
+        except UnknownHandlerError as exc:
+            raise api_error(400, "unknown_handler", str(exc)) from exc
+
+        now = utc_now()
+        task_row = await asyncio.to_thread(database.get_task, payload.task_id)
+        if task_row is None:
+            raise api_error(404, "task_not_found", "Task not found")
+        if task_row["handler_id"] != payload.handler_id or task_row["handler_version"] != payload.handler_version:
+            raise api_error(400, "handler_mismatch", "Result handler does not match task handler")
+
+        units = await asyncio.to_thread(database.get_task_units, payload.task_id)
+        unit_row = next((u for u in units if u["work_unit_id"] == payload.work_unit_id), None)
+        if unit_row is None:
+            raise api_error(404, "work_unit_not_found", "Work unit not found")
+
+        verified_json: str | None = None
+        verified_sha: str | None = None
+        if payload.status == "completed":
+            if payload.output is None:
+                raise api_error(422, "missing_output", "Completed work result must include output")
+            unit_payload = json.loads(unit_row["payload_json"])
+            try:
+                verified_output, verified_sha = handler.validate_result(
+                    unit_payload, payload.output, payload.output_sha256
+                )
+            except HandlerValidationError as exc:
+                raise api_error(422, "invalid_result", str(exc)) from exc
+            verified_json = canonical_json(verified_output)
+            commit = await asyncio.to_thread(
+                database.commit_work_result,
+                task_id=payload.task_id,
+                work_unit_id=payload.work_unit_id,
+                attempt_id=payload.attempt_id,
+                node_id=node_id,
+                succeeded=True,
+                result_json=verified_json,
+                result_sha256=verified_sha,
+                error_code=None,
+                error_message=None,
+                duration_ms=payload.duration_ms,
+                now=now,
+            )
+        else:
+            err_code = payload.error.code if payload.error is not None else "execution_failed"
+            err_msg = payload.error.message if payload.error is not None else "Worker reported failure"
+            commit = await asyncio.to_thread(
+                database.commit_work_result,
+                task_id=payload.task_id,
+                work_unit_id=payload.work_unit_id,
+                attempt_id=payload.attempt_id,
+                node_id=node_id,
+                succeeded=False,
+                result_json=None,
+                result_sha256=None,
+                error_code=err_code,
+                error_message=err_msg,
+                duration_ms=payload.duration_ms,
+                now=now,
+            )
+
+        if not commit["accepted"]:
+            return WorkResultResponse(
+                accepted=False,
+                task_status=commit["task_status"],
+                unit_status=commit["unit_status"],
+                attempt_status=commit["attempt_status"],
+                result_sha256=None,
+                message=str(commit["reason"]),
+            )
+
+        final_task_status = commit["task_status"]
+        final_result_sha = verified_sha
+        if payload.status == "completed":
+            event_hub.publish(
+                "work.completed",
+                node_id=node_id,
+                payload={
+                    "task_id": payload.task_id,
+                    "work_unit_id": payload.work_unit_id,
+                    "attempt_id": payload.attempt_id,
+                    "result_sha256": verified_sha,
+                },
+                occurred_at=now,
+            )
+        else:
+            event_hub.publish(
+                "work.failed",
+                node_id=node_id,
+                payload={
+                    "task_id": payload.task_id,
+                    "work_unit_id": payload.work_unit_id,
+                    "attempt_id": payload.attempt_id,
+                    "unit_status": commit["unit_status"],
+                },
+                occurred_at=now,
+            )
+
+        if commit["all_units_completed"]:
+            try:
+                fresh_units = await asyncio.to_thread(database.get_task_units, payload.task_id)
+                verified_inputs = [
+                    (int(u["unit_index"]), json.loads(u["result_json"]), u["completed_by_node_id"])
+                    for u in fresh_units
+                ]
+                task_params = json.loads(task_row["parameters_json"])
+                summary, _ = await asyncio.to_thread(
+                    handler.aggregate, payload.task_id, task_params, verified_inputs
+                )
+            except HandlerValidationError as exc:
+                await asyncio.to_thread(
+                    database.finalize_task_failed,
+                    task_id=payload.task_id,
+                    error_code="aggregation_failed",
+                    error_message=str(exc),
+                    now=utc_now(),
+                )
+                final_task_status = "FAILED"
+                event_hub.publish(
+                    "task.failed",
+                    payload={"task_id": payload.task_id, "error_code": "aggregation_failed"},
+                    occurred_at=utc_now(),
+                )
+            else:
+                done_time = utc_now()
+                finalized = await asyncio.to_thread(
+                    database.finalize_task_completed,
+                    task_id=payload.task_id,
+                    result_sha256=summary.result_sha256,
+                    summary_json=summary.model_dump_json(),
+                    now=done_time,
+                )
+                if finalized:
+                    final_task_status = "COMPLETED"
+                    final_result_sha = summary.result_sha256
+                    event_hub.publish(
+                        "task.completed",
+                        payload={
+                            "task_id": payload.task_id,
+                            "result_sha256": summary.result_sha256,
+                            "tile_count": summary.tile_count,
+                        },
+                        occurred_at=done_time,
+                    )
+        elif final_task_status == "FAILED":
+            event_hub.publish(
+                "task.failed",
+                payload={"task_id": payload.task_id, "error_code": "work_unit_failed"},
+                occurred_at=utc_now(),
+            )
+
+        return WorkResultResponse(
+            accepted=True,
+            task_status=final_task_status,
+            unit_status=commit["unit_status"],
+            attempt_status=commit["attempt_status"],
+            result_sha256=final_result_sha,
+            message=str(commit["reason"]),
+        )
+
     @app.websocket("/api/v1/ws/worker/{node_id}")
     async def worker_socket(websocket: WebSocket, node_id: str) -> None:
         instance_id = event_hub.instance_id
@@ -1199,10 +1610,12 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             if not removed:
                 return False
             disconnect_time = utc_now()
-            # Persist offline synchronously with no suspension point so task
-            # cancellation during disconnect/shutdown cannot leave the DB stuck
-            # at "busy"/"available" after removing the connection from the
-            # registry, and so a replacement connection cannot interleave.
+            # Persist offline and release active work assignments synchronously
+            # with no suspension point so task cancellation during
+            # disconnect/shutdown cannot leave the DB stuck at "busy"/"available"
+            # or leave orphaned work leases after removing the connection from
+            # the registry.
+            database.release_node_assignments(node_id, disconnect_time, reason="worker_disconnected")
             database.set_node_offline(node_id, disconnect_time)
             if ws_connected_published:
                 event_payload: dict[str, object] = {
@@ -1660,6 +2073,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         )
         if not approved:
             raise api_error(409, "pairing_request_closed", "Pairing request is no longer pending")
+        database.release_node_assignments(payload.node_id, now, reason="session_rotated_by_repair")
         invalidated = runtime.connections.pop_node(payload.node_id)
         if invalidated is not None:
             event_hub.publish(
@@ -1712,6 +2126,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         now = utc_now()
         revoked = await asyncio.to_thread(database.revoke_sessions, node_id, now)
         logger.info("Worker sessions revoked node_id=%s count=%d", node_id, revoked)
+        database.release_node_assignments(node_id, now, reason="session_revoked")
         invalidated = runtime.connections.pop_node(node_id)
         database.set_node_offline(node_id, now)
         event_hub.publish(
@@ -1749,6 +2164,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         if not await asyncio.to_thread(database.unpair_node, node_id):
             raise api_error(404, "node_not_found", "Node not found")
         now = utc_now()
+        database.release_node_assignments(node_id, now, reason="node_unpaired")
         invalidated = runtime.connections.pop_node(node_id)
         event_hub.publish(
             "worker.removed",
@@ -1769,6 +2185,204 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             )
             await close_websocket(invalidated.websocket, code=4001, reason="node unpaired")
         return UnpairResponse(node_id=node_id)
+
+    @app.get("/api/v1/handlers", response_model=list[HandlerDescriptor])
+    def list_admin_handlers(
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> list[HandlerDescriptor]:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Handler listing requires a loopback connection",
+        )
+        return runtime.handler_registry.descriptors()
+
+    @app.post("/api/v1/tasks", response_model=TaskDetailResponse, status_code=201)
+    async def create_task(
+        payload: CreateTaskRequest,
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> JSONResponse:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Task creation requires a loopback connection",
+        )
+        if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
+            raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        try:
+            handler = runtime.handler_registry.get(payload.handler_id, payload.handler_version)
+        except UnknownHandlerError as exc:
+            raise api_error(400, "unknown_handler", str(exc)) from exc
+        try:
+            partitioned = handler.partition(payload.parameters)
+        except HandlerValidationError as exc:
+            raise api_error(422, "invalid_parameters", str(exc)) from exc
+        if payload.unit_target_roles is not None and len(payload.unit_target_roles) != len(partitioned):
+            raise api_error(
+                422,
+                "invalid_target_roles",
+                f"unit_target_roles length ({len(payload.unit_target_roles)}) must match unit count ({len(partitioned)})",
+            )
+        now = utc_now()
+        task_id = f"task-{uuid4().hex[:20]}"
+        deadline_at = now + timedelta(seconds=payload.constraints.timeout_seconds)
+        unit_rows = []
+        for idx, unit in enumerate(partitioned):
+            target_role = payload.unit_target_roles[idx] if payload.unit_target_roles is not None else "any"
+            unit_rows.append(
+                {
+                    "work_unit_id": f"{task_id}-u{idx:04d}",
+                    "unit_index": unit.unit_index,
+                    "payload_json": canonical_json(unit.payload),
+                    "input_sha256": unit.input_sha256,
+                    "target_role": target_role,
+                }
+            )
+        task_row, created = await asyncio.to_thread(
+            database.create_task_with_units,
+            task_id=task_id,
+            idempotency_key=payload.idempotency_key,
+            handler_id=payload.handler_id,
+            handler_version=payload.handler_version,
+            parameters_json=canonical_json(payload.parameters),
+            deadline_at=deadline_at,
+            lease_seconds=payload.constraints.lease_seconds,
+            max_attempts=payload.constraints.max_attempts,
+            units=unit_rows,
+            now=now,
+        )
+        resolved_task_id = str(task_row["task_id"])
+        units = await asyncio.to_thread(database.get_task_units, resolved_task_id)
+        if created:
+            event_hub.publish(
+                "task.created",
+                payload={
+                    "task_id": resolved_task_id,
+                    "handler_id": payload.handler_id,
+                    "handler_version": payload.handler_version,
+                    "total_units": len(units),
+                },
+                occurred_at=now,
+            )
+            avail_event = event_hub.publish(
+                "work.available",
+                payload={
+                    "task_id": resolved_task_id,
+                    "handler_id": payload.handler_id,
+                    "handler_version": payload.handler_version,
+                },
+                occurred_at=now,
+            )
+            for conn_node_id in runtime.connections.connected_node_ids():
+                await _push_worker_state_event(runtime, conn_node_id, avail_event)
+        agg = None
+        if task_row["aggregated_summary_json"]:
+            agg = TaskResultSummary.model_validate_json(task_row["aggregated_summary_json"])
+        detail = TaskDetailResponse(
+            task=_task_summary_from_row(task_row),
+            units=[_work_unit_summary_from_row(u) for u in units],
+            aggregated_result=agg,
+        )
+        return JSONResponse(status_code=201 if created else 200, content=detail.model_dump(mode="json"))
+
+    @app.get("/api/v1/tasks", response_model=TaskListResponse)
+    def list_tasks(
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+        limit: int = 50,
+    ) -> TaskListResponse:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Task listing requires a loopback connection",
+        )
+        database.reclaim_expired_work(utc_now())
+        rows = database.list_tasks(limit=limit)
+        return TaskListResponse(tasks=[_task_summary_from_row(r) for r in rows])
+
+    @app.get("/api/v1/tasks/{task_id}", response_model=TaskDetailResponse)
+    def get_task_detail(
+        task_id: str,
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> TaskDetailResponse:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Task inspection requires a loopback connection",
+        )
+        database.reclaim_expired_work(utc_now())
+        row = database.get_task(task_id)
+        if row is None:
+            raise api_error(404, "task_not_found", "Task not found")
+        units = database.get_task_units(task_id)
+        agg = None
+        if row["aggregated_summary_json"]:
+            agg = TaskResultSummary.model_validate_json(row["aggregated_summary_json"])
+        return TaskDetailResponse(
+            task=_task_summary_from_row(row),
+            units=[_work_unit_summary_from_row(u) for u in units],
+            aggregated_result=agg,
+        )
+
+    @app.post("/api/v1/tasks/{task_id}/cancel", response_model=TaskDetailResponse)
+    async def cancel_task(
+        task_id: str,
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> TaskDetailResponse:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Task cancellation requires a loopback connection",
+        )
+        now = utc_now()
+        row, notify = await asyncio.to_thread(database.cancel_task, task_id, now)
+        if row is None:
+            raise api_error(404, "task_not_found", "Task not found")
+        if row["status"] == "CANCELLED":
+            event_hub.publish(
+                "task.cancelled",
+                payload={"task_id": task_id},
+                occurred_at=now,
+            )
+            for target_node, attempt_id in notify:
+                cancel_event = event_hub.publish(
+                    "work.cancelled",
+                    node_id=target_node,
+                    payload={"task_id": task_id, "attempt_id": attempt_id},
+                    occurred_at=now,
+                )
+                await _push_worker_state_event(runtime, target_node, cancel_event)
+        units = await asyncio.to_thread(database.get_task_units, task_id)
+        agg = None
+        if row["aggregated_summary_json"]:
+            agg = TaskResultSummary.model_validate_json(row["aggregated_summary_json"])
+        return TaskDetailResponse(
+            task=_task_summary_from_row(row),
+            units=[_work_unit_summary_from_row(u) for u in units],
+            aggregated_result=agg,
+        )
+
+    @app.post("/api/v1/work/reclaim")
+    def reclaim_work(
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+    ) -> dict[str, list[str]]:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Work reclaim requires a loopback connection",
+        )
+        return database.reclaim_expired_work(utc_now())
 
 
 def create_worker_app(runtime: CoordinatorRuntime, *, manage_shutdown: bool = False) -> FastAPI:

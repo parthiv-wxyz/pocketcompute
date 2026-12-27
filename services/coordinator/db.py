@@ -15,7 +15,7 @@ from typing import Any, Iterator, Literal
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ACTIVE_PAIRING_STATUSES: tuple[str, ...] = ("pending", "approved")
 TERMINAL_PAIRING_STATUSES: tuple[str, ...] = ("expired", "rejected", "claimed")
 AVAILABILITY_STATES: tuple[str, ...] = ("pending", "active", "paused")
@@ -168,6 +168,8 @@ class Database:
                 self._migrate_v0_to_v1()
             if version < 2:
                 self._migrate_v1_to_v2()
+            if version < 3:
+                self._migrate_v2_to_v3()
 
     def _migrate_v0_to_v1(self) -> None:
         """Create/upgrade base schema to version 1 atomically without executescript()."""
@@ -350,6 +352,125 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_sessions_replaces ON sessions(replaces_session_id)"
             )
             connection.execute("PRAGMA user_version = 2")
+
+    def _migrate_v2_to_v3(self) -> None:
+        """Add Stage 4 persistent workload tables (tasks, work_units, work_attempts, node_handlers)."""
+        with self.immediate_transaction() as connection:
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current_version >= 3:
+                return
+
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS node_handlers (
+                    node_id TEXT NOT NULL,
+                    handler_id TEXT NOT NULL,
+                    handler_version TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (node_id, handler_id, handler_version),
+                    FOREIGN KEY (node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    task_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT UNIQUE,
+                    handler_id TEXT NOT NULL,
+                    handler_version TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('CREATED', 'QUEUED', 'ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                    ),
+                    total_units INTEGER NOT NULL CHECK (total_units >= 1),
+                    completed_units INTEGER NOT NULL DEFAULT 0 CHECK (completed_units >= 0),
+                    failed_units INTEGER NOT NULL DEFAULT 0 CHECK (failed_units >= 0),
+                    deadline_at TEXT NOT NULL,
+                    lease_seconds INTEGER NOT NULL CHECK (lease_seconds >= 5),
+                    max_attempts INTEGER NOT NULL CHECK (max_attempts >= 1),
+                    result_sha256 TEXT,
+                    aggregated_summary_json TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS work_units (
+                    work_unit_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    unit_index INTEGER NOT NULL CHECK (unit_index >= 0),
+                    payload_json TEXT NOT NULL,
+                    input_sha256 TEXT NOT NULL,
+                    target_role TEXT NOT NULL DEFAULT 'any' CHECK (target_role IN ('any', 'windows', 'android')),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('CREATED', 'QUEUED', 'ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                    ),
+                    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                    max_attempts INTEGER NOT NULL CHECK (max_attempts >= 1),
+                    current_attempt_id TEXT,
+                    assigned_node_id TEXT,
+                    lease_expires_at TEXT,
+                    progress_percent INTEGER NOT NULL DEFAULT 0 CHECK (progress_percent >= 0 AND progress_percent <= 100),
+                    result_sha256 TEXT,
+                    result_json TEXT,
+                    completed_by_node_id TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    UNIQUE (task_id, unit_index),
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS work_attempts (
+                    attempt_id TEXT PRIMARY KEY,
+                    work_unit_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                    ),
+                    lease_expires_at TEXT NOT NULL,
+                    progress_percent INTEGER NOT NULL DEFAULT 0 CHECK (progress_percent >= 0 AND progress_percent <= 100),
+                    result_sha256 TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    duration_ms INTEGER,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    UNIQUE (work_unit_id, attempt_number),
+                    FOREIGN KEY (work_unit_id) REFERENCES work_units(work_unit_id) ON DELETE CASCADE,
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_work_units_task_status ON work_units(task_id, status, unit_index)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_work_units_assigned_node ON work_units(assigned_node_id, status)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_work_attempts_unit ON work_attempts(work_unit_id, attempt_number)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_work_attempts_node ON work_attempts(node_id, status)"
+            )
+            connection.execute("PRAGMA user_version = 3")
 
     @staticmethod
     def _ensure_column(
@@ -1154,3 +1275,813 @@ class Database:
             )
             cursor = connection.execute("DELETE FROM nodes WHERE node_id = ?", (node_id,))
             return cursor.rowcount == 1
+
+    # ------------------------------------------------------------------
+    # Stage 4: Registered handlers, tasks, work units, and attempts
+    # ------------------------------------------------------------------
+
+    def set_node_handlers(
+        self,
+        node_id: str,
+        handlers: list[tuple[str, str]],
+        now: datetime,
+    ) -> None:
+        encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            exists = connection.execute("SELECT 1 FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if exists is None:
+                raise LookupError(f"Unknown node {node_id}")
+            connection.execute("DELETE FROM node_handlers WHERE node_id = ?", (node_id,))
+            for handler_id, handler_version in handlers:
+                connection.execute(
+                    """INSERT INTO node_handlers (node_id, handler_id, handler_version, updated_at)
+                    VALUES (?, ?, ?, ?)""",
+                    (node_id, handler_id, handler_version, encoded),
+                )
+
+    def get_node_handlers(self, node_id: str) -> list[tuple[str, str]]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT handler_id, handler_version FROM node_handlers
+                WHERE node_id = ? ORDER BY handler_id, handler_version""",
+                (node_id,),
+            ).fetchall()
+            return [(str(r["handler_id"]), str(r["handler_version"])) for r in rows]
+
+    def create_task_with_units(
+        self,
+        *,
+        task_id: str,
+        idempotency_key: str | None,
+        handler_id: str,
+        handler_version: str,
+        parameters_json: str,
+        deadline_at: datetime,
+        lease_seconds: int,
+        max_attempts: int,
+        units: list[dict[str, Any]],
+        now: datetime,
+    ) -> tuple[sqlite3.Row, bool]:
+        """Atomically insert a task and its work units in QUEUED state.
+
+        Returns ``(task_row, created)``. When ``idempotency_key`` already exists,
+        returns ``(existing_task_row, False)`` without creating duplicates.
+        """
+        if not units:
+            raise ValueError("Task must include at least one work unit")
+        now_encoded = encode_time(now)
+        deadline_encoded = encode_time(deadline_at)
+        with self.immediate_transaction() as connection:
+            if idempotency_key is not None:
+                existing = connection.execute(
+                    "SELECT * FROM tasks WHERE idempotency_key = ?", (idempotency_key,)
+                ).fetchone()
+                if existing is not None:
+                    return existing, False
+            connection.execute(
+                """INSERT INTO tasks (
+                    task_id, idempotency_key, handler_id, handler_version, parameters_json,
+                    status, total_units, completed_units, failed_units,
+                    deadline_at, lease_seconds, max_attempts, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'CREATED', ?, 0, 0, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    idempotency_key,
+                    handler_id,
+                    handler_version,
+                    parameters_json,
+                    len(units),
+                    deadline_encoded,
+                    lease_seconds,
+                    max_attempts,
+                    now_encoded,
+                    now_encoded,
+                ),
+            )
+            for unit in units:
+                connection.execute(
+                    """INSERT INTO work_units (
+                        work_unit_id, task_id, unit_index, payload_json, input_sha256,
+                        target_role, status, attempt_count, max_attempts,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?)""",
+                    (
+                        unit["work_unit_id"],
+                        task_id,
+                        unit["unit_index"],
+                        unit["payload_json"],
+                        unit["input_sha256"],
+                        unit["target_role"],
+                        max_attempts,
+                        now_encoded,
+                        now_encoded,
+                    ),
+                )
+            connection.execute(
+                "UPDATE tasks SET status = 'QUEUED', updated_at = ? WHERE task_id = ?",
+                (now_encoded, task_id),
+            )
+            created_row = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            assert created_row is not None
+            return created_row, True
+
+    def get_task(self, task_id: str) -> sqlite3.Row | None:
+        with self.connection() as connection:
+            return connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+    def list_tasks(self, *, limit: int = 50) -> list[sqlite3.Row]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self.connection() as connection:
+            return list(
+                connection.execute(
+                    "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (safe_limit,)
+                ).fetchall()
+            )
+
+    def get_task_units(self, task_id: str) -> list[sqlite3.Row]:
+        with self.connection() as connection:
+            return list(
+                connection.execute(
+                    "SELECT * FROM work_units WHERE task_id = ? ORDER BY unit_index ASC",
+                    (task_id,),
+                ).fetchall()
+            )
+
+    def _recompute_task_status_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        task_id: str,
+        now_encoded: str,
+    ) -> sqlite3.Row | None:
+        task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if task is None:
+            return None
+        if task["status"] in ("COMPLETED", "FAILED", "CANCELLED", "EXPIRED"):
+            return task
+        counts = connection.execute(
+            """SELECT
+                SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed,
+                SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled,
+                SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired,
+                SUM(CASE WHEN status = 'RUNNING' THEN 1 ELSE 0 END) AS running,
+                SUM(CASE WHEN status = 'ASSIGNED' THEN 1 ELSE 0 END) AS assigned,
+                SUM(CASE WHEN status = 'QUEUED' THEN 1 ELSE 0 END) AS queued,
+                COUNT(*) AS total
+            FROM work_units WHERE task_id = ?""",
+            (task_id,),
+        ).fetchone()
+        total = int(counts["total"] or 0)
+        completed = int(counts["completed"] or 0)
+        failed = int(counts["failed"] or 0)
+        cancelled = int(counts["cancelled"] or 0)
+        expired = int(counts["expired"] or 0)
+        running = int(counts["running"] or 0)
+        assigned = int(counts["assigned"] or 0)
+
+        new_status: str = str(task["status"])
+        completed_at = task["completed_at"]
+        error_code = task["error_code"]
+        error_message = task["error_message"]
+
+        if total > 0 and expired > 0 and (completed + failed + cancelled + expired) == total:
+            new_status = "EXPIRED"
+            completed_at = now_encoded
+            error_code = error_code or "task_deadline_expired"
+            error_message = error_message or "Task deadline expired before completion"
+        elif total > 0 and failed > 0 and (running + assigned + int(counts["queued"] or 0)) == 0:
+            new_status = "FAILED"
+            completed_at = now_encoded
+            error_code = error_code or "work_unit_failed"
+            error_message = error_message or "One or more work units failed permanently"
+        elif total > 0 and cancelled > 0 and (running + assigned + int(counts["queued"] or 0)) == 0:
+            new_status = "CANCELLED"
+            completed_at = now_encoded
+        elif running > 0:
+            new_status = "RUNNING"
+        elif assigned > 0:
+            new_status = "ASSIGNED"
+        elif completed < total:
+            new_status = "QUEUED"
+
+        connection.execute(
+            """UPDATE tasks SET
+                status = ?, completed_units = ?, failed_units = ?,
+                error_code = ?, error_message = ?,
+                updated_at = ?, completed_at = ?
+            WHERE task_id = ?""",
+            (new_status, completed, failed, error_code, error_message, now_encoded, completed_at, task_id),
+        )
+        return connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+    def _expire_and_reclaim_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        now: datetime,
+    ) -> dict[str, list[str]]:
+        """Expire past-deadline tasks and reclaim expired leases inside an active transaction."""
+        now_encoded = encode_time(now)
+        affected_tasks: set[str] = set()
+        expired_tasks: list[str] = []
+        requeued_units: list[str] = []
+        failed_units: list[str] = []
+
+        # 1. Expire active tasks past their deadline.
+        active_tasks = connection.execute(
+            "SELECT * FROM tasks WHERE status IN ('CREATED', 'QUEUED', 'ASSIGNED', 'RUNNING')"
+        ).fetchall()
+        for task in active_tasks:
+            if _is_expired_timestamp(task["deadline_at"], now):
+                tid = str(task["task_id"])
+                expired_tasks.append(tid)
+                affected_tasks.add(tid)
+                connection.execute(
+                    """UPDATE work_attempts SET
+                        status = 'EXPIRED', error_code = 'task_deadline_expired',
+                        error_message = 'Task deadline expired', finished_at = ?
+                    WHERE task_id = ? AND status IN ('ASSIGNED', 'RUNNING')""",
+                    (now_encoded, tid),
+                )
+                connection.execute(
+                    """UPDATE work_units SET
+                        status = 'EXPIRED', current_attempt_id = NULL, assigned_node_id = NULL,
+                        lease_expires_at = NULL, error_code = 'task_deadline_expired',
+                        error_message = 'Task deadline expired', updated_at = ?, completed_at = ?
+                    WHERE task_id = ? AND status IN ('CREATED', 'QUEUED', 'ASSIGNED', 'RUNNING')""",
+                    (now_encoded, now_encoded, tid),
+                )
+                connection.execute(
+                    """UPDATE tasks SET
+                        status = 'EXPIRED', error_code = 'task_deadline_expired',
+                        error_message = 'Task deadline expired', updated_at = ?, completed_at = ?
+                    WHERE task_id = ?""",
+                    (now_encoded, now_encoded, tid),
+                )
+
+        # 2. Reclaim expired leases on still-active tasks.
+        leased_units = connection.execute(
+            """SELECT u.*, t.deadline_at FROM work_units u
+            JOIN tasks t ON t.task_id = u.task_id
+            WHERE u.status IN ('ASSIGNED', 'RUNNING')
+              AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')"""
+        ).fetchall()
+        for unit in leased_units:
+            if not _is_expired_timestamp(unit["lease_expires_at"], now):
+                continue
+            uid = str(unit["work_unit_id"])
+            tid = str(unit["task_id"])
+            aid = unit["current_attempt_id"]
+            node_id = unit["assigned_node_id"]
+            affected_tasks.add(tid)
+            if aid is not None:
+                connection.execute(
+                    """UPDATE work_attempts SET
+                        status = 'EXPIRED', error_code = 'lease_expired',
+                        error_message = 'Worker lease expired', finished_at = ?
+                    WHERE attempt_id = ? AND status IN ('ASSIGNED', 'RUNNING')""",
+                    (now_encoded, aid),
+                )
+            if int(unit["attempt_count"]) >= int(unit["max_attempts"]):
+                failed_units.append(uid)
+                connection.execute(
+                    """UPDATE work_units SET
+                        status = 'FAILED', current_attempt_id = NULL, assigned_node_id = NULL,
+                        lease_expires_at = NULL, error_code = 'max_attempts_exceeded',
+                        error_message = 'Work unit lease expired and max attempts reached',
+                        updated_at = ?, completed_at = ?
+                    WHERE work_unit_id = ?""",
+                    (now_encoded, now_encoded, uid),
+                )
+            else:
+                requeued_units.append(uid)
+                connection.execute(
+                    """UPDATE work_units SET
+                        status = 'QUEUED', current_attempt_id = NULL, assigned_node_id = NULL,
+                        lease_expires_at = NULL, progress_percent = 0,
+                        error_code = 'lease_expired', error_message = 'Requeued after lease expiry',
+                        updated_at = ?
+                    WHERE work_unit_id = ?""",
+                    (now_encoded, uid),
+                )
+            if node_id is not None:
+                self._refresh_node_execution_load_in_tx(connection, str(node_id))
+
+        for tid in affected_tasks:
+            self._recompute_task_status_in_tx(connection, tid, now_encoded)
+        return {
+            "expired_tasks": expired_tasks,
+            "requeued_units": requeued_units,
+            "failed_units": failed_units,
+        }
+
+    @staticmethod
+    def _refresh_node_execution_load_in_tx(connection: sqlite3.Connection, node_id: str) -> None:
+        active = connection.execute(
+            """SELECT 1 FROM work_units
+            WHERE assigned_node_id = ? AND status IN ('ASSIGNED', 'RUNNING') LIMIT 1""",
+            (node_id,),
+        ).fetchone()
+        new_load = "busy" if active is not None else "idle"
+        connection.execute(
+            "UPDATE nodes SET execution_load = ? WHERE node_id = ?",
+            (new_load, node_id),
+        )
+
+    def reclaim_expired_work(self, now: datetime) -> dict[str, list[str]]:
+        with self.immediate_transaction() as connection:
+            return self._expire_and_reclaim_in_tx(connection, now)
+
+    def recover_active_work_on_startup(self, now: datetime) -> dict[str, int]:
+        """Requeue all ASSIGNED/RUNNING work units on coordinator startup."""
+        now_encoded = encode_time(now)
+        requeued = 0
+        failed = 0
+        affected_tasks: set[str] = set()
+        with self.immediate_transaction() as connection:
+            expired_info = self._expire_and_reclaim_in_tx(connection, now)
+            rows = connection.execute(
+                """SELECT u.* FROM work_units u
+                JOIN tasks t ON t.task_id = u.task_id
+                WHERE u.status IN ('ASSIGNED', 'RUNNING')
+                  AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')"""
+            ).fetchall()
+            for unit in rows:
+                uid = str(unit["work_unit_id"])
+                tid = str(unit["task_id"])
+                aid = unit["current_attempt_id"]
+                affected_tasks.add(tid)
+                if aid is not None:
+                    connection.execute(
+                        """UPDATE work_attempts SET
+                            status = 'FAILED', error_code = 'coordinator_restart',
+                            error_message = 'Coordinator restarted during execution', finished_at = ?
+                        WHERE attempt_id = ? AND status IN ('ASSIGNED', 'RUNNING')""",
+                        (now_encoded, aid),
+                    )
+                if int(unit["attempt_count"]) >= int(unit["max_attempts"]):
+                    failed += 1
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'FAILED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, error_code = 'max_attempts_exceeded',
+                            error_message = 'Coordinator restarted and max attempts reached',
+                            updated_at = ?, completed_at = ?
+                        WHERE work_unit_id = ?""",
+                        (now_encoded, now_encoded, uid),
+                    )
+                else:
+                    requeued += 1
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'QUEUED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, progress_percent = 0,
+                            error_code = 'coordinator_restart',
+                            error_message = 'Requeued after coordinator restart',
+                            updated_at = ?
+                        WHERE work_unit_id = ?""",
+                        (now_encoded, uid),
+                    )
+            for tid in affected_tasks:
+                self._recompute_task_status_in_tx(connection, tid, now_encoded)
+            connection.execute("UPDATE nodes SET execution_load = 'idle' WHERE execution_load = 'busy'")
+        return {
+            "expired_tasks": len(expired_info["expired_tasks"]),
+            "requeued": requeued + len(expired_info["requeued_units"]),
+            "failed": failed + len(expired_info["failed_units"]),
+        }
+
+    def release_node_assignments(self, node_id: str, now: datetime, *, reason: str = "worker_disconnected") -> int:
+        """Requeue active assignments held by a disconnected/revoked worker."""
+        now_encoded = encode_time(now)
+        released = 0
+        affected_tasks: set[str] = set()
+        with self.immediate_transaction() as connection:
+            rows = connection.execute(
+                """SELECT u.* FROM work_units u
+                JOIN tasks t ON t.task_id = u.task_id
+                WHERE u.assigned_node_id = ?
+                  AND u.status IN ('ASSIGNED', 'RUNNING')
+                  AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')""",
+                (node_id,),
+            ).fetchall()
+            for unit in rows:
+                uid = str(unit["work_unit_id"])
+                tid = str(unit["task_id"])
+                aid = unit["current_attempt_id"]
+                affected_tasks.add(tid)
+                if aid is not None:
+                    connection.execute(
+                        """UPDATE work_attempts SET
+                            status = 'FAILED', error_code = ?, error_message = ?, finished_at = ?
+                        WHERE attempt_id = ? AND status IN ('ASSIGNED', 'RUNNING')""",
+                        (reason, f"Assignment released: {reason}", now_encoded, aid),
+                    )
+                if int(unit["attempt_count"]) >= int(unit["max_attempts"]):
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'FAILED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, error_code = 'max_attempts_exceeded',
+                            error_message = 'Worker disconnected and max attempts reached',
+                            updated_at = ?, completed_at = ?
+                        WHERE work_unit_id = ?""",
+                        (now_encoded, now_encoded, uid),
+                    )
+                else:
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'QUEUED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, progress_percent = 0,
+                            error_code = ?, error_message = ?, updated_at = ?
+                        WHERE work_unit_id = ?""",
+                        (reason, f"Requeued after {reason}", now_encoded, uid),
+                    )
+                released += 1
+            for tid in affected_tasks:
+                self._recompute_task_status_in_tx(connection, tid, now_encoded)
+            connection.execute(
+                "UPDATE nodes SET execution_load = 'idle' WHERE node_id = ?", (node_id,)
+            )
+        return released
+
+    def claim_next_work_unit(
+        self,
+        *,
+        node_id: str,
+        supported_handlers: list[tuple[str, str]],
+        worker_role_tag: str,
+        attempt_id: str,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        """Atomically lease the next eligible QUEUED work unit for this worker."""
+        if not supported_handlers or worker_role_tag not in ("windows", "android"):
+            return None
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            self._expire_and_reclaim_in_tx(connection, now)
+            node = connection.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if node is None or node["availability_state"] == "paused":
+                return None
+            # Single-unit concurrency limit per worker in Stage 4 to protect 8 GB hosts & mobile thermals.
+            busy_row = connection.execute(
+                """SELECT 1 FROM work_units
+                WHERE assigned_node_id = ? AND status IN ('ASSIGNED', 'RUNNING') LIMIT 1""",
+                (node_id,),
+            ).fetchone()
+            if busy_row is not None:
+                return None
+
+            candidates = connection.execute(
+                """SELECT u.*, t.handler_id, t.handler_version, t.deadline_at, t.lease_seconds
+                FROM work_units u
+                JOIN tasks t ON t.task_id = u.task_id
+                WHERE u.status = 'QUEUED'
+                  AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
+                  AND u.target_role IN ('any', ?)
+                ORDER BY t.created_at ASC, u.unit_index ASC
+                LIMIT 64""",
+                (worker_role_tag,),
+            ).fetchall()
+            handler_set = set(supported_handlers)
+            chosen = None
+            for row in candidates:
+                if (str(row["handler_id"]), str(row["handler_version"])) in handler_set:
+                    if not _is_expired_timestamp(row["deadline_at"], now):
+                        chosen = row
+                        break
+            if chosen is None:
+                return None
+
+            uid = str(chosen["work_unit_id"])
+            tid = str(chosen["task_id"])
+            attempt_number = int(chosen["attempt_count"]) + 1
+            deadline_dt = _parse_utc_timestamp(chosen["deadline_at"]) or now
+            lease_seconds = int(chosen["lease_seconds"])
+            lease_dt = min(now + timedelta(seconds=lease_seconds), deadline_dt)
+            lease_encoded = encode_time(lease_dt)
+            timeout_seconds = max(1, int((lease_dt - now).total_seconds()))
+
+            connection.execute(
+                """INSERT INTO work_attempts (
+                    attempt_id, work_unit_id, task_id, node_id, attempt_number,
+                    status, lease_expires_at, progress_percent, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'ASSIGNED', ?, 0, ?)""",
+                (attempt_id, uid, tid, node_id, attempt_number, lease_encoded, now_encoded),
+            )
+            connection.execute(
+                """UPDATE work_units SET
+                    status = 'ASSIGNED', attempt_count = ?, current_attempt_id = ?,
+                    assigned_node_id = ?, lease_expires_at = ?, progress_percent = 0,
+                    error_code = NULL, error_message = NULL, updated_at = ?
+                WHERE work_unit_id = ?""",
+                (attempt_number, attempt_id, node_id, lease_encoded, now_encoded, uid),
+            )
+            self._recompute_task_status_in_tx(connection, tid, now_encoded)
+            self._refresh_node_execution_load_in_tx(connection, node_id)
+            return {
+                "task_id": tid,
+                "work_unit_id": uid,
+                "unit_index": int(chosen["unit_index"]),
+                "attempt_id": attempt_id,
+                "attempt_number": attempt_number,
+                "handler_id": str(chosen["handler_id"]),
+                "handler_version": str(chosen["handler_version"]),
+                "input_sha256": str(chosen["input_sha256"]),
+                "payload": json.loads(chosen["payload_json"]),
+                "lease_expires_at": lease_dt,
+                "deadline_at": deadline_dt,
+                "timeout_seconds": timeout_seconds,
+            }
+
+    def record_work_progress(
+        self,
+        *,
+        task_id: str,
+        work_unit_id: str,
+        attempt_id: str,
+        node_id: str,
+        progress_percent: int,
+        now: datetime,
+    ) -> dict[str, Any]:
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            self._expire_and_reclaim_in_tx(connection, now)
+            attempt = connection.execute(
+                """SELECT * FROM work_attempts
+                WHERE attempt_id = ? AND work_unit_id = ? AND task_id = ?""",
+                (attempt_id, work_unit_id, task_id),
+            ).fetchone()
+            if attempt is None or str(attempt["node_id"]) != node_id:
+                return {"accepted": False, "status": "FAILED", "cancelled": False, "lease_expires_at": None}
+            unit = connection.execute("SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)).fetchone()
+            task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if unit is None or task is None:
+                return {"accepted": False, "status": "FAILED", "cancelled": False, "lease_expires_at": None}
+            if task["status"] == "CANCELLED" or attempt["status"] == "CANCELLED" or unit["status"] == "CANCELLED":
+                return {"accepted": False, "status": "CANCELLED", "cancelled": True, "lease_expires_at": None}
+            if (
+                unit["current_attempt_id"] != attempt_id
+                or attempt["status"] not in ("ASSIGNED", "RUNNING")
+                or _is_expired_timestamp(attempt["lease_expires_at"], now)
+            ):
+                return {
+                    "accepted": False,
+                    "status": str(attempt["status"]),
+                    "cancelled": False,
+                    "lease_expires_at": None,
+                }
+            clamped = max(int(attempt["progress_percent"]), min(100, int(progress_percent)))
+            deadline_dt = _parse_utc_timestamp(task["deadline_at"]) or now
+            lease_dt = min(now + timedelta(seconds=int(task["lease_seconds"])), deadline_dt)
+            lease_encoded = encode_time(lease_dt)
+            connection.execute(
+                """UPDATE work_attempts SET
+                    status = 'RUNNING', progress_percent = ?, lease_expires_at = ?
+                WHERE attempt_id = ?""",
+                (clamped, lease_encoded, attempt_id),
+            )
+            connection.execute(
+                """UPDATE work_units SET
+                    status = 'RUNNING', progress_percent = ?, lease_expires_at = ?, updated_at = ?
+                WHERE work_unit_id = ?""",
+                (clamped, lease_encoded, now_encoded, work_unit_id),
+            )
+            self._recompute_task_status_in_tx(connection, task_id, now_encoded)
+            return {
+                "accepted": True,
+                "status": "RUNNING",
+                "cancelled": False,
+                "lease_expires_at": lease_dt,
+            }
+
+    def commit_work_result(
+        self,
+        *,
+        task_id: str,
+        work_unit_id: str,
+        attempt_id: str,
+        node_id: str,
+        succeeded: bool,
+        result_json: str | None,
+        result_sha256: str | None,
+        error_code: str | None,
+        error_message: str | None,
+        duration_ms: int,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Atomically accept/reject a work-unit result with strict stale/duplicate guards."""
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            self._expire_and_reclaim_in_tx(connection, now)
+            attempt = connection.execute(
+                """SELECT * FROM work_attempts
+                WHERE attempt_id = ? AND work_unit_id = ? AND task_id = ?""",
+                (attempt_id, work_unit_id, task_id),
+            ).fetchone()
+            unit = connection.execute("SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)).fetchone()
+            task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if attempt is None or unit is None or task is None:
+                return {
+                    "accepted": False,
+                    "reason": "attempt_not_found",
+                    "task_status": str(task["status"]) if task is not None else "FAILED",
+                    "unit_status": str(unit["status"]) if unit is not None else "FAILED",
+                    "attempt_status": str(attempt["status"]) if attempt is not None else "FAILED",
+                    "all_units_completed": False,
+                }
+            if str(attempt["node_id"]) != node_id:
+                return {
+                    "accepted": False,
+                    "reason": "node_mismatch",
+                    "task_status": str(task["status"]),
+                    "unit_status": str(unit["status"]),
+                    "attempt_status": str(attempt["status"]),
+                    "all_units_completed": False,
+                }
+            if unit["status"] == "COMPLETED" or attempt["status"] == "COMPLETED":
+                return {
+                    "accepted": False,
+                    "reason": "duplicate_result",
+                    "task_status": str(task["status"]),
+                    "unit_status": str(unit["status"]),
+                    "attempt_status": str(attempt["status"]),
+                    "all_units_completed": False,
+                }
+            if (
+                task["status"] in ("CANCELLED", "EXPIRED", "FAILED", "COMPLETED")
+                or unit["current_attempt_id"] != attempt_id
+                or attempt["status"] not in ("ASSIGNED", "RUNNING")
+            ):
+                return {
+                    "accepted": False,
+                    "reason": "stale_or_inactive_attempt",
+                    "task_status": str(task["status"]),
+                    "unit_status": str(unit["status"]),
+                    "attempt_status": str(attempt["status"]),
+                    "all_units_completed": False,
+                }
+
+            if succeeded:
+                connection.execute(
+                    """UPDATE work_attempts SET
+                        status = 'COMPLETED', progress_percent = 100, result_sha256 = ?,
+                        duration_ms = ?, finished_at = ?
+                    WHERE attempt_id = ?""",
+                    (result_sha256, duration_ms, now_encoded, attempt_id),
+                )
+                connection.execute(
+                    """UPDATE work_units SET
+                        status = 'COMPLETED', progress_percent = 100,
+                        current_attempt_id = NULL, assigned_node_id = NULL, lease_expires_at = NULL,
+                        result_sha256 = ?, result_json = ?, completed_by_node_id = ?,
+                        error_code = NULL, error_message = NULL,
+                        updated_at = ?, completed_at = ?
+                    WHERE work_unit_id = ?""",
+                    (result_sha256, result_json, node_id, now_encoded, now_encoded, work_unit_id),
+                )
+                message_reason = "accepted"
+            else:
+                connection.execute(
+                    """UPDATE work_attempts SET
+                        status = 'FAILED', error_code = ?, error_message = ?,
+                        duration_ms = ?, finished_at = ?
+                    WHERE attempt_id = ?""",
+                    (error_code or "execution_failed", error_message or "Worker execution failed", duration_ms, now_encoded, attempt_id),
+                )
+                if int(unit["attempt_count"]) >= int(unit["max_attempts"]):
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'FAILED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, error_code = ?, error_message = ?,
+                            updated_at = ?, completed_at = ?
+                        WHERE work_unit_id = ?""",
+                        (error_code or "execution_failed", error_message or "Worker execution failed", now_encoded, now_encoded, work_unit_id),
+                    )
+                    message_reason = "failed_terminal"
+                else:
+                    connection.execute(
+                        """UPDATE work_units SET
+                            status = 'QUEUED', current_attempt_id = NULL, assigned_node_id = NULL,
+                            lease_expires_at = NULL, progress_percent = 0,
+                            error_code = ?, error_message = ?, updated_at = ?
+                        WHERE work_unit_id = ?""",
+                        (error_code or "execution_failed", error_message or "Requeued after failure", now_encoded, work_unit_id),
+                    )
+                    message_reason = "failed_requeued"
+
+            self._refresh_node_execution_load_in_tx(connection, node_id)
+            updated_task = self._recompute_task_status_in_tx(connection, task_id, now_encoded)
+            updated_unit = connection.execute("SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)).fetchone()
+            updated_attempt = connection.execute("SELECT * FROM work_attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            all_completed = (
+                updated_task is not None
+                and int(updated_task["completed_units"]) == int(updated_task["total_units"])
+                and updated_task["status"] not in ("COMPLETED", "FAILED", "CANCELLED", "EXPIRED")
+            )
+            return {
+                "accepted": True,
+                "reason": message_reason,
+                "task_status": str(updated_task["status"]) if updated_task is not None else "FAILED",
+                "unit_status": str(updated_unit["status"]) if updated_unit is not None else "FAILED",
+                "attempt_status": str(updated_attempt["status"]) if updated_attempt is not None else "FAILED",
+                "all_units_completed": all_completed,
+            }
+
+    def finalize_task_completed(
+        self,
+        *,
+        task_id: str,
+        result_sha256: str,
+        summary_json: str,
+        now: datetime,
+    ) -> bool:
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            cursor = connection.execute(
+                """UPDATE tasks SET
+                    status = 'COMPLETED', result_sha256 = ?, aggregated_summary_json = ?,
+                    completed_units = total_units, error_code = NULL, error_message = NULL,
+                    updated_at = ?, completed_at = ?
+                WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')""",
+                (result_sha256, summary_json, now_encoded, now_encoded, task_id),
+            )
+            return cursor.rowcount == 1
+
+    def finalize_task_failed(
+        self,
+        *,
+        task_id: str,
+        error_code: str,
+        error_message: str,
+        now: datetime,
+    ) -> bool:
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            cursor = connection.execute(
+                """UPDATE tasks SET
+                    status = 'FAILED', error_code = ?, error_message = ?,
+                    updated_at = ?, completed_at = ?
+                WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')""",
+                (error_code, error_message, now_encoded, now_encoded, task_id),
+            )
+            return cursor.rowcount == 1
+
+    def cancel_task(self, task_id: str, now: datetime) -> tuple[sqlite3.Row | None, list[tuple[str, str]]]:
+        """Cancel a task and return ``(task_row, [(node_id, attempt_id), ...])`` to notify."""
+        now_encoded = encode_time(now)
+        with self.immediate_transaction() as connection:
+            task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                return None, []
+            if task["status"] in ("COMPLETED", "FAILED", "CANCELLED", "EXPIRED"):
+                return task, []
+            active_rows = connection.execute(
+                """SELECT assigned_node_id, current_attempt_id FROM work_units
+                WHERE task_id = ? AND status IN ('ASSIGNED', 'RUNNING')
+                  AND assigned_node_id IS NOT NULL AND current_attempt_id IS NOT NULL""",
+                (task_id,),
+            ).fetchall()
+            notify = [(str(r["assigned_node_id"]), str(r["current_attempt_id"])) for r in active_rows]
+            connection.execute(
+                """UPDATE work_attempts SET
+                    status = 'CANCELLED', error_code = 'task_cancelled',
+                    error_message = 'Task cancelled by coordinator', finished_at = ?
+                WHERE task_id = ? AND status IN ('ASSIGNED', 'RUNNING')""",
+                (now_encoded, task_id),
+            )
+            connection.execute(
+                """UPDATE work_units SET
+                    status = 'CANCELLED', current_attempt_id = NULL, assigned_node_id = NULL,
+                    lease_expires_at = NULL, error_code = 'task_cancelled',
+                    error_message = 'Task cancelled by coordinator', updated_at = ?, completed_at = ?
+                WHERE task_id = ? AND status IN ('CREATED', 'QUEUED', 'ASSIGNED', 'RUNNING')""",
+                (now_encoded, now_encoded, task_id),
+            )
+            connection.execute(
+                """UPDATE tasks SET
+                    status = 'CANCELLED', error_code = 'task_cancelled',
+                    error_message = 'Task cancelled by coordinator', updated_at = ?, completed_at = ?
+                WHERE task_id = ?""",
+                (now_encoded, now_encoded, task_id),
+            )
+            for node_id, _ in notify:
+                self._refresh_node_execution_load_in_tx(connection, node_id)
+            updated = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return updated, notify
+
+    def has_queued_work_for_node(self, node_id: str, worker_role_tag: str = "android") -> bool:
+        with self.connection() as connection:
+            handlers = connection.execute(
+                "SELECT handler_id, handler_version FROM node_handlers WHERE node_id = ?", (node_id,)
+            ).fetchall()
+            handler_set = {(str(r["handler_id"]), str(r["handler_version"])) for r in handlers}
+            if not handler_set:
+                return False
+            rows = connection.execute(
+                """SELECT t.handler_id, t.handler_version FROM work_units u
+                JOIN tasks t ON t.task_id = u.task_id
+                WHERE u.status = 'QUEUED' AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
+                  AND u.target_role IN ('any', ?)
+                LIMIT 64""",
+                (worker_role_tag,),
+            ).fetchall()
+            return any((str(r["handler_id"]), str(r["handler_version"])) in handler_set for r in rows)
