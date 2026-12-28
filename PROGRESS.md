@@ -491,3 +491,52 @@ ARM64 (no push to GitHub):
 - **Docs & ADR:** Added `docs/STAGE_4_WORKLOAD_EXECUTION.md` and ADR-013;
   updated `README.md` and `PROGRESS.md`.
 - **Remote CI:** Not pushed (per instruction — awaiting owner authorization).
+
+## Stage 4.1 — Reliability Audit, Benchmarking & Temporary Dashboard (2026-12-28)
+
+Verified, hardened, benchmarked, and instrumented Stage 4 without starting
+Stage 5 or modifying production architecture (details in
+`docs/STAGE_4_1_VERIFICATION.md`):
+
+- **Reliability defects fixed:**
+  - Enforced `StrictInt` on workload integer fields in
+    `shared/protocol/workloads.py` (rejects `bool`, `float`, `str` coercion).
+  - Added `invalidate_verification_cache()` in `services/worker/client.py`
+    (clears 30s cache on HTTP 401/403/5xx, timeouts, network errors, loop exit,
+    and challenge failures) and guarded transient progress errors.
+  - Added `proc.kill()` fallback, `cancel_join_thread()`, and `proc.close()`
+    in `services/worker/executor.py`.
+  - Fixed `submit_work_result` finalization race/exception handling and cleared
+    `result_sha256` on `aggregation_failed` in `services/coordinator/app.py`.
+  - Filtered `status != 'pending'`, moved `(handler_id, handler_version)`
+    filtering into SQL in `claim_next_work_unit`, and enforced deadline checks
+    in `has_queued_work_for_node` (`services/coordinator/db.py`).
+  - Cleared Android challenge cache on HTTP/IO failures, guarded UI reset in
+    `finally` with `isCurrentOwner`, and stopped counting `task_cancelled` as
+    `_failedUnits` (`WorkerExecutionCoordinator.kt`).
+- **Tests added & passing:**
+  - Python 3.15.2 `pytest -q`: **290 passed, 1 warning in 137.37s** (new
+    `tests/test_stage41_reliability.py` 22/22, `tests/test_stage41_dashboard.py`
+    4/4). `compileall`, `pip check`, `git diff --check` all exit `0`.
+  - Android `:app:assembleDebug`: **BUILD SUCCESSFUL**;
+    `WorkloadExecutionTest` **8/8 passed** (3 new Stage 4.1 tests). One
+    pre-existing transient Windows loopback teardown race in
+    `WorkerWebSocketTest.loopbackServerParsesStateEventFrame` passed on
+    immediate re-run (`BUILD SUCCESSFUL in 10s`).
+- **Benchmark runner & measured results (`scripts/benchmark_stage4.py`):**
+  - Identical `128x128`, 16-tile (`32x32`), `max_iterations=256` Q28 Mandelbrot
+    fixture (`sha256:2edb37c80b68d677cdd384178cbadc4c6c4fbc6055567fdd68811c8345962f69`).
+  - In-process Python reference: `206.96 ms`.
+  - Windows-only isolated physical benchmark (`1` warm-up + `3` measured):
+    **3/3 valid**, median **`20,472.51 ms`** (`min=19,785.92`, `max=20,808.94`,
+    `stddev=521.4 ms`, tiles `16W/0A`), exposing ~1.25s/tile Python `spawn`
+    overhead.
+  - Multi-rep Android-only and distributed runs against live coordinator PID
+    `17060` were not executed because its ephemeral in-memory admin token was
+    unavailable (PID `17060` intentionally preserved; exact command documented).
+- **Temporary local dashboard (`tools/dashboard/`):**
+  - Zero-new-dependency Python stdlib loopback server (`127.0.0.1:8090`), dark
+    engineering UI, strict CSP/Host/Origin/headers, server-side-only admin
+    token handling, explicit `DEMO DATA — SIMULATED` mode (offline), and strict
+    `LIVE DATA` mode (no demo fallback).
+- **Remote CI:** Not pushed (per instruction — awaiting owner authorization).

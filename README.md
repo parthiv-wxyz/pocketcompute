@@ -128,6 +128,23 @@ Run backend tests with:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
+### Stage 4.1 Temporary Verification Dashboard & Benchmarks
+
+Launch the temporary loopback-only development dashboard (zero extra
+dependencies; no admin token exposed to browser JavaScript):
+
+```powershell
+# Standalone DEMO mode (no coordinator required):
+.\.venv\Scripts\python.exe -m tools.dashboard.server
+
+# LIVE mode reading coordinator (server-side token only) + benchmark report:
+.\.venv\Scripts\python.exe -m tools.dashboard.server --mode LIVE --admin-port 8001 --admin-token-file <path>
+```
+
+Open `http://127.0.0.1:8090/` and stop with `Ctrl+C`. See
+[docs/STAGE_4_1_VERIFICATION.md](docs/STAGE_4_1_VERIFICATION.md) for reliability
+audit findings, benchmark commands, and measured results.
+
 ## Development Environment (Verified 2026-12-16)
 
 Measured on the Windows development machine (`Microsoft Windows 11 Home Single Language`, build `10.0.26300`, 64-bit, `12th Gen Intel(R) Core(TM) i3-1215U`, ~7.68 GiB RAM):
