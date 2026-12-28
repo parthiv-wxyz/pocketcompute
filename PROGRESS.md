@@ -560,3 +560,45 @@ Stage 5 or modifying production architecture (details in
     debug APK (`adb install -r`) and restarting coordinator PID `17060` so it
     loads the new handler registry.
 - **Remote CI:** Not pushed (per instruction — awaiting owner authorization).
+
+## Stage 4.2 — Reusable Windows Worker Pool & Controlled Benchmarking (2026-12-28)
+
+Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
+`ReusableWorkerPool` (details in `docs/STAGE_4_2_VERIFICATION.md`):
+
+- **Architecture (`services/worker/executor.py`, `client.py`, `__main__.py`):**
+  - Persistent `spawn` worker slots (`DEFAULT_POOL_SIZE = 1`,
+    `MAX_ALLOWED_POOL_SIZE = 4`, configurable via
+    `POCKETCOMPUTE_WINDOWS_POOL_SIZE`).
+  - Bounded `req_queue` (`2`), `resp_queue` (`32`), and submission queue
+    (`max(4, max_workers * 4)`) with explicit `request_id`/`task_id`/
+    `work_unit_id`/`attempt_id` correlation, cooperative + `terminate()`/
+    `kill()` cancel/timeout, per-slot crash restart, and leak-free shutdown.
+  - Preserved backward-compatible `execute_unit_isolated(..., pool=...)` and
+    added `execute_unit_spawn_once(...)` solely for baseline comparison.
+- **Controlled Windows pool benchmarks (`scripts/benchmark_pool_stage42.py`,
+  `1` warm-up + `3` measured each, isolated temp coordinator/DB, all hashes
+  `VALID`):**
+  - `sherlock_scandal_excerpt.txt` (`19,972` B, 5 chunks): `6,548.83 ms` →
+    **`849.76 ms`** (`pool_1`, **7.71× speedup**, `init=998.98 ms`, `1` PID;
+    `pool_2=915.65 ms`, `pool_4=873.26 ms`).
+  - `iris.csv` (`4,551` B, 4 chunks): `4,869.57 ms` → **`920.99 ms`** (`pool_1`,
+    **5.29× speedup**, `init=952.62 ms`, `1` PID; `pool_2=881.65 ms`).
+  - `mandelbrot_128x128_16tiles`: `22,179.59 ms` → **`4,264.90 ms`** (`pool_1`,
+    **5.20× speedup**, `init=1,194.92 ms`, `1` PID; `pool_2=4,407.58 ms`,
+    `pool_4=4,337.66 ms`).
+  - Because `pool_1` won on median runtime, startup time, and RAM under the
+    single-active-unit-per-worker invariant, `DEFAULT_POOL_SIZE` was set to `1`.
+- **Physical Android-only / distributed multi-rep status:** **`BLOCKED`** —
+  running coordinator PID `15472` (already serving both `mandelbrot` and
+  `text.wordcount`) holds an ephemeral in-memory admin token unavailable to
+  this session and was preserved untouched. Infinix X6815B APK is already
+  updated (`2026-12-28 19:02:38`).
+- **Dashboard integration:** Added live `pool` telemetry (active/max/busy/idle,
+  queue depth, restarts, failed count, startup & exec ms) to the Windows worker
+  card in `tools/dashboard/server.py` and `tools/dashboard/ui.py`.
+- **Verification:** Python 3.15.2 `pytest -q`: **298 passed, 1 warning in
+  144.37s** (`tests/test_stage42_worker_pool.py` 7/7); `compileall`,
+  `pip check`, `git diff --check` all exit `0`. Android code unchanged
+  (Stage 4.1 `103/103` JVM tests + debug build remain valid).
+- **Remote CI:** Not pushed (awaiting owner authorization).
