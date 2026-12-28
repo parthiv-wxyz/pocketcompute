@@ -1,151 +1,339 @@
-"""Tests for the Stage 4.1 benchmark runner and temporary DEMO/LIVE dashboard."""
+"""Tests for the real dataset execution dashboard (no mock/DEMO data).
+
+Note: Automated tests that simulate an Android peer use an isolated temporary
+SQLite database and loopback coordinator. They are NOT reported as physical
+Android hardware execution.
+"""
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
+import uvicorn
 
-from scripts.benchmark_stage4 import (
-    DEFAULT_PARAMS,
-    build_unit_target_roles,
-    compute_comparison_metrics,
-    compute_reference_mandelbrot,
-    summarize_mode_runs,
-    validate_benchmark_config,
+from services.coordinator.app import build_runtime, create_admin_app, create_worker_app
+from services.coordinator.config import CoordinatorConfig
+from services.execution import TextWordCountHandler
+from shared.protocol.workloads import (
+    MAX_TEXT_DATASET_BYTES,
+    TEXT_WORDCOUNT_HANDLER_ID,
+    TEXT_WORDCOUNT_HANDLER_VERSION,
 )
-from tools.dashboard.server import DashboardConfig, build_live_payload, create_dashboard_server
+from tools.dashboard.datasets import DatasetManager, DatasetValidationError
+from tools.dashboard.server import DashboardConfig, create_dashboard_server
 
 
-def test_benchmark_config_roles_and_comparison_metrics() -> None:
-    validate_benchmark_config(DEFAULT_PARAMS, ["windows", "android", "distributed"], reps=3, warmup=1)
-    with pytest.raises(ValueError):
-        validate_benchmark_config(DEFAULT_PARAMS, ["invalid"], reps=3, warmup=1)
-    with pytest.raises(ValueError):
-        validate_benchmark_config(DEFAULT_PARAMS, ["windows"], reps=0, warmup=0)
-
-    assert build_unit_target_roles("windows", 4) == ["windows", "windows", "windows", "windows"]
-    assert build_unit_target_roles("android", 4) == ["android", "android", "android", "android"]
-    assert build_unit_target_roles("distributed", 4) == ["any", "any", "any", "any"]
-
-    runs = [
-        {"mode": "windows", "is_warmup": True, "status": "COMPLETED", "validation_status": "VALID", "total_elapsed_ms": 9999.0, "windows_tile_count": 16, "android_tile_count": 0},
-        {"mode": "windows", "is_warmup": False, "status": "COMPLETED", "validation_status": "VALID", "total_elapsed_ms": 100.0, "windows_tile_count": 16, "android_tile_count": 0},
-        {"mode": "windows", "is_warmup": False, "status": "COMPLETED", "validation_status": "VALID", "total_elapsed_ms": 120.0, "windows_tile_count": 16, "android_tile_count": 0},
-        {"mode": "android", "is_warmup": False, "status": "COMPLETED", "validation_status": "VALID", "total_elapsed_ms": 200.0, "windows_tile_count": 0, "android_tile_count": 16},
-        {"mode": "distributed", "is_warmup": False, "status": "COMPLETED", "validation_status": "VALID", "total_elapsed_ms": 150.0, "windows_tile_count": 10, "android_tile_count": 6},
-    ]
-    summaries = {m: summarize_mode_runs(runs, m) for m in ("windows", "android", "distributed")}
-    # Warm-up run must be excluded from median.
-    assert summaries["windows"]["measured_runs"] == 2
-    assert summaries["windows"]["warmup_runs"] == 1
-    assert summaries["windows"]["median_elapsed_ms"] == 110.0
-
-    cmp = compute_comparison_metrics(summaries)
-    assert cmp["all_three_modes_valid"] is True
-    assert cmp["fastest_valid_mode"] == "windows"
-    assert cmp["speedup_distributed_vs_windows"] == pytest.approx(110.0 / 150.0, rel=1e-3)
-    assert cmp["speedup_distributed_vs_android"] == pytest.approx(200.0 / 150.0, rel=1e-3)
-    assert cmp["distributed_improved_over_windows"] is False
-    assert cmp["distributed_improved_over_android"] is True
-
-    # Invalid hash run must prevent declaring a winner.
-    bad_runs = list(runs) + [
-        {"mode": "distributed", "is_warmup": False, "status": "COMPLETED", "validation_status": "INVALID", "total_elapsed_ms": 5.0, "windows_tile_count": 10, "android_tile_count": 6}
-    ]
-    bad_summaries = {m: summarize_mode_runs(bad_runs, m) for m in ("windows", "android", "distributed")}
-    bad_cmp = compute_comparison_metrics(bad_summaries)
-    assert bad_cmp["all_three_modes_valid"] is False
-    assert bad_cmp["fastest_valid_mode"] is None
+def _req(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    if raw is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=raw, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        data = exc.read().decode("utf-8", errors="replace")
+        return exc.code, (json.loads(data) if data else {})
 
 
-def test_benchmark_reference_deterministic() -> None:
-    params = dict(DEFAULT_PARAMS, width=32, height=32, tile_width=16, tile_height=16, max_iterations=64)
-    r1 = compute_reference_mandelbrot(params)
-    r2 = compute_reference_mandelbrot(params)
-    assert r1["result_sha256"] == r2["result_sha256"]
-    assert r1["tile_count"] == 4
+def _wait_health(port: int) -> None:
+    for _ in range(80):
+        try:
+            code, _ = _req(f"http://127.0.0.1:{port}/health")
+            if code == 200:
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"Service on port {port} did not become ready")
 
 
 def test_dashboard_rejects_non_loopback_bind() -> None:
     with pytest.raises(ValueError):
         DashboardConfig(host="0.0.0.0")
     with pytest.raises(ValueError):
-        DashboardConfig(coordinator_admin_host="192.168.1.50")
+        DashboardConfig(coordinator_host="192.168.1.10")
 
 
-def test_dashboard_demo_live_isolation_headers_and_no_token_leak(tmp_path: Path) -> None:
-    secret_token = "SUPER-SECRET-ADMIN-TOKEN-9999999999"
+def test_dataset_manager_real_samples_upload_validation_and_partition() -> None:
+    mgr = DatasetManager()
+    try:
+        samples = mgr.list_samples()
+        names = {s["dataset_name"] for s in samples}
+        assert "iris.csv" in names
+        assert "sherlock_scandal_excerpt.txt" in names
+
+        # Select real Sherlock excerpt and verify lossless partitioning.
+        loaded = mgr.select_sample("sherlock_scandal_excerpt.txt")
+        assert loaded.size_bytes == 19_972
+        assert loaded.sha256 == "sha256:31d67d8d279909e4bb78e91baeff2c070f8aa17f4ca11717f2cef362ede4d680"
+        plan = mgr.preview_partition(4096)
+        assert plan["integrity_ok"] is True
+        assert plan["has_gap"] is False
+        assert plan["has_overlap"] is False
+        assert plan["reconstructed_sha256"] == loaded.sha256
+        assert plan["total_units"] >= 5
+
+        # Valid upload.
+        up_bytes = b"alpha beta gamma\nbeta delta\n"
+        up = mgr.stage_upload("real_note.txt", up_bytes)
+        assert up.origin == "uploaded"
+        assert up.size_bytes == len(up_bytes)
+        assert up.token_count_preview == 5
+
+        # Reject invalid uploads.
+        for bad_name, bad_data in (
+            ("../escape.txt", b"hello\n"),
+            ("evil.exe", b"hello\n"),
+            ("empty.txt", b""),
+            ("binary.txt", b"abc\x00def"),
+            ("bad_utf8.txt", b"\xff\xfe\xfd"),
+            ("too_big.txt", b"a\n" * (MAX_TEXT_DATASET_BYTES // 2 + 10)),
+        ):
+            with pytest.raises(DatasetValidationError):
+                mgr.stage_upload(bad_name, bad_data)
+    finally:
+        mgr.cleanup()
+
+
+def test_dashboard_without_coordinator_shows_unavailable_and_no_mock_data() -> None:
+    secret = "NEVER-EXPOSE-ADMIN-TOKEN-123456789"
     cfg = DashboardConfig(
         host="127.0.0.1",
-        port=18590,
-        initial_mode="DEMO",
-        coordinator_admin_host="127.0.0.1",
-        coordinator_admin_port=18599,  # nothing listening here
-        admin_token=secret_token,
-        benchmark_file=tmp_path / "missing_bench.json",
+        port=18690,
+        coordinator_worker_port=18698,
+        coordinator_admin_port=18699,
+        admin_token=secret,
     )
-    server = create_dashboard_server(cfg)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server, state = create_dashboard_server(cfg)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
     try:
-        # 1. HTML renders with strict CSP nonce and never leaks admin token.
-        with urllib.request.urlopen("http://127.0.0.1:18590/", timeout=5) as r:
-            assert r.status == 200
+        with urllib.request.urlopen("http://127.0.0.1:18690/", timeout=5) as r:
             html_text = r.read().decode("utf-8")
-            assert secret_token not in html_text
+            assert secret not in html_text
+            assert "DEMO DATA" not in html_text
             assert "X-Coordinator-Token" not in html_text
             assert "localStorage" not in html_text
-            assert "Content-Security-Policy" in r.headers
             assert r.headers.get("X-Frame-Options") == "DENY"
-            assert r.headers.get("X-Content-Type-Options") == "nosniff"
-            assert r.headers.get("Cache-Control") == "no-store"
+            assert r.headers.get("Content-Security-Policy")
 
-        # 2. DEMO mode works standalone without coordinator and marks itself simulated.
-        with urllib.request.urlopen("http://127.0.0.1:18590/api/dashboard/demo", timeout=5) as r:
-            demo = json.loads(r.read().decode("utf-8"))
-            assert demo["data_mode"] == "DEMO"
-            assert demo["simulated"] is True
-            assert "SIMULATED" in demo["banner"]
-            assert any(x["status"] == "COMPLETED" for x in demo["runs"])
-            assert any(x["status"] == "RUNNING" for x in demo["runs"])
-            assert any(x["status"] in ("FAILED", "CANCELLED") for x in demo["runs"])
-            assert secret_token not in json.dumps(demo)
+        # No demo endpoint exists anymore.
+        c_demo, _ = _req("http://127.0.0.1:18690/api/dashboard/demo")
+        assert c_demo == 404
 
-        # 3. LIVE mode reports unavailable and NEVER substitutes demo values.
-        with urllib.request.urlopen("http://127.0.0.1:18590/api/dashboard/live", timeout=5) as r:
-            live = json.loads(r.read().decode("utf-8"))
-            assert live["data_mode"] == "LIVE"
-            assert live["simulated"] is False
-            assert live["coordinator_connected"] is False
-            assert live["runs"] == []
-            assert live["devices"]["windows"] is None
-            assert live["devices"]["android"] is None
-            assert live["comparison"] == {}
-            assert secret_token not in json.dumps(live)
+        code, st = _req("http://127.0.0.1:18690/api/dashboard/state")
+        assert code == 200
+        assert st["coordinator"]["worker_listener_ok"] is False
+        assert st["coordinator"]["admin_listener_ok"] is False
+        assert st["tasks"] == []
+        assert st["events"] == []
+        assert st["android_worker"]["node"] is None
+        assert st["benchmarks"]["modes"]["windows"]["status"] == "not_run"
+        assert secret not in json.dumps(st)
 
-        # 4. Bad Host and cross-origin rejected with 403.
-        bad_host = urllib.request.Request("http://127.0.0.1:18590/api/dashboard/demo", headers={"Host": "evil.example"})
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(bad_host, timeout=5)
-        assert exc_info.value.code == 403
-
-        bad_origin = urllib.request.Request("http://127.0.0.1:18590/api/dashboard/demo", headers={"Origin": "http://evil.example"})
-        with pytest.raises(urllib.error.HTTPError) as exc_info2:
-            urllib.request.urlopen(bad_origin, timeout=5)
-        assert exc_info2.value.code == 403
-
-        # 5. Live mode with no token configured reports unavailable explicitly.
-        no_tok_payload = build_live_payload(
-            DashboardConfig(host="127.0.0.1", port=18591, admin_token=None, benchmark_file=tmp_path / "none.json")
-        )
-        assert no_tok_payload["coordinator_connected"] is False
-        assert "No server-side admin token" in (no_tok_payload["unavailable_reason"] or "")
+        # Bad Host & Origin rejected.
+        c_host, _ = _req("http://127.0.0.1:18690/api/dashboard/state", headers={"Host": "evil.example"})
+        assert c_host == 403
+        c_orig, _ = _req("http://127.0.0.1:18690/api/dashboard/state", headers={"Origin": "http://evil.example"})
+        assert c_orig == 403
     finally:
+        state.shutdown()
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        t.join(timeout=5)
+
+
+def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation(tmp_path: Path) -> None:
+    admin_token = "dash-e2e-admin-token-0123456789abcdef"
+    cfg = CoordinatorConfig(
+        database_path=tmp_path / "dash_e2e.sqlite3",
+        admin_token=admin_token,
+        host="127.0.0.1",
+        port=18610,
+        admin_host="127.0.0.1",
+        admin_port=18611,
+        usb_auto_monitor=False,
+        general_rate_limit=2000,
+        admin_auth_rate_limit=1000,
+    )
+    rt = build_runtime(cfg)
+    w_app = create_worker_app(rt, manage_shutdown=False)
+    a_app = create_admin_app(rt, manage_shutdown=False)
+    w_srv = uvicorn.Server(uvicorn.Config(w_app, host="127.0.0.1", port=18610, log_level="error", server_header=False))
+    a_srv = uvicorn.Server(uvicorn.Config(a_app, host="127.0.0.1", port=18611, log_level="error", server_header=False))
+    wt = threading.Thread(target=w_srv.run, daemon=True)
+    at = threading.Thread(target=a_srv.run, daemon=True)
+    wt.start()
+    at.start()
+
+    d_cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18691,
+        coordinator_worker_port=18610,
+        coordinator_admin_port=18611,
+        admin_token=admin_token,
+    )
+    d_srv, d_state = create_dashboard_server(d_cfg)
+    dt = threading.Thread(target=d_srv.serve_forever, daemon=True)
+    dt.start()
+
+    try:
+        _wait_health(18610)
+        _wait_health(18611)
+        _wait_health(18691)
+
+        base = "http://127.0.0.1:18691"
+        # 1. Load real Iris CSV dataset via dashboard API.
+        c, sel = _req(f"{base}/api/dashboard/datasets/select", "POST", {"dataset_name": "iris.csv"})
+        assert c == 200 and sel["active"]["size_bytes"] == 4551
+
+        # 2. Reject unsupported handler & bad uploads.
+        c_bad_h, _ = _req(f"{base}/api/dashboard/tasks/submit", "POST", {"mode": "windows", "handler_id": "evil.exec", "handler_version": "1.0.0"})
+        assert c_bad_h == 400
+        c_bad_up, _ = _req(
+            f"{base}/api/dashboard/datasets/upload",
+            "POST",
+            {"filename": "bad.sh", "content_b64": base64.b64encode(b"echo hi").decode("ascii")},
+        )
+        assert c_bad_up == 400
+
+        # 3. With NO workers connected, all three modes MUST be blocked.
+        for mode in ("windows", "android", "distributed"):
+            c_blk, blk = _req(f"{base}/api/dashboard/tasks/submit", "POST", {"mode": mode, "chunk_max_bytes": 1024})
+            assert c_blk == 409, f"Expected 409 for {mode} without workers, got {c_blk}: {blk}"
+
+        # 4. Start real local Windows subprocess worker & execute real Iris CSV task (Windows-only).
+        c_ws, _ = _req(f"{base}/api/dashboard/worker/start", "POST")
+        assert c_ws == 200
+        c_sub, sub = _req(f"{base}/api/dashboard/tasks/submit", "POST", {"mode": "windows", "chunk_max_bytes": 1200})
+        assert c_sub == 201, sub
+        tid_win = sub["task"]["task_id"]
+        assert admin_token not in json.dumps(sub)
+
+        detail = None
+        for _ in range(120):
+            _, detail = _req(f"{base}/api/dashboard/tasks/{tid_win}")
+            if detail["task"]["status"] in ("COMPLETED", "FAILED", "CANCELLED", "EXPIRED"):
+                break
+            time.sleep(0.25)
+        assert detail is not None and detail["task"]["status"] == "COMPLETED", detail
+        assert detail["verified"] is True
+        assert detail["aggregated_result"]["reconstructed_sha256"] == sel["active"]["sha256"]
+        assert detail["aggregated_result"]["line_count"] == 151
+
+        # Verify download endpoint returns real attachment JSON.
+        with urllib.request.urlopen(f"{base}/api/dashboard/tasks/{tid_win}/result/download", timeout=5) as r:
+            assert r.status == 200
+            assert "attachment;" in (r.headers.get("Content-Disposition") or "")
+            dl = json.loads(r.read().decode("utf-8"))
+            assert dl["verified"] is True
+
+        # 5. Cancellation flow on a second task.
+        _, sub2 = _req(f"{base}/api/dashboard/tasks/submit", "POST", {"mode": "windows", "chunk_max_bytes": 1024})
+        tid_cancel = sub2["task"]["task_id"]
+        c_can, can = _req(f"{base}/api/dashboard/tasks/{tid_cancel}/cancel", "POST")
+        assert c_can == 200 and can["task"]["status"] in ("CANCELLED", "COMPLETED")
+
+        # 6. Automated test fixture Android peer (NOT physical device) verifies distributed mode check.
+        # Pair fixture Android node and confirm state sees android_worker.node.
+        _, pr = _req(
+            "http://127.0.0.1:18610/api/v1/pair/request",
+            "POST",
+            {"node": {"node_id": "android-fixture-test", "display_name": "Fixture", "role": "worker", "agent_version": "0.1.0", "protocol_version": "1.0.0"}},
+        )
+        _req(
+            "http://127.0.0.1:18611/api/v1/pair/confirm",
+            "POST",
+            {"request_id": pr["request_id"], "node_id": "android-fixture-test", "approve": True, "verification_code": pr["verification_code"]},
+            {"X-Coordinator-Token": admin_token},
+        )
+        _, cl = _req(
+            "http://127.0.0.1:18610/api/v1/pair/claim",
+            "POST",
+            {"request_id": pr["request_id"], "node_id": "android-fixture-test", "claim_token": pr["claim_token"]},
+        )
+        and_tok = cl["access_token"]
+        # Submit an android-only task directly via coordinator and execute with TextWordCountHandler (fixture test).
+        c_and_task, and_task = _req(
+            "http://127.0.0.1:18611/api/v1/tasks",
+            "POST",
+            {
+                "handler_id": TEXT_WORDCOUNT_HANDLER_ID,
+                "handler_version": TEXT_WORDCOUNT_HANDLER_VERSION,
+                "parameters": {
+                    "dataset_name": "iris.csv",
+                    "dataset_sha256": sel["active"]["sha256"],
+                    "text": Path("tools/dashboard/datasets/iris.csv").read_text(encoding="utf-8"),
+                    "chunk_max_bytes": 1500,
+                },
+                "unit_target_roles": ["android"] * len(
+                    TextWordCountHandler().partition(
+                        {
+                            "dataset_name": "iris.csv",
+                            "dataset_sha256": sel["active"]["sha256"],
+                            "text": Path("tools/dashboard/datasets/iris.csv").read_text(encoding="utf-8"),
+                            "chunk_max_bytes": 1500,
+                        }
+                    )
+                ),
+            },
+            {"X-Coordinator-Token": admin_token},
+        )
+        assert c_and_task == 201
+        handler = TextWordCountHandler()
+        while True:
+            _, claim = _req(
+                "http://127.0.0.1:18610/api/v1/work/claim",
+                "POST",
+                {
+                    "supported_handlers": [{"handler_id": TEXT_WORDCOUNT_HANDLER_ID, "handler_version": TEXT_WORDCOUNT_HANDLER_VERSION}],
+                    "worker_role_tag": "android",
+                },
+                {"Authorization": f"Bearer {and_tok}"},
+            )
+            a = claim.get("assignment")
+            if a is None:
+                break
+            out, sha = handler.execute_unit(a["payload"])
+            _req(
+                "http://127.0.0.1:18610/api/v1/work/result",
+                "POST",
+                {
+                    "task_id": a["task_id"],
+                    "work_unit_id": a["work_unit_id"],
+                    "attempt_id": a["attempt_id"],
+                    "handler_id": TEXT_WORDCOUNT_HANDLER_ID,
+                    "handler_version": TEXT_WORDCOUNT_HANDLER_VERSION,
+                    "status": "completed",
+                    "output": out,
+                    "output_sha256": sha,
+                    "duration_ms": 1,
+                },
+                {"Authorization": f"Bearer {and_tok}"},
+            )
+        _, and_detail = _req(f"{base}/api/dashboard/tasks/{and_task['task']['task_id']}")
+        assert and_detail["task"]["status"] == "COMPLETED"
+        assert and_detail["aggregated_result"]["result_sha256"] == detail["aggregated_result"]["result_sha256"]
+
+        # Verify benchmark summary records only real measured windows run (android/distributed still not_run via dashboard submit).
+        _, b_sum = _req(f"{base}/api/dashboard/benchmarks")
+        assert b_sum["modes"]["windows"]["valid_count"] >= 1
+        assert b_sum["all_three_valid"] is False
+        assert b_sum["fastest_mode"] is None
+    finally:
+        d_state.shutdown()
+        d_srv.shutdown()
+        d_srv.server_close()
+        w_srv.should_exit = True
+        a_srv.should_exit = True
+        dt.join(timeout=5)
+        wt.join(timeout=5)
+        at.join(timeout=5)
