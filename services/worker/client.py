@@ -20,7 +20,13 @@ from services.coordinator.identity import verify_challenge_signature
 from services.execution import HandlerRegistry, build_default_registry
 from shared.protocol.models import PROTOCOL_VERSION
 
-from .executor import ExecutionOutcome, execute_unit_isolated
+from .executor import (
+    DEFAULT_POOL_SIZE,
+    ExecutionOutcome,
+    ReusableWorkerPool,
+    execute_unit_isolated,
+    execute_unit_spawn_once,
+)
 
 logger = logging.getLogger(__name__)
 _MAX_RESPONSE_BYTES = 64 * 1024
@@ -40,6 +46,8 @@ class WorkerClientConfig:
     expected_coordinator_id: str = "windows-coordinator"
     poll_interval_seconds: float = 0.5
     request_timeout_seconds: float = 10.0
+    pool_size: int = DEFAULT_POOL_SIZE
+    use_spawn_once_baseline: bool = False
 
     def __post_init__(self) -> None:
         parsed = urlparse(self.base_url.strip())
@@ -61,6 +69,7 @@ class WindowsLocalWorker:
         config: WorkerClientConfig,
         *,
         registry: HandlerRegistry | None = None,
+        pool: ReusableWorkerPool | None = None,
     ) -> None:
         self.config = config
         self.registry = registry if registry is not None else build_default_registry()
@@ -68,6 +77,27 @@ class WindowsLocalWorker:
         self.handlers_registered = False
         self._last_verified_at: float | None = None
         self._verify_cache_seconds = 30.0
+        self._owns_pool = pool is None and not config.use_spawn_once_baseline
+        self._pool: ReusableWorkerPool | None = (
+            None
+            if config.use_spawn_once_baseline
+            else (pool if pool is not None else ReusableWorkerPool(max_workers=config.pool_size))
+        )
+
+    def pool_status(self) -> dict[str, Any] | None:
+        """Return live reusable pool telemetry, or None in spawn-once baseline mode."""
+        return self._pool.status() if self._pool is not None else None
+
+    def start_pool(self) -> None:
+        if self._pool is not None:
+            self._pool.start()
+
+    def close(self) -> None:
+        """Gracefully shut down any owned worker pool and clear challenge cache."""
+        self.stop_event.set()
+        self.invalidate_verification_cache()
+        if self._owns_pool and self._pool is not None:
+            self._pool.shutdown()
 
     def invalidate_verification_cache(self) -> None:
         """Clear the bounded execution-loop challenge cache on disconnect, failure, or stop."""
@@ -250,6 +280,15 @@ class WindowsLocalWorker:
                 error_code="unknown_handler",
                 error_message=f"Worker does not support {handler_id}@{handler_version}",
             )
+        elif self.config.use_spawn_once_baseline:
+            outcome = execute_unit_spawn_once(
+                handler_id=handler_id,
+                handler_version=handler_version,
+                payload=assignment["payload"],
+                timeout_seconds=timeout_seconds,
+                external_cancel=self.stop_event,
+                on_progress=_report_progress,
+            )
         else:
             outcome = execute_unit_isolated(
                 handler_id=handler_id,
@@ -258,6 +297,10 @@ class WindowsLocalWorker:
                 timeout_seconds=timeout_seconds,
                 external_cancel=self.stop_event,
                 on_progress=_report_progress,
+                pool=self._pool,
+                task_id=task_id,
+                work_unit_id=work_unit_id,
+                attempt_id=attempt_id,
             )
 
         if outcome.status == "completed":
@@ -310,15 +353,20 @@ class WindowsLocalWorker:
 
     def run_loop(self, *, max_units: int | None = None) -> int:
         processed = 0
-        self.send_heartbeat("available")
-        self.register_handlers()
-        while not self.stop_event.is_set():
-            if max_units is not None and processed >= max_units:
-                break
-            res = self.run_once()
-            if res is not None:
-                processed += 1
-            else:
-                self.stop_event.wait(self.config.poll_interval_seconds)
-        self.invalidate_verification_cache()
-        return processed
+        try:
+            self.start_pool()
+            self.send_heartbeat("available")
+            self.register_handlers()
+            while not self.stop_event.is_set():
+                if max_units is not None and processed >= max_units:
+                    break
+                res = self.run_once()
+                if res is not None:
+                    processed += 1
+                else:
+                    self.stop_event.wait(self.config.poll_interval_seconds)
+            return processed
+        finally:
+            self.invalidate_verification_cache()
+            if self._owns_pool and self._pool is not None:
+                self._pool.shutdown()

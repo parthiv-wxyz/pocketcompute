@@ -31,18 +31,28 @@ def main() -> None:
         )
         raise SystemExit(1)
 
+    raw_pool = os.getenv("POCKETCOMPUTE_WINDOWS_POOL_SIZE", "1").strip()
+    try:
+        pool_size = int(raw_pool) if raw_pool else 1
+    except ValueError:
+        print("POCKETCOMPUTE_WINDOWS_POOL_SIZE must be an integer.", file=sys.stderr)
+        raise SystemExit(1)
+
     worker = WindowsLocalWorker(
         WorkerClientConfig(
             base_url=base_url,
             node_id=node_id,
             access_token=token,
             pinned_fingerprint_sha256=pinned_fp,
+            pool_size=pool_size,
         )
     )
     try:
         worker.run_loop()
     except KeyboardInterrupt:
         worker.stop_event.set()
+    finally:
+        worker.close()
 
 
 if __name__ == "__main__":
