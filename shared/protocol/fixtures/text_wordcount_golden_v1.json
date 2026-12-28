@@ -1,0 +1,248 @@
+{
+  "fixture_version": "1.0.0",
+  "handler_id": "pocketcompute.text.wordcount",
+  "handler_version": "1.0.0",
+  "cases": [
+    {
+      "name": "iris_first_12_rows",
+      "parameters": {
+        "dataset_name": "iris_first_12_rows",
+        "dataset_sha256": "sha256:1a8a9e5e7105f791c9185a142137f521a575ac699d91fa8d6b624583a106c9e4",
+        "text": "5.1,3.5,1.4,0.2,Iris-setosa\n4.9,3.0,1.4,0.2,Iris-setosa\n4.7,3.2,1.3,0.2,Iris-setosa\n4.6,3.1,1.5,0.2,Iris-setosa\n5.0,3.6,1.4,0.2,Iris-setosa\n5.4,3.9,1.7,0.4,Iris-setosa\n4.6,3.4,1.4,0.3,Iris-setosa\n5.0,3.4,1.5,0.2,Iris-setosa\n4.4,2.9,1.4,0.2,Iris-setosa\n4.9,3.1,1.5,0.1,Iris-setosa\n5.4,3.7,1.5,0.2,Iris-setosa\n4.8,3.4,1.6,0.2,Iris-setosa\n",
+        "chunk_max_bytes": 256
+      },
+      "chunks": [
+        {
+          "unit_index": 0,
+          "input_sha256": "sha256:1944ffbcc86cab5919d77ab69012bb4c9f5d2bbaccb0849f04b75c346d68e581",
+          "payload": {
+            "chunk_index": 0,
+            "line_start": 0,
+            "line_end": 9,
+            "byte_offset": 0,
+            "byte_length": 252,
+            "text": "5.1,3.5,1.4,0.2,Iris-setosa\n4.9,3.0,1.4,0.2,Iris-setosa\n4.7,3.2,1.3,0.2,Iris-setosa\n4.6,3.1,1.5,0.2,Iris-setosa\n5.0,3.6,1.4,0.2,Iris-setosa\n5.4,3.9,1.7,0.4,Iris-setosa\n4.6,3.4,1.4,0.3,Iris-setosa\n5.0,3.4,1.5,0.2,Iris-setosa\n4.4,2.9,1.4,0.2,Iris-setosa\n",
+            "chunk_sha256": "sha256:1944ffbcc86cab5919d77ab69012bb4c9f5d2bbaccb0849f04b75c346d68e581"
+          },
+          "output": {
+            "chunk_index": 0,
+            "byte_count": 252,
+            "line_count": 9,
+            "token_count": 90,
+            "unique_token_count": 11,
+            "token_sum_lengths": 162,
+            "counts": {
+              "0": 12,
+              "1": 11,
+              "2": 9,
+              "3": 10,
+              "4": 15,
+              "5": 7,
+              "6": 3,
+              "7": 2,
+              "9": 3,
+              "iris": 9,
+              "setosa": 9
+            },
+            "output_sha256": "sha256:27f7187fa6308ddf6e1ae5d9c66b333f4bdb635db64632b86f5d1c04daea6f22"
+          }
+        },
+        {
+          "unit_index": 1,
+          "input_sha256": "sha256:920f3b7e90d7ace70798b685c0df780fb1d618c2543d881d043a410e3f7844e9",
+          "payload": {
+            "chunk_index": 1,
+            "line_start": 9,
+            "line_end": 12,
+            "byte_offset": 252,
+            "byte_length": 84,
+            "text": "4.9,3.1,1.5,0.1,Iris-setosa\n5.4,3.7,1.5,0.2,Iris-setosa\n4.8,3.4,1.6,0.2,Iris-setosa\n",
+            "chunk_sha256": "sha256:920f3b7e90d7ace70798b685c0df780fb1d618c2543d881d043a410e3f7844e9"
+          },
+          "output": {
+            "chunk_index": 1,
+            "byte_count": 84,
+            "line_count": 3,
+            "token_count": 30,
+            "unique_token_count": 12,
+            "token_sum_lengths": 54,
+            "counts": {
+              "0": 3,
+              "1": 5,
+              "2": 2,
+              "3": 3,
+              "4": 4,
+              "5": 3,
+              "6": 1,
+              "7": 1,
+              "8": 1,
+              "9": 1,
+              "iris": 3,
+              "setosa": 3
+            },
+            "output_sha256": "sha256:442bccb1a25e6ce06c295702917780ca47f37d8213e6b2d9fb9d9ecd031bd204"
+          }
+        }
+      ],
+      "expected_result_sha256": "sha256:c7195f477007e9c60c3be1733b1fcb5715a5bc464c7104d883f186edfaf5cd40",
+      "expected_byte_count": 336,
+      "expected_line_count": 12,
+      "expected_token_count": 120,
+      "expected_unique_token_count": 12,
+      "expected_token_sum_lengths": 216
+    },
+    {
+      "name": "sherlock_first_10_lines",
+      "parameters": {
+        "dataset_name": "sherlock_first_10_lines",
+        "dataset_sha256": "sha256:e2d4fb872b5acf285c6861d0785a633d3bc1ec59abf9d9d372194637d78b6525",
+        "text": "I.\n\nTo Sherlock Holmes she is always _the_ woman. I have seldom heard him\nmention her under any other name. In his eyes she eclipses and\npredominates the whole of her sex. It was not that he felt any emotion\nakin to love for Irene Adler. All emotions, and that one particularly,\nwere abhorrent to his cold, precise but admirably balanced mind. He\nwas, I take it, the most perfect reasoning and observing machine that\nthe world has seen, but as a lover he would have placed himself in a\nfalse position. He never spoke of the softer passions, save with a gibe\n",
+        "chunk_max_bytes": 300
+      },
+      "chunks": [
+        {
+          "unit_index": 0,
+          "input_sha256": "sha256:b126248aa574505ceb6df1a4ba12e1a9fab4d39b1eab083e9b4dbc69dfd9663e",
+          "payload": {
+            "chunk_index": 0,
+            "line_start": 0,
+            "line_end": 6,
+            "byte_offset": 0,
+            "byte_length": 279,
+            "text": "I.\n\nTo Sherlock Holmes she is always _the_ woman. I have seldom heard him\nmention her under any other name. In his eyes she eclipses and\npredominates the whole of her sex. It was not that he felt any emotion\nakin to love for Irene Adler. All emotions, and that one particularly,\n",
+            "chunk_sha256": "sha256:b126248aa574505ceb6df1a4ba12e1a9fab4d39b1eab083e9b4dbc69dfd9663e"
+          },
+          "output": {
+            "chunk_index": 0,
+            "byte_count": 279,
+            "line_count": 6,
+            "token_count": 52,
+            "unique_token_count": 44,
+            "token_sum_lengths": 217,
+            "counts": {
+              "adler": 1,
+              "akin": 1,
+              "all": 1,
+              "always": 1,
+              "and": 2,
+              "any": 2,
+              "eclipses": 1,
+              "emotion": 1,
+              "emotions": 1,
+              "eyes": 1,
+              "felt": 1,
+              "for": 1,
+              "have": 1,
+              "he": 1,
+              "heard": 1,
+              "her": 2,
+              "him": 1,
+              "his": 1,
+              "holmes": 1,
+              "i": 2,
+              "in": 1,
+              "irene": 1,
+              "is": 1,
+              "it": 1,
+              "love": 1,
+              "mention": 1,
+              "name": 1,
+              "not": 1,
+              "of": 1,
+              "one": 1,
+              "other": 1,
+              "particularly": 1,
+              "predominates": 1,
+              "seldom": 1,
+              "sex": 1,
+              "she": 2,
+              "sherlock": 1,
+              "that": 2,
+              "the": 2,
+              "to": 2,
+              "under": 1,
+              "was": 1,
+              "whole": 1,
+              "woman": 1
+            },
+            "output_sha256": "sha256:142c85316de1be24427c01dcc31f2ceeb95c004c577a8cfe8f26ba0b94991246"
+          }
+        },
+        {
+          "unit_index": 1,
+          "input_sha256": "sha256:eff3d6a044d988b8b71432a6dd58d0704df63fa9393a59c0003fb25907ea5a3c",
+          "payload": {
+            "chunk_index": 1,
+            "line_start": 6,
+            "line_end": 10,
+            "byte_offset": 279,
+            "byte_length": 279,
+            "text": "were abhorrent to his cold, precise but admirably balanced mind. He\nwas, I take it, the most perfect reasoning and observing machine that\nthe world has seen, but as a lover he would have placed himself in a\nfalse position. He never spoke of the softer passions, save with a gibe\n",
+            "chunk_sha256": "sha256:eff3d6a044d988b8b71432a6dd58d0704df63fa9393a59c0003fb25907ea5a3c"
+          },
+          "output": {
+            "chunk_index": 1,
+            "byte_count": 279,
+            "line_count": 4,
+            "token_count": 51,
+            "unique_token_count": 44,
+            "token_sum_lengths": 221,
+            "counts": {
+              "a": 3,
+              "abhorrent": 1,
+              "admirably": 1,
+              "and": 1,
+              "as": 1,
+              "balanced": 1,
+              "but": 2,
+              "cold": 1,
+              "false": 1,
+              "gibe": 1,
+              "has": 1,
+              "have": 1,
+              "he": 3,
+              "himself": 1,
+              "his": 1,
+              "i": 1,
+              "in": 1,
+              "it": 1,
+              "lover": 1,
+              "machine": 1,
+              "mind": 1,
+              "most": 1,
+              "never": 1,
+              "observing": 1,
+              "of": 1,
+              "passions": 1,
+              "perfect": 1,
+              "placed": 1,
+              "position": 1,
+              "precise": 1,
+              "reasoning": 1,
+              "save": 1,
+              "seen": 1,
+              "softer": 1,
+              "spoke": 1,
+              "take": 1,
+              "that": 1,
+              "the": 3,
+              "to": 1,
+              "was": 1,
+              "were": 1,
+              "with": 1,
+              "world": 1,
+              "would": 1
+            },
+            "output_sha256": "sha256:5ad38244728f3d0f0eb33b40ec9890421f235505f431bcb79461cdd06229bf02"
+          }
+        }
+      ],
+      "expected_result_sha256": "sha256:2bbb7a19416d79ffe68aa96b4f7a419e6d0ee61b0526526ec59580d2f385b7ee",
+      "expected_byte_count": 558,
+      "expected_line_count": 10,
+      "expected_token_count": 103,
+      "expected_unique_token_count": 76,
+      "expected_token_sum_lengths": 438
+    }
+  ]
+}

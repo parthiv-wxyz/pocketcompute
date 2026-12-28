@@ -7,13 +7,21 @@ import json
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, StrictInt, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from .models import PROTOCOL_VERSION, ProtocolModel, SafeIdentifier, SemVer
 
 WORKLOAD_PROTOCOL_VERSION = "1.0.0"
 MANDELBROT_HANDLER_ID = "pocketcompute.mandelbrot.fixed_point"
 MANDELBROT_HANDLER_VERSION = "1.0.0"
+TEXT_WORDCOUNT_HANDLER_ID = "pocketcompute.text.wordcount"
+TEXT_WORDCOUNT_HANDLER_VERSION = "1.0.0"
+MAX_TEXT_DATASET_BYTES = 40 * 1024
+MIN_TEXT_CHUNK_BYTES = 256
+MAX_TEXT_CHUNK_BYTES = 8 * 1024
+MAX_TEXT_CHUNKS_PER_TASK = 64
+MAX_TEXT_CHUNK_UNIQUE_TOKENS = 2000
+MAX_TEXT_TOKEN_LENGTH = 64
 Q28_SCALE = 1 << 28  # 268,435,456
 MAX_Q28_COORD = 2 * Q28_SCALE  # 536,870,912 (keeps xx + yy <= 2^59, signed int64 safe)
 MAX_IMAGE_DIM = 1024
@@ -195,6 +203,96 @@ class MandelbrotTileOutput(ProtocolModel):
     output_sha256: Sha256Ref
 
 
+class TextWordCountParameters(ProtocolModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    dataset_name: str = Field(min_length=1, max_length=128)
+    dataset_sha256: Sha256Ref
+    text: str = Field(min_length=1, max_length=MAX_TEXT_DATASET_BYTES)
+    chunk_max_bytes: StrictInt = Field(default=4096, ge=MIN_TEXT_CHUNK_BYTES, le=MAX_TEXT_CHUNK_BYTES)
+
+    @model_validator(mode="after")
+    def validate_text_bounds(self) -> "TextWordCountParameters":
+        raw_bytes = self.text.encode("utf-8")
+        if len(raw_bytes) > MAX_TEXT_DATASET_BYTES:
+            raise ValueError(f"UTF-8 dataset size {len(raw_bytes)} exceeds limit of {MAX_TEXT_DATASET_BYTES} bytes")
+        if sha256_prefixed(raw_bytes) != self.dataset_sha256:
+            raise ValueError("dataset_sha256 does not match UTF-8 bytes of text")
+        return self
+
+
+class TextChunkInput(ProtocolModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    chunk_index: StrictInt = Field(ge=0, le=MAX_TEXT_CHUNKS_PER_TASK - 1)
+    line_start: StrictInt = Field(ge=0)
+    line_end: StrictInt = Field(ge=1)
+    byte_offset: StrictInt = Field(ge=0, lt=MAX_TEXT_DATASET_BYTES)
+    byte_length: StrictInt = Field(ge=1, le=MAX_TEXT_DATASET_BYTES)
+    text: str = Field(min_length=1, max_length=MAX_TEXT_DATASET_BYTES)
+    chunk_sha256: Sha256Ref
+
+    @model_validator(mode="after")
+    def validate_chunk_integrity(self) -> "TextChunkInput":
+        if self.line_end <= self.line_start:
+            raise ValueError("line_end must be greater than line_start")
+        raw = self.text.encode("utf-8")
+        if len(raw) != self.byte_length:
+            raise ValueError("byte_length does not match UTF-8 length of chunk text")
+        if sha256_prefixed(raw) != self.chunk_sha256:
+            raise ValueError("chunk_sha256 does not match UTF-8 bytes of chunk text")
+        return self
+
+
+class TextChunkOutput(ProtocolModel):
+    chunk_index: StrictInt = Field(ge=0, le=MAX_TEXT_CHUNKS_PER_TASK - 1)
+    byte_count: StrictInt = Field(ge=1, le=MAX_TEXT_DATASET_BYTES)
+    line_count: StrictInt = Field(ge=1)
+    token_count: StrictInt = Field(ge=0)
+    unique_token_count: StrictInt = Field(ge=0, le=MAX_TEXT_CHUNK_UNIQUE_TOKENS)
+    token_sum_lengths: StrictInt = Field(ge=0)
+    counts: dict[str, StrictInt]
+    output_sha256: Sha256Ref
+
+    @model_validator(mode="after")
+    def validate_counts(self) -> "TextChunkOutput":
+        if len(self.counts) != self.unique_token_count:
+            raise ValueError("unique_token_count does not match counts dictionary length")
+        if len(self.counts) > MAX_TEXT_CHUNK_UNIQUE_TOKENS:
+            raise ValueError(f"unique token count exceeds {MAX_TEXT_CHUNK_UNIQUE_TOKENS}")
+        total = 0
+        sum_len = 0
+        for token, count in self.counts.items():
+            if not token or len(token) > MAX_TEXT_TOKEN_LENGTH or not token.isascii() or not token.isalnum() or token != token.lower():
+                raise ValueError("counts keys must be lowercase ASCII alphanumeric tokens")
+            if count < 1:
+                raise ValueError("token counts must be positive integers")
+            total += count
+            sum_len += len(token) * count
+        if total != self.token_count:
+            raise ValueError("token_count does not match sum of counts")
+        if sum_len != self.token_sum_lengths:
+            raise ValueError("token_sum_lengths does not match counts")
+        return self
+
+
+class TextWordCountResultSummary(ProtocolModel):
+    task_id: SafeIdentifier
+    handler_id: HandlerKey
+    handler_version: SemVer
+    dataset_name: str = Field(min_length=1, max_length=128)
+    dataset_sha256: Sha256Ref
+    reconstructed_sha256: Sha256Ref
+    chunk_count: StrictInt = Field(ge=1)
+    byte_count: StrictInt = Field(ge=1)
+    line_count: StrictInt = Field(ge=1)
+    token_count: StrictInt = Field(ge=0)
+    unique_token_count: StrictInt = Field(ge=0)
+    token_sum_lengths: StrictInt = Field(ge=0)
+    top_tokens: list[list[Any]]
+    result_sha256: Sha256Ref
+    chunk_hashes: list[Sha256Ref]
+    executed_by_nodes: dict[str, int]
+
+
 class ExecutionConstraints(ProtocolModel):
     timeout_seconds: StrictInt = Field(default=60, ge=1, le=MAX_TASK_TIMEOUT_SECONDS)
     lease_seconds: StrictInt = Field(default=60, ge=5, le=MAX_LEASE_SECONDS)
@@ -274,7 +372,7 @@ class TaskSummary(ProtocolModel):
 class TaskDetailResponse(ProtocolModel):
     task: TaskSummary
     units: list[WorkUnitSummary]
-    aggregated_result: TaskResultSummary | None = None
+    aggregated_result: TaskResultSummary | TextWordCountResultSummary | None = None
 
 
 class TaskListResponse(ProtocolModel):

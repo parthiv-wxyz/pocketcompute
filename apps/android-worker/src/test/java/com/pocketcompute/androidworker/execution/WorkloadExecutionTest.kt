@@ -435,4 +435,83 @@ class WorkloadExecutionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun textWordCountGoldenFixtureMatchesPythonBitForBit() {
+        val candidates = listOf(
+            File("shared/protocol/fixtures/text_wordcount_golden_v1.json"),
+            File("../../shared/protocol/fixtures/text_wordcount_golden_v1.json"),
+            File("../../../shared/protocol/fixtures/text_wordcount_golden_v1.json"),
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate text_wordcount_golden_v1.json from cwd=${File(".").absolutePath}")
+        val fixture = JSONObject(file.readText(Charsets.UTF_8))
+        val registry = AndroidHandlerRegistry.defaultRegistry()
+        assertTrue(registry.supports(TEXT_WORDCOUNT_HANDLER_ID, TEXT_WORDCOUNT_HANDLER_VERSION))
+        val handler = registry.get(TEXT_WORDCOUNT_HANDLER_ID, TEXT_WORDCOUNT_HANDLER_VERSION)
+
+        val cases = fixture.getJSONArray("cases")
+        for (ci in 0 until cases.length()) {
+            val caseObj = cases.getJSONObject(ci)
+            val chunks = caseObj.getJSONArray("chunks")
+            val merged = java.util.TreeMap<String, Int>()
+            var totalBytes = 0
+            var totalLines = 0
+            var totalTokens = 0
+            var totalSumLen = 0
+            val reconstructed = StringBuilder()
+
+            for (ti in 0 until chunks.length()) {
+                val chunkObj = chunks.getJSONObject(ti)
+                val payload = chunkObj.getJSONObject("payload")
+                val expectedOut = chunkObj.getJSONObject("output")
+                reconstructed.append(payload.getString("text"))
+
+                val result = handler.execute(payload, isCancelled = { false }, onProgress = {})
+                assertEquals(
+                    expectedOut.getString("output_sha256"),
+                    result.outputSha256,
+                    "case=${caseObj.getString("name")} chunk=$ti sha256 mismatch",
+                )
+                assertEquals(expectedOut.getInt("byte_count"), result.outputJson.getInt("byte_count"))
+                assertEquals(expectedOut.getInt("line_count"), result.outputJson.getInt("line_count"))
+                assertEquals(expectedOut.getInt("token_count"), result.outputJson.getInt("token_count"))
+                assertEquals(expectedOut.getInt("unique_token_count"), result.outputJson.getInt("unique_token_count"))
+                assertEquals(expectedOut.getInt("token_sum_lengths"), result.outputJson.getInt("token_sum_lengths"))
+
+                totalBytes += result.outputJson.getInt("byte_count")
+                totalLines += result.outputJson.getInt("line_count")
+                totalTokens += result.outputJson.getInt("token_count")
+                totalSumLen += result.outputJson.getInt("token_sum_lengths")
+                val countsObj = result.outputJson.getJSONObject("counts")
+                val keys = countsObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    merged[k] = (merged[k] ?: 0) + countsObj.getInt(k)
+                }
+            }
+
+            assertEquals(caseObj.getInt("expected_byte_count"), totalBytes)
+            assertEquals(caseObj.getInt("expected_line_count"), totalLines)
+            assertEquals(caseObj.getInt("expected_token_count"), totalTokens)
+            assertEquals(caseObj.getInt("expected_unique_token_count"), merged.size)
+            assertEquals(caseObj.getInt("expected_token_sum_lengths"), totalSumLen)
+
+            val countsCanon = StringBuilder("{")
+            var first = true
+            for ((k, v) in merged) {
+                if (!first) countsCanon.append(',')
+                first = false
+                countsCanon.append('"').append(k).append("\":").append(v)
+            }
+            countsCanon.append('}')
+            val datasetSha = caseObj.getJSONObject("parameters").getString("dataset_sha256")
+            assertEquals(datasetSha, sha256Prefixed(reconstructed.toString().toByteArray(Charsets.UTF_8)))
+            val resultBody = "{\"byte_count\":$totalBytes,\"counts\":$countsCanon,\"dataset_sha256\":\"$datasetSha\",\"line_count\":$totalLines,\"token_count\":$totalTokens,\"token_sum_lengths\":$totalSumLen,\"unique_token_count\":${merged.size}}"
+            assertEquals(
+                caseObj.getString("expected_result_sha256"),
+                sha256Prefixed(resultBody.toByteArray(Charsets.UTF_8)),
+            )
+        }
+    }
 }

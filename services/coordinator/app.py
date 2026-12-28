@@ -68,11 +68,13 @@ from shared.protocol.workloads import (
     CreateTaskRequest,
     HandlerDescriptor,
     HandlerRegistrationRef,
+    TEXT_WORDCOUNT_HANDLER_ID,
     TaskDetailResponse,
     TaskErrorInfo,
     TaskListResponse,
     TaskResultSummary,
     TaskSummary,
+    TextWordCountResultSummary,
     WorkAssignment,
     WorkClaimRequest,
     WorkClaimResponse,
@@ -430,6 +432,16 @@ def _task_summary_from_row(row: sqlite3.Row) -> TaskSummary:
         updated_at=decode_time(row["updated_at"]),
         completed_at=decode_time(row["completed_at"]),
     )
+
+
+def _parse_aggregated_summary(
+    handler_id: str, raw_json: str | None
+) -> TaskResultSummary | TextWordCountResultSummary | None:
+    if not raw_json:
+        return None
+    if handler_id == TEXT_WORDCOUNT_HANDLER_ID:
+        return TextWordCountResultSummary.model_validate_json(raw_json)
+    return TaskResultSummary.model_validate_json(raw_json)
 
 
 def _work_unit_summary_from_row(row: sqlite3.Row) -> WorkUnitSummary:
@@ -1523,7 +1535,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                         payload={
                             "task_id": payload.task_id,
                             "result_sha256": summary.result_sha256,
-                            "tile_count": summary.tile_count,
+                            "unit_count": getattr(summary, "tile_count", getattr(summary, "chunk_count", 0)),
                         },
                         occurred_at=done_time,
                     )
@@ -2289,9 +2301,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             )
             for conn_node_id in runtime.connections.connected_node_ids():
                 await _push_worker_state_event(runtime, conn_node_id, avail_event)
-        agg = None
-        if task_row["aggregated_summary_json"]:
-            agg = TaskResultSummary.model_validate_json(task_row["aggregated_summary_json"])
+        agg = _parse_aggregated_summary(str(task_row["handler_id"]), task_row["aggregated_summary_json"])
         detail = TaskDetailResponse(
             task=_task_summary_from_row(task_row),
             units=[_work_unit_summary_from_row(u) for u in units],
@@ -2332,9 +2342,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         if row is None:
             raise api_error(404, "task_not_found", "Task not found")
         units = database.get_task_units(task_id)
-        agg = None
-        if row["aggregated_summary_json"]:
-            agg = TaskResultSummary.model_validate_json(row["aggregated_summary_json"])
+        agg = _parse_aggregated_summary(str(row["handler_id"]), row["aggregated_summary_json"])
         return TaskDetailResponse(
             task=_task_summary_from_row(row),
             units=[_work_unit_summary_from_row(u) for u in units],
@@ -2372,9 +2380,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 )
                 await _push_worker_state_event(runtime, target_node, cancel_event)
         units = await asyncio.to_thread(database.get_task_units, task_id)
-        agg = None
-        if row["aggregated_summary_json"]:
-            agg = TaskResultSummary.model_validate_json(row["aggregated_summary_json"])
+        agg = _parse_aggregated_summary(str(row["handler_id"]), row["aggregated_summary_json"])
         return TaskDetailResponse(
             task=_task_summary_from_row(row),
             units=[_work_unit_summary_from_row(u) for u in units],

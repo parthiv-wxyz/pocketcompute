@@ -8,6 +8,12 @@ import org.json.JSONObject
 const val WORKLOAD_PROTOCOL_VERSION = "1.0.0"
 const val MANDELBROT_HANDLER_ID = "pocketcompute.mandelbrot.fixed_point"
 const val MANDELBROT_HANDLER_VERSION = "1.0.0"
+const val TEXT_WORDCOUNT_HANDLER_ID = "pocketcompute.text.wordcount"
+const val TEXT_WORDCOUNT_HANDLER_VERSION = "1.0.0"
+const val MAX_TEXT_DATASET_BYTES = 40 * 1024
+const val MAX_TEXT_CHUNKS_PER_TASK = 64
+const val MAX_TEXT_CHUNK_UNIQUE_TOKENS = 2000
+const val MAX_TEXT_TOKEN_LENGTH = 64
 const val Q28_SCALE = 1L shl 28 // 268,435,456
 const val MAX_Q28_COORD = 2L * Q28_SCALE
 const val MAX_Q28_SAFE_AXIS = 4L * Q28_SCALE
@@ -286,6 +292,200 @@ class MandelbrotFixedPointHandler : AndroidWorkloadHandler {
     }
 }
 
+class TextWordCountHandler : AndroidWorkloadHandler {
+    override val ref: HandlerRef = HandlerRef(TEXT_WORDCOUNT_HANDLER_ID, TEXT_WORDCOUNT_HANDLER_VERSION)
+
+    override fun execute(
+        payload: JSONObject,
+        isCancelled: () -> Boolean,
+        onProgress: (Int) -> Unit,
+    ): HandlerExecutionResult {
+        val chunkIndex = requireStrictIntField(payload, "chunk_index")
+        val lineStart = requireStrictIntField(payload, "line_start")
+        val lineEnd = requireStrictIntField(payload, "line_end")
+        val byteOffset = requireStrictIntField(payload, "byte_offset")
+        val byteLength = requireStrictIntField(payload, "byte_length")
+        val rawText = payload.opt("text") as? String
+            ?: throw HandlerValidationException("Field 'text' must be a string")
+        val chunkSha = payload.opt("chunk_sha256") as? String
+            ?: throw HandlerValidationException("Field 'chunk_sha256' must be a string")
+
+        if (chunkIndex !in 0 until MAX_TEXT_CHUNKS_PER_TASK) {
+            throw HandlerValidationException("chunk_index out of bounds")
+        }
+        if (lineStart < 0 || lineEnd <= lineStart) {
+            throw HandlerValidationException("Invalid line range")
+        }
+        if (byteOffset < 0 || byteLength !in 1..MAX_TEXT_DATASET_BYTES) {
+            throw HandlerValidationException("Invalid byte range")
+        }
+        val textBytes = rawText.toByteArray(Charsets.UTF_8)
+        if (textBytes.size != byteLength) {
+            throw HandlerValidationException("byte_length does not match UTF-8 chunk bytes")
+        }
+        if (sha256Prefixed(textBytes) != chunkSha) {
+            throw HandlerValidationException("chunk_sha256 mismatch")
+        }
+        if (isCancelled()) {
+            throw CancellationException("Text wordcount chunk cancelled")
+        }
+
+        val lineCount = countTextLinesDeterministic(rawText)
+        val counts = java.util.TreeMap<String, Int>()
+        var tokenCount = 0
+        var tokenSumLengths = 0
+
+        val lines = splitLinesKeepEnds(rawText)
+        val totalLines = maxOf(1, lines.size)
+        var lastReported = -1
+        for ((idx, line) in lines.withIndex()) {
+            if (isCancelled()) {
+                throw CancellationException("Text wordcount chunk cancelled")
+            }
+            for (token in tokenizeAsciiLower(line)) {
+                val prev = counts[token] ?: 0
+                if (prev == 0 && counts.size >= MAX_TEXT_CHUNK_UNIQUE_TOKENS) {
+                    throw HandlerValidationException("Chunk exceeds MAX_TEXT_CHUNK_UNIQUE_TOKENS")
+                }
+                counts[token] = prev + 1
+                tokenCount += 1
+                tokenSumLengths += token.length
+            }
+            val pct = ((idx + 1) * 100) / totalLines
+            if (pct != lastReported) {
+                lastReported = pct
+                onProgress(pct)
+            }
+        }
+
+        val countsCanonical = StringBuilder("{")
+        val countsJson = JSONObject()
+        var first = true
+        for ((k, v) in counts) {
+            if (!first) countsCanonical.append(',')
+            first = false
+            countsCanonical.append('"').append(k).append("\":").append(v)
+            countsJson.put(k, v)
+        }
+        countsCanonical.append('}')
+
+        val canonicalBody = StringBuilder("{")
+            .append("\"byte_count\":").append(textBytes.size)
+            .append(",\"chunk_index\":").append(chunkIndex)
+            .append(",\"counts\":").append(countsCanonical)
+            .append(",\"line_count\":").append(lineCount)
+            .append(",\"token_count\":").append(tokenCount)
+            .append(",\"token_sum_lengths\":").append(tokenSumLengths)
+            .append(",\"unique_token_count\":").append(counts.size)
+            .append('}')
+            .toString()
+        val digest = sha256Prefixed(canonicalBody.toByteArray(Charsets.UTF_8))
+
+        val outJson = JSONObject()
+            .put("chunk_index", chunkIndex)
+            .put("byte_count", textBytes.size)
+            .put("line_count", lineCount)
+            .put("token_count", tokenCount)
+            .put("unique_token_count", counts.size)
+            .put("token_sum_lengths", tokenSumLengths)
+            .put("counts", countsJson)
+            .put("output_sha256", digest)
+        return HandlerExecutionResult(outJson, digest)
+    }
+
+    companion object {
+        private fun requireStrictIntField(json: JSONObject, key: String): Int {
+            val v = json.opt(key)
+            val l = when (v) {
+                is Byte -> v.toLong()
+                is Short -> v.toLong()
+                is Int -> v.toLong()
+                is Long -> v
+                is java.math.BigInteger -> {
+                    if (v < java.math.BigInteger.valueOf(Int.MIN_VALUE.toLong()) ||
+                        v > java.math.BigInteger.valueOf(Int.MAX_VALUE.toLong())
+                    ) {
+                        throw HandlerValidationException("Field '$key' overflows Int")
+                    }
+                    v.toLong()
+                }
+                else -> throw HandlerValidationException("Field '$key' must be an integer")
+            }
+            if (l < Int.MIN_VALUE || l > Int.MAX_VALUE) {
+                throw HandlerValidationException("Field '$key' overflows Int")
+            }
+            return l.toInt()
+        }
+
+        internal fun countTextLinesDeterministic(text: String): Int {
+            if (text.isEmpty()) return 0
+            var nl = 0
+            for (ch in text) {
+                if (ch == '\n') nl += 1
+            }
+            return if (text.endsWith('\n')) nl else nl + 1
+        }
+
+        internal fun splitLinesKeepEnds(text: String): List<String> {
+            val out = mutableListOf<String>()
+            var start = 0
+            var i = 0
+            while (i < text.length) {
+                val ch = text[i]
+                if (ch == '\r') {
+                    if (i + 1 < text.length && text[i + 1] == '\n') {
+                        out.add(text.substring(start, i + 2))
+                        i += 2
+                        start = i
+                    } else {
+                        out.add(text.substring(start, i + 1))
+                        i += 1
+                        start = i
+                    }
+                } else if (ch == '\n') {
+                    out.add(text.substring(start, i + 1))
+                    i += 1
+                    start = i
+                } else {
+                    i += 1
+                }
+            }
+            if (start < text.length) {
+                out.add(text.substring(start))
+            }
+            return out
+        }
+
+        internal fun tokenizeAsciiLower(text: String): List<String> {
+            val tokens = mutableListOf<String>()
+            val buf = StringBuilder()
+            for (ch in text) {
+                val code = ch.code
+                if (code in 65..90) {
+                    buf.append((code + 32).toChar())
+                    if (buf.length == MAX_TEXT_TOKEN_LENGTH) {
+                        tokens.add(buf.toString())
+                        buf.setLength(0)
+                    }
+                } else if (code in 97..122 || code in 48..57) {
+                    buf.append(ch)
+                    if (buf.length == MAX_TEXT_TOKEN_LENGTH) {
+                        tokens.add(buf.toString())
+                        buf.setLength(0)
+                    }
+                } else if (buf.isNotEmpty()) {
+                    tokens.add(buf.toString())
+                    buf.setLength(0)
+                }
+            }
+            if (buf.isNotEmpty()) {
+                tokens.add(buf.toString())
+            }
+            return tokens
+        }
+    }
+}
+
 class AndroidHandlerRegistry {
     private val handlers = linkedMapOf<Pair<String, String>, AndroidWorkloadHandler>()
 
@@ -308,6 +508,7 @@ class AndroidHandlerRegistry {
     companion object {
         fun defaultRegistry(): AndroidHandlerRegistry = AndroidHandlerRegistry().apply {
             register(MandelbrotFixedPointHandler())
+            register(TextWordCountHandler())
         }
     }
 }

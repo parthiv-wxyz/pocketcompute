@@ -835,7 +835,7 @@ def test_windows_worker_invalidates_challenge_cache_on_failure_and_identity_chan
             worker.send_heartbeat("available")
         assert worker._last_verified_at is None
 
-        # Restart worker listener with a rotated coordinator identity key and confirm worker rejects it immediately.
+        # Rotate coordinator identity key on a restarted worker listener and confirm worker rejects it immediately.
         w_srv.should_exit = True
         wt.join(timeout=5)
         rotated_cfg = CoordinatorConfig(
@@ -867,3 +867,38 @@ def test_windows_worker_invalidates_challenge_cache_on_failure_and_identity_chan
         a_srv.should_exit = True
         wt.join(timeout=5)
         at.join(timeout=5)
+
+
+def test_text_wordcount_golden_fixture_and_tamper_rejection() -> None:
+    from services.execution import TextWordCountHandler
+
+    fixture_path = Path(__file__).resolve().parents[1] / "shared" / "protocol" / "fixtures" / "text_wordcount_golden_v1.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    handler = TextWordCountHandler()
+    for case in fixture["cases"]:
+        params = case["parameters"]
+        units = handler.partition(params)
+        assert len(units) == len(case["chunks"])
+        verified = []
+        for unit, expected in zip(units, case["chunks"]):
+            assert unit.input_sha256 == expected["input_sha256"]
+            out, digest = handler.execute_unit(unit.payload)
+            assert digest == expected["output"]["output_sha256"]
+            assert out == expected["output"]
+            verified.append((unit.unit_index, out, "py-ref"))
+            # Tampered output hash must be rejected.
+            with pytest.raises(HandlerValidationError):
+                handler.validate_result(unit.payload, out, "sha256:" + "0" * 64)
+            # Tampered count must be rejected.
+            bad_out = dict(out, token_count=out["token_count"] + 1)
+            with pytest.raises(HandlerValidationError):
+                handler.validate_result(unit.payload, bad_out, bad_out["output_sha256"])
+        summary, raw_bytes = handler.aggregate("golden", params, verified)
+        assert summary.result_sha256 == case["expected_result_sha256"]
+        assert summary.reconstructed_sha256 == params["dataset_sha256"]
+        assert sha256_prefixed(raw_bytes) == params["dataset_sha256"]
+        assert summary.byte_count == case["expected_byte_count"]
+        assert summary.line_count == case["expected_line_count"]
+        assert summary.token_count == case["expected_token_count"]
+        assert summary.unique_token_count == case["expected_unique_token_count"]
+        assert summary.token_sum_lengths == case["expected_token_sum_lengths"]
