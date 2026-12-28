@@ -535,8 +535,28 @@ Stage 5 or modifying production architecture (details in
     `17060` were not executed because its ephemeral in-memory admin token was
     unavailable (PID `17060` intentionally preserved; exact command documented).
 - **Temporary local dashboard (`tools/dashboard/`):**
-  - Zero-new-dependency Python stdlib loopback server (`127.0.0.1:8090`), dark
-    engineering UI, strict CSP/Host/Origin/headers, server-side-only admin
-    token handling, explicit `DEMO DATA — SIMULATED` mode (offline), and strict
-    `LIVE DATA` mode (no demo fallback).
+  - Replaced the initial mock/DEMO dashboard (`demo_data.py` deleted) with a
+    **real dataset ingestion, partitioning, execution, monitoring, and
+    result-verification console** (loopback-only `127.0.0.1:8090`, zero extra
+    dependencies, zero fictional data, server-side-only admin token).
+  - Added registered, versioned, allow-listed deterministic CPU dataset handler
+    **`pocketcompute.text.wordcount@1.0.0`** in shared protocol, Python, and
+    Android Kotlin (`TextWordCountHandler`) with shared golden fixture
+    `shared/protocol/fixtures/text_wordcount_golden_v1.json` (bit-for-bit
+    parity verified across Python and Kotlin JVM tests).
+  - Bundled verbatim real public datasets (`tools/dashboard/datasets/SOURCES.md`):
+    `sherlock_scandal_excerpt.txt` (`19,972` B, Project Gutenberg #1661, Public
+    Domain) and `iris.csv` (`4,551` B, UCI ML Repository, CC BY 4.0), plus
+    validated user upload (`.txt/.csv/.log/.md`, <= 40 KiB UTF-8).
+  - Final verification: Python **291 passed, 1 warning in 152.00s**;
+    Android **103/103 passed** (`WorkloadExecutionTest` 9/9) + debug build
+    `BUILD SUCCESSFUL`; `compileall`, `pip check`, `git diff --check` exit `0`.
+  - Real Windows subprocess E2E (`sherlock_scandal_excerpt.txt`, 5 chunks):
+    `task-31f1e67fcf0047c1b733` -> `COMPLETED`, `verified=True`, `8,207.4 ms`,
+    `468` lines, `3,521` tokens, `1,136` unique, reconstructed SHA-256 exact
+    match (`sha256:31d67d8d...`), result SHA-256
+    `sha256:7d69e6f693678f893c1321124cd9c011a5bc54e2bf4030bcda20c0e105ad4e56`.
+  - Physical Android `text.wordcount` execution requires installing the rebuilt
+    debug APK (`adb install -r`) and restarting coordinator PID `17060` so it
+    loads the new handler registry.
 - **Remote CI:** Not pushed (per instruction — awaiting owner authorization).

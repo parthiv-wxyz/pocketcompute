@@ -53,24 +53,60 @@ To run all three modes back-to-back against a coordinator started with a known t
   --reps 3 --warmup 1
 ```
 
-## 3. Temporary Local Monitoring Dashboard (`tools/dashboard/`)
+## 3. Temporary Real Dataset Execution Console (`tools/dashboard/`)
 
-- **Technology choice:** Pure Python 3.15.2 stdlib (`http.server.ThreadingHTTPServer`) + self-contained dark engineering console HTML/CSS/vanilla JS. Zero new production or dev dependencies.
-- **Security:** Loopback-only (`127.0.0.1`), `Host`/`Origin` allow-list checks, per-request CSP nonce, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, strict `textContent` rendering (no `innerHTML` with API data). Admin token is read **server-side only** (`--admin-token-file` or `POCKETCOMPUTE_ADMIN_TOKEN`) and never sent to browser HTML, JS, `localStorage`, cookies, or JSON responses.
-- **DEMO mode:** Works completely offline without the coordinator or workers; displays deterministic fictional data clearly badged `DEMO DATA — SIMULATED`, including completed, running, failed, cancelled runs, and a worker-disconnect event.
-- **LIVE mode:** Reads actual coordinator admin endpoints (when server-side token is configured and reachable) and benchmark JSON (`data/benchmarks/stage41_latest.json` or `--benchmark-file`). Never silently substitutes demo data when unavailable and never declares a winner without complete hash-valid runs for all three modes.
+> **Updated:** The initial mock/DEMO dashboard (`tools/dashboard/demo_data.py`)
+> has been **deleted** and replaced with a real dataset ingestion,
+> partitioning, execution, monitoring, and result-verification console. No
+> fictional devices, tasks, events, benchmarks, or simulated DEMO mode remain.
+
+- **New registered dataset handler (`pocketcompute.text.wordcount@1.0.0`):**
+  - Added to `shared/protocol/workloads.py` (with `str_strip_whitespace=False`
+    on text input models to preserve trailing newlines),
+    `services/execution/handlers.py`, `services/coordinator/app.py`
+    (`_parse_aggregated_summary`), and Android `WorkloadHandlers.kt`
+    (`TextWordCountHandler`).
+  - Shared golden fixture: `shared/protocol/fixtures/text_wordcount_golden_v1.json`
+    (verified bit-for-bit across Python and Kotlin JVM tests).
+  - Line-boundary UTF-8 chunking (zero gap, zero overlap, exact reconstructed
+    SHA-256) with deterministic ASCII `[a-z0-9]+` token frequency counting.
+  - Existing `pocketcompute.mandelbrot.fixed_point@1.0.0` remains intact.
+- **Real bundled sample datasets (`tools/dashboard/datasets/SOURCES.md`):**
+  - `sherlock_scandal_excerpt.txt` (`19,972` B, `468` lines, Project Gutenberg
+    #1661, US Public Domain, `sha256:31d67d8d279909e4bb78e91baeff2c070f8aa17f4ca11717f2cef362ede4d680`).
+  - `iris.csv` (`4,551` B, `151` lines, UCI ML Repository, CC BY 4.0,
+    `sha256:6f608b71a7317216319b4d27b4d9bc84e6abd734eda7872b71a458569e2656c0`).
+  - Plus validated local uploads (`.txt`, `.csv`, `.log`, `.md`, `<= 40 KiB`
+    UTF-8, isolated temp directory with automatic cleanup).
+- **Security:** Loopback-only (`127.0.0.1:8090`), `Host`/`Origin` allow-list,
+  per-request CSP nonce, `X-Frame-Options: DENY`, `nosniff`, `no-store`,
+  `Referrer-Policy: no-referrer`, strict `textContent` rendering, and
+  server-side-only admin token (`--admin-token-file` or
+  `POCKETCOMPUTE_ADMIN_TOKEN`). Refuses task submission if the required real
+  worker is unavailable (never simulates missing workers).
+- **Real Windows subprocess E2E (`sherlock_scandal_excerpt.txt`, 5 chunks):**
+  - `task-31f1e67fcf0047c1b733` -> `COMPLETED`, `verified=True`, `8,207.4 ms`.
+  - `468` lines, `3,521` tokens, `1,136` unique (`the=155, of=111, and=102, a=97, i=95`).
+  - Reconstructed SHA-256 matched dataset (`sha256:31d67d8d...`).
+  - Result SHA-256: `sha256:7d69e6f693678f893c1321124cd9c011a5bc54e2bf4030bcda20c0e105ad4e56`.
+- **Test summary (updated):**
+  - Python 3.15.2 `pytest -q`: **291 passed, 1 warning in 152.00s**;
+    `compileall`, `pip check`, `git diff --check` all exit `0`.
+  - Android `:app:testDebugUnitTest :app:assembleDebug`: **BUILD SUCCESSFUL**,
+    **103/103 passed, 0 failed, 0 errors, 0 skipped** (`WorkloadExecutionTest` 9/9).
+- **Live physical Android step remaining:** Existing coordinator PID `17060`
+  was left untouched and predates `pocketcompute.text.wordcount@1.0.0`. Restart
+  it with `.\scripts\start_coordinator.ps1` and install the rebuilt APK via
+  `adb install -r apps\android-worker\build\outputs\apk\debug\app-debug.apk`
+  before running live Android-only or distributed `text.wordcount` jobs.
 
 ### Start / Stop Instructions
 
 ```powershell
-# Start in standalone DEMO mode (no coordinator required):
-.\.venv\Scripts\python.exe -m tools.dashboard.server
-
-# Start in LIVE mode pointing at the Windows-only benchmark report:
-.\.venv\Scripts\python.exe -m tools.dashboard.server --mode LIVE --benchmark-file data/benchmarks/stage41_windows_isolated.json
-
-# Start in LIVE mode with live coordinator access (token stays server-side only):
-.\.venv\Scripts\python.exe -m tools.dashboard.server --mode LIVE --admin-port 8001 --admin-token-file <path>
+.\.venv\Scripts\python.exe -m tools.dashboard.server `
+  --worker-port 8000 `
+  --admin-port 8001 `
+  --admin-token-file <path-to-token-file>
 ```
 
 Open `http://127.0.0.1:8090/`. Stop with `Ctrl+C`.

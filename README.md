@@ -128,22 +128,26 @@ Run backend tests with:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-### Stage 4.1 Temporary Verification Dashboard & Benchmarks
+### Stage 4.1 Real Dataset Execution Console (Temporary Dashboard)
 
-Launch the temporary loopback-only development dashboard (zero extra
-dependencies; no admin token exposed to browser JavaScript):
+Launch the temporary loopback-only development console (zero mock/DEMO data,
+zero extra dependencies, no admin token exposed to browser JavaScript):
 
 ```powershell
-# Standalone DEMO mode (no coordinator required):
-.\.venv\Scripts\python.exe -m tools.dashboard.server
-
-# LIVE mode reading coordinator (server-side token only) + benchmark report:
-.\.venv\Scripts\python.exe -m tools.dashboard.server --mode LIVE --admin-port 8001 --admin-token-file <path>
+.\.venv\Scripts\python.exe -m tools.dashboard.server `
+  --worker-port 8000 `
+  --admin-port 8001 `
+  --admin-token-file <path-to-token-file>
 ```
 
-Open `http://127.0.0.1:8090/` and stop with `Ctrl+C`. See
-[docs/STAGE_4_1_VERIFICATION.md](docs/STAGE_4_1_VERIFICATION.md) for reliability
-audit findings, benchmark commands, and measured results.
+Open `http://127.0.0.1:8090/` and stop with `Ctrl+C`. Supports loading real
+UTF-8 `.txt`/`.csv`/`.log`/`.md` datasets (<= 40 KiB, including bundled
+Project Gutenberg #1661 and UCI Iris samples), deterministic line-boundary
+partitioning, registered `pocketcompute.text.wordcount@1.0.0` execution on
+Windows-only, Android-only, or Windows + Android, result hash verification,
+and JSON download. See
+[docs/STAGE_4_1_VERIFICATION.md](docs/STAGE_4_1_VERIFICATION.md) and
+[tools/dashboard/datasets/SOURCES.md](tools/dashboard/datasets/SOURCES.md).
 
 ## Development Environment (Verified 2026-12-16)
 
