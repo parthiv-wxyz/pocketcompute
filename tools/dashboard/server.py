@@ -22,6 +22,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -46,6 +47,11 @@ from tools.dashboard.datasets import DatasetManager, DatasetValidationError
 from tools.dashboard.ui import dashboard_csp, render_dashboard_html
 
 _MAX_UPLOAD_REQUEST_BYTES = 128 * 1024
+_MAX_CONCURRENT_REQUESTS = 16
+_TERMINAL_TASK_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "EXPIRED"})
+_STATE_CACHE_TTL_SECONDS = 4.0
+_ACTIVE_TASK_CACHE_TTL_SECONDS = 2.0
+_SUBMIT_DEDUPE_WINDOW_SECONDS = 5.0
 _FORBIDDEN_RESPONSE_KEYS = frozenset(
     {
         "token",
@@ -113,7 +119,7 @@ def _http_call(
     body: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, dict[str, Any], dict[str, str]]:
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         raw = json.dumps(body).encode("utf-8") if body is not None else None
@@ -126,10 +132,24 @@ def _http_call(
         conn.request(method, path, body=raw, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read(512 * 1024)
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         parsed = json.loads(data.decode("utf-8")) if data else {}
-        return resp.status, (parsed if isinstance(parsed, dict) else {"items": parsed})
+        return resp.status, (parsed if isinstance(parsed, dict) else {"items": parsed}), resp_headers
     finally:
         conn.close()
+
+
+def _parse_retry_after(resp_headers: dict[str, str] | None, default_seconds: int = 5) -> int:
+    if not resp_headers:
+        return default_seconds
+    raw = resp_headers.get("retry-after")
+    if not raw:
+        return default_seconds
+    try:
+        val = int(math.ceil(float(raw.strip())))
+        return max(1, min(val, 60))
+    except ValueError:
+        return default_seconds
 
 
 class LocalWindowsWorkerController:
@@ -178,7 +198,7 @@ class LocalWindowsWorkerController:
             a_port = self._config.coordinator_admin_port
             admin_hdr = {"X-Coordinator-Token": self._config.admin_token}
 
-            s_hs, hs = _http_call(host, w_port, "GET", "/api/v1/handshake")
+            s_hs, hs, _ = _http_call(host, w_port, "GET", "/api/v1/handshake")
             if s_hs != 200:
                 raise RuntimeError(f"Worker listener handshake failed: HTTP {s_hs}")
             fp = str(hs["coordinator_fingerprint_sha256"])
@@ -186,7 +206,7 @@ class LocalWindowsWorkerController:
             node_id = self._config.windows_node_id
             _http_call(host, a_port, "DELETE", f"/api/v1/nodes/{node_id}", headers=admin_hdr)
 
-            s_pr, pr = _http_call(
+            s_pr, pr, _ = _http_call(
                 host,
                 w_port,
                 "POST",
@@ -203,7 +223,7 @@ class LocalWindowsWorkerController:
             )
             if s_pr != 201:
                 raise RuntimeError(f"Windows worker pair request failed: HTTP {s_pr}")
-            s_cf, _ = _http_call(
+            s_cf, _, _ = _http_call(
                 host,
                 a_port,
                 "POST",
@@ -218,7 +238,7 @@ class LocalWindowsWorkerController:
             )
             if s_cf != 200:
                 raise RuntimeError(f"Windows worker pair confirm failed: HTTP {s_cf}")
-            s_cl, cl = _http_call(
+            s_cl, cl, _ = _http_call(
                 host,
                 w_port,
                 "POST",
@@ -334,6 +354,12 @@ class DashboardAppState:
         self._submitted_tasks: dict[str, dict[str, Any]] = {}
         self._recorded_runs: list[dict[str, Any]] = []
         self._text_handler = TextWordCountHandler()
+        # Coalescing caches & coordinator 429 backoff (prevents admin rate-limit exhaustion).
+        self._state_cache: tuple[float, dict[str, Any]] | None = None
+        self._state_fetch_lock = threading.Lock()
+        self._task_cache: dict[str, tuple[float, bool, dict[str, Any]]] = {}
+        self._admin_backoff_until: float = 0.0
+        self._recent_submissions: dict[str, tuple[float, int, dict[str, Any]]] = {}
         if config.benchmark_file is not None and config.benchmark_file.is_file():
             try:
                 loaded = json.loads(config.benchmark_file.read_text(encoding="utf-8"))
@@ -353,12 +379,45 @@ class DashboardAppState:
             raise RuntimeError("No server-side admin token configured")
         return {"X-Coordinator-Token": self.config.admin_token}
 
-    def fetch_coordinator_state(self) -> dict[str, Any]:
+    def _note_admin_429(self, resp_headers: dict[str, str] | None) -> int:
+        retry_after = _parse_retry_after(resp_headers, default_seconds=5)
+        with self._lock:
+            self._admin_backoff_until = max(self._admin_backoff_until, time.monotonic() + retry_after)
+        return retry_after
+
+    def _remaining_admin_backoff(self) -> int:
+        with self._lock:
+            rem = self._admin_backoff_until - time.monotonic()
+        return max(0, int(math.ceil(rem))) if rem > 0 else 0
+
+    def _invalidate_state_cache(self) -> None:
+        with self._lock:
+            self._state_cache = None
+
+    def fetch_coordinator_state(self, *, force: bool = False) -> dict[str, Any]:
+        # Coalesce concurrent/rapid polls so the dashboard stays well under the
+        # coordinator's 60 req/60s admin rate limit even with multiple open tabs.
+        if not force:
+            with self._lock:
+                if self._state_cache is not None and (time.monotonic() - self._state_cache[0]) < _STATE_CACHE_TTL_SECONDS:
+                    return self._state_cache[1]
+        with self._state_fetch_lock:
+            if not force:
+                with self._lock:
+                    if self._state_cache is not None and (time.monotonic() - self._state_cache[0]) < _STATE_CACHE_TTL_SECONDS:
+                        return self._state_cache[1]
+            result = self._fetch_coordinator_state_uncached()
+            with self._lock:
+                self._state_cache = (time.monotonic(), result)
+            return result
+
+    def _fetch_coordinator_state_uncached(self) -> dict[str, Any]:
         worker_listener_ok = False
         admin_listener_ok = False
         coordinator_id: str | None = None
         instance_id: str | None = None
         unavailable_reason: str | None = None
+        admin_retry_after: int = 0
         nodes: list[dict[str, Any]] = []
         tasks: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
@@ -366,7 +425,7 @@ class DashboardAppState:
 
         # Probe worker listener health/handshake (unauthenticated public loopback endpoints).
         try:
-            s_w, hs = _http_call(self.config.coordinator_host, self.config.coordinator_worker_port, "GET", "/api/v1/handshake", timeout=2.0)
+            s_w, hs, _ = _http_call(self.config.coordinator_host, self.config.coordinator_worker_port, "GET", "/api/v1/handshake", timeout=2.0)
             if s_w == 200:
                 worker_listener_ok = True
                 coordinator_id = hs.get("coordinator_id")
@@ -374,7 +433,7 @@ class DashboardAppState:
             worker_listener_ok = False
 
         try:
-            s_h, h_resp = _http_call(self.config.coordinator_host, self.config.coordinator_worker_port, "GET", "/api/v1/handlers", timeout=2.0)
+            s_h, h_resp, _ = _http_call(self.config.coordinator_host, self.config.coordinator_worker_port, "GET", "/api/v1/handlers", timeout=2.0)
             if s_h == 200 and isinstance(h_resp.get("items"), list):
                 handlers = h_resp["items"]
         except Exception:
@@ -382,9 +441,12 @@ class DashboardAppState:
 
         if not self.config.admin_token:
             unavailable_reason = "No server-side admin token configured (pass --admin-token-file or POCKETCOMPUTE_ADMIN_TOKEN)."
+        elif (rem := self._remaining_admin_backoff()) > 0:
+            admin_retry_after = rem
+            unavailable_reason = f"Coordinator admin rate limit active; retrying in {rem}s"
         else:
             try:
-                s_snap, snap = _http_call(
+                s_snap, snap, hdr_snap = _http_call(
                     self.config.coordinator_host,
                     self.config.coordinator_admin_port,
                     "GET",
@@ -397,14 +459,17 @@ class DashboardAppState:
                     coordinator_id = snap.get("coordinator_id") or coordinator_id
                     instance_id = snap.get("instance_id")
                     nodes = snap.get("nodes", [])
+                elif s_snap == 429:
+                    admin_retry_after = self._note_admin_429(hdr_snap)
+                    unavailable_reason = f"Admin listener returned HTTP 429; retry after {admin_retry_after}s"
                 else:
                     unavailable_reason = f"Admin listener returned HTTP {s_snap}"
             except Exception as exc:
                 unavailable_reason = f"Admin listener unreachable: {type(exc).__name__}"
 
-            if admin_listener_ok:
+            if admin_listener_ok and self._remaining_admin_backoff() == 0:
                 try:
-                    s_t, t_resp = _http_call(
+                    s_t, t_resp, hdr_t = _http_call(
                         self.config.coordinator_host,
                         self.config.coordinator_admin_port,
                         "GET",
@@ -414,10 +479,13 @@ class DashboardAppState:
                     )
                     if s_t == 200:
                         tasks = t_resp.get("tasks", [])
+                    elif s_t == 429:
+                        admin_retry_after = self._note_admin_429(hdr_t)
                 except Exception:
                     pass
+            if admin_listener_ok and self._remaining_admin_backoff() == 0:
                 try:
-                    s_e, e_resp = _http_call(
+                    s_e, e_resp, hdr_e = _http_call(
                         self.config.coordinator_host,
                         self.config.coordinator_admin_port,
                         "GET",
@@ -427,6 +495,8 @@ class DashboardAppState:
                     )
                     if s_e == 200:
                         events = e_resp.get("events", [])
+                    elif s_e == 429:
+                        admin_retry_after = self._note_admin_429(hdr_e)
                 except Exception:
                     pass
 
@@ -459,6 +529,7 @@ class DashboardAppState:
                 "instance_id": instance_id,
                 "task_count": len(tasks) if admin_listener_ok else None,
                 "unavailable_reason": unavailable_reason,
+                "retry_after_seconds": admin_retry_after if admin_retry_after > 0 else None,
             },
             "handlers": handlers,
             "windows_worker": {
@@ -500,9 +571,27 @@ class DashboardAppState:
         if not plan["integrity_ok"]:
             return 400, {"error": "Partition integrity check failed"}
 
-        # Check real handler registration on coordinator.
+        # Prevent duplicate submissions when client retries with same idempotency_key.
+        raw_idem = body.get("idempotency_key")
+        if isinstance(raw_idem, str) and raw_idem.strip():
+            idem_key = raw_idem.strip()[:128]
+            with self._lock:
+                prev = self._recent_submissions.get(idem_key)
+                if prev is not None and (time.monotonic() - prev[0]) < _SUBMIT_DEDUPE_WINDOW_SECONDS:
+                    return prev[1], prev[2]
+        else:
+            idem_key = f"dash-{mode}-{secrets.token_hex(6)}"
+
+        # Check coordinator backoff before sending extra admin requests.
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {"error": f"Coordinator rate limit active; retry after {rem}s", "retry_after_seconds": rem}
+
+        # Reuse cached coordinator state to avoid multiplying admin requests on submit.
         state = self.fetch_coordinator_state()
         if not state["coordinator"]["admin_listener_ok"]:
+            retry_s = state["coordinator"].get("retry_after_seconds")
+            if retry_s:
+                return 429, {"error": state["coordinator"]["unavailable_reason"], "retry_after_seconds": retry_s}
             return 503, {"error": state["coordinator"]["unavailable_reason"] or "Coordinator admin listener unavailable"}
         supported_keys = {f"{h.get('handler_id')}@{h.get('handler_version')}" for h in state["handlers"]}
         if f"{handler_id}@{handler_version}" not in supported_keys:
@@ -537,7 +626,7 @@ class DashboardAppState:
         else:
             roles = ["any"] * unit_count
 
-        idempotency_key = body.get("idempotency_key") or f"dash-{mode}-{secrets.token_hex(6)}"
+        idempotency_key = idem_key
         params = {
             "dataset_name": ds.dataset_name,
             "dataset_sha256": ds.sha256,
@@ -553,7 +642,7 @@ class DashboardAppState:
         ref_summary, _ = self._text_handler.aggregate("ref-check", params, ref_results)
 
         t_submit_0 = time.monotonic()
-        status_code, resp = _http_call(
+        status_code, resp, resp_hdrs = _http_call(
             self.config.coordinator_host,
             self.config.coordinator_admin_port,
             "POST",
@@ -563,16 +652,27 @@ class DashboardAppState:
                 "handler_id": handler_id,
                 "handler_version": handler_version,
                 "parameters": params,
-                "idempotency_key": str(idempotency_key)[:128],
+                "idempotency_key": idempotency_key,
                 "constraints": {"timeout_seconds": 180, "lease_seconds": 60, "max_attempts": 3},
                 "unit_target_roles": roles,
             },
             timeout=10.0,
         )
+        if status_code == 429:
+            retry_s = self._note_admin_429(resp_hdrs)
+            return 429, {"error": f"Coordinator rate limit exceeded; retry after {retry_s}s", "retry_after_seconds": retry_s, "detail": resp}
         if status_code not in (200, 201):
             return status_code, {"error": f"Coordinator rejected task (HTTP {status_code})", "detail": resp}
 
         task_id = str(resp["task"]["task_id"])
+        result_payload = {
+            "task": resp["task"],
+            "units": resp["units"],
+            "mode": mode,
+            "dataset_name": ds.dataset_name,
+            "dataset_sha256": ds.sha256,
+            "reference_sha256": ref_summary.result_sha256,
+        }
         with self._lock:
             self._submitted_tasks[task_id] = {
                 "task_id": task_id,
@@ -587,21 +687,30 @@ class DashboardAppState:
                 "submitted_at": _utc_iso(),
                 "recorded": False,
             }
-        return status_code, {
-            "task": resp["task"],
-            "units": resp["units"],
-            "mode": mode,
-            "dataset_name": ds.dataset_name,
-            "dataset_sha256": ds.sha256,
-            "reference_sha256": ref_summary.result_sha256,
-        }
+            self._recent_submissions[idempotency_key] = (time.monotonic(), status_code, result_payload)
+            # Prune expired submission keys to keep memory strictly bounded.
+            cutoff = time.monotonic() - 60.0
+            for k in [k for k, (ts, _, _) in self._recent_submissions.items() if ts < cutoff]:
+                del self._recent_submissions[k]
+            self._state_cache = None
+        return status_code, result_payload
 
     def fetch_task_detail(self, task_id: str) -> tuple[int, dict[str, Any]]:
         if not _TASK_ID_RE.fullmatch(task_id):
             return 400, {"error": "Invalid task_id"}
         if not self.config.admin_token:
             return 503, {"error": "No server-side admin token configured"}
-        s, detail = _http_call(
+        # Serve cached immutable terminal task detail or short-TTL active detail
+        # to prevent redundant admin API calls.
+        with self._lock:
+            cached = self._task_cache.get(task_id)
+            if cached is not None:
+                cached_at, is_terminal, cached_payload = cached
+                if is_terminal or (time.monotonic() - cached_at) < _ACTIVE_TASK_CACHE_TTL_SECONDS:
+                    return 200, cached_payload
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {"error": f"Coordinator rate limit active; retry after {rem}s", "retry_after_seconds": rem}
+        s, detail, resp_hdrs = _http_call(
             self.config.coordinator_host,
             self.config.coordinator_admin_port,
             "GET",
@@ -609,6 +718,9 @@ class DashboardAppState:
             headers=self._admin_headers(),
             timeout=5.0,
         )
+        if s == 429:
+            retry_s = self._note_admin_429(resp_hdrs)
+            return 429, {"error": f"Coordinator rate limit exceeded; retry after {retry_s}s", "retry_after_seconds": retry_s, "detail": detail}
         if s != 200:
             return s, {"error": f"Coordinator returned HTTP {s}", "detail": detail}
 
@@ -672,7 +784,7 @@ class DashboardAppState:
                 meta["recorded"] = True
                 self._recorded_runs.append(run_entry)
 
-        return 200, {
+        result_obj = {
             "task": task,
             "units": units,
             "unit_counts": counts,
@@ -682,13 +794,20 @@ class DashboardAppState:
             "reference_sha256": ref_sha,
             "verified": verified,
         }
+        is_terminal = str(task.get("status", "")) in _TERMINAL_TASK_STATES
+        with self._lock:
+            if len(self._task_cache) >= 128:
+                oldest_key = next(iter(self._task_cache))
+                del self._task_cache[oldest_key]
+            self._task_cache[task_id] = (time.monotonic(), is_terminal, result_obj)
+        return 200, result_obj
 
     def cancel_task(self, task_id: str) -> tuple[int, dict[str, Any]]:
         if not _TASK_ID_RE.fullmatch(task_id):
             return 400, {"error": "Invalid task_id"}
         if not self.config.admin_token:
             return 503, {"error": "No server-side admin token configured"}
-        return _http_call(
+        code, resp, hdrs = _http_call(
             self.config.coordinator_host,
             self.config.coordinator_admin_port,
             "POST",
@@ -696,6 +815,13 @@ class DashboardAppState:
             headers=self._admin_headers(),
             timeout=5.0,
         )
+        if code == 429:
+            retry_s = self._note_admin_429(hdrs)
+            return 429, {"error": f"Coordinator rate limit exceeded; retry after {retry_s}s", "retry_after_seconds": retry_s, "detail": resp}
+        with self._lock:
+            self._task_cache.pop(task_id, None)
+            self._state_cache = None
+        return code, resp
 
     def build_benchmark_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -749,7 +875,20 @@ def create_dashboard_server(
         f"http://[::1]:{config.port}",
     }
 
+    concurrency_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
+
+    class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+        request_queue_size = _MAX_CONCURRENT_REQUESTS
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            # Prevent client disconnect resets from dumping noisy tracebacks or destabilizing the server.
+            return
+
     class _Handler(BaseHTTPRequestHandler):
+        timeout = 10.0
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -773,12 +912,25 @@ def create_dashboard_server(
                 return False
             return True
 
-        def _send_json(self, code: int, payload: dict[str, Any], *, attachment_name: str | None = None) -> None:
-            body = json.dumps(sanitize_output(payload), indent=2 if attachment_name else None, separators=None if attachment_name else (",", ":")).encode("utf-8")
+        def _send_json(
+            self,
+            code: int,
+            payload: dict[str, Any],
+            *,
+            attachment_name: str | None = None,
+            retry_after: int | None = None,
+        ) -> None:
+            body = json.dumps(
+                sanitize_output(payload),
+                indent=2 if attachment_name else None,
+                separators=None if attachment_name else (",", ":"),
+            ).encode("utf-8")
             self.send_response(code)
             extra = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body))}
             if attachment_name:
                 extra["Content-Disposition"] = f'attachment; filename="{attachment_name}"'
+            if retry_after is not None and retry_after > 0:
+                extra["Retry-After"] = str(int(retry_after))
             self._security_headers(extra)
             self.end_headers()
             self.wfile.write(body)
@@ -799,7 +951,7 @@ def create_dashboard_server(
                 raise ValueError("JSON body must be an object")
             return data
 
-        def do_GET(self) -> None:  # noqa: N802
+        def _handle_get_inner(self) -> None:
             if not self._check_boundary():
                 return
             path = urlparse(self.path).path
@@ -840,7 +992,7 @@ def create_dashboard_server(
                 tid = path[len("/api/dashboard/tasks/") : -len("/result/download")]
                 code, detail = state.fetch_task_detail(tid)
                 if code != 200:
-                    self._send_json(code, detail)
+                    self._send_json(code, detail, retry_after=detail.get("retry_after_seconds"))
                     return
                 if not detail.get("aggregated_result"):
                     self._send_json(409, {"error": "Task has no aggregated result yet"})
@@ -851,11 +1003,30 @@ def create_dashboard_server(
             if path.startswith("/api/dashboard/tasks/"):
                 tid = path[len("/api/dashboard/tasks/") :]
                 code, detail = state.fetch_task_detail(tid)
-                self._send_json(code, detail)
+                self._send_json(code, detail, retry_after=detail.get("retry_after_seconds"))
                 return
             self._send_json(404, {"error": "not_found"})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:  # noqa: N802
+            if not concurrency_sem.acquire(blocking=False):
+                try:
+                    self._send_json(503, {"error": "dashboard_busy"}, retry_after=1)
+                except OSError:
+                    pass
+                return
+            try:
+                self._handle_get_inner()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                return
+            except Exception:
+                try:
+                    self._send_json(500, {"error": "internal_dashboard_error"})
+                except OSError:
+                    pass
+            finally:
+                concurrency_sem.release()
+
+        def _handle_post_inner(self) -> None:
             if not self._check_boundary():
                 return
             path = urlparse(self.path).path
@@ -899,26 +1070,48 @@ def create_dashboard_server(
             if path == "/api/dashboard/worker/start":
                 try:
                     st = state.windows_worker.start()
+                    state._invalidate_state_cache()
                 except Exception as exc:
                     self._send_json(503, {"error": str(exc)})
                     return
                 self._send_json(200, st)
                 return
             if path == "/api/dashboard/worker/stop":
-                self._send_json(200, state.windows_worker.stop())
+                st = state.windows_worker.stop()
+                state._invalidate_state_cache()
+                self._send_json(200, st)
                 return
             if path == "/api/dashboard/tasks/submit":
                 code, resp = state.submit_dataset_task(body)
-                self._send_json(code, resp)
+                self._send_json(code, resp, retry_after=resp.get("retry_after_seconds"))
                 return
             if path.startswith("/api/dashboard/tasks/") and path.endswith("/cancel"):
                 tid = path[len("/api/dashboard/tasks/") : -len("/cancel")]
                 code, resp = state.cancel_task(tid)
-                self._send_json(code, resp)
+                self._send_json(code, resp, retry_after=resp.get("retry_after_seconds"))
                 return
             self._send_json(404, {"error": "not_found"})
 
-    return ThreadingHTTPServer((config.host, config.port), _Handler), state
+        def do_POST(self) -> None:  # noqa: N802
+            if not concurrency_sem.acquire(blocking=False):
+                try:
+                    self._send_json(503, {"error": "dashboard_busy"}, retry_after=1)
+                except OSError:
+                    pass
+                return
+            try:
+                self._handle_post_inner()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                return
+            except Exception:
+                try:
+                    self._send_json(500, {"error": "internal_dashboard_error"})
+                except OSError:
+                    pass
+            finally:
+                concurrency_sem.release()
+
+    return _BoundedThreadingHTTPServer((config.host, config.port), _Handler), state
 
 
 def main() -> int:

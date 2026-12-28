@@ -337,3 +337,111 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
         dt.join(timeout=5)
         wt.join(timeout=5)
         at.join(timeout=5)
+
+
+def test_dashboard_state_coalescing_terminal_cache_429_backoff_and_dedupe() -> None:
+    """Verify dashboard never amplifies coordinator 429s and survives handler errors."""
+    from unittest.mock import patch
+    from tools.dashboard.server import DashboardAppState
+
+    calls: list[str] = []
+    mode = {"status": 200}
+
+    def _fake_http(host, port, method, path, **kwargs):
+        calls.append(f"{method} {path}")
+        if port == 18798:
+            if path == "/api/v1/handshake":
+                return 200, {"coordinator_id": "test-coord"}, {}
+            if path == "/api/v1/handlers":
+                return 200, {"items": [{"handler_id": TEXT_WORDCOUNT_HANDLER_ID, "handler_version": TEXT_WORDCOUNT_HANDLER_VERSION}]}, {}
+        if mode["status"] == 429:
+            return 429, {"error": {"code": "rate_limit_exceeded", "message": "slow down"}}, {"retry-after": "7"}
+        if path == "/api/v1/admin/snapshot":
+            return 200, {"coordinator_id": "test-coord", "instance_id": "inst-1", "nodes": [{"node_id": "win-1", "connected": True, "session_active": True, "status": "available"}]}, {}
+        if path.startswith("/api/v1/tasks?"):
+            return 200, {"tasks": [{"task_id": "t-done", "status": "COMPLETED", "total_units": 1, "completed_units": 1, "failed_units": 0}]}, {}
+        if path.startswith("/api/v1/events/recent"):
+            return 200, {"events": []}, {}
+        if path == "/api/v1/tasks/t-done":
+            return 200, {"task": {"task_id": "t-done", "status": "COMPLETED", "total_units": 1, "completed_units": 1, "failed_units": 0}, "units": [{"status": "COMPLETED", "attempt_count": 1}], "aggregated_result": {"result_sha256": "sha256:" + "a" * 64}}, {}
+        if path == "/api/v1/tasks" and method == "POST":
+            return 201, {"task": {"task_id": "t-new", "status": "QUEUED", "total_units": 1, "completed_units": 0, "failed_units": 0}, "units": [{"work_unit_id": "u0", "status": "QUEUED"}]}, {}
+        return 404, {}, {}
+
+    cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18795,
+        coordinator_worker_port=18798,
+        coordinator_admin_port=18799,
+        admin_token="test-admin-token-0123456789",
+    )
+    app_state = DashboardAppState(cfg)
+    with patch("tools.dashboard.server._http_call", side_effect=_fake_http):
+        # 1. Coalescing: 5 rapid state fetches hit admin endpoints ONCE each (not 5x).
+        for _ in range(5):
+            st = app_state.fetch_coordinator_state()
+            assert st["coordinator"]["admin_listener_ok"] is True
+        admin_hits = [c for c in calls if "admin/snapshot" in c]
+        assert len(admin_hits) == 1
+
+        # 2. Terminal task cache: 5 repeated fetches of COMPLETED task hit coordinator ONCE.
+        for _ in range(5):
+            code, d = app_state.fetch_task_detail("t-done")
+            assert code == 200 and d["task"]["status"] == "COMPLETED"
+        assert sum(1 for c in calls if c == "GET /api/v1/tasks/t-done") == 1
+
+        # 3. Duplicate submission prevention with idempotency_key.
+        app_state.datasets.select_sample("iris.csv")
+        c1, r1 = app_state.submit_dataset_task({"mode": "windows", "chunk_max_bytes": 8192, "idempotency_key": "idem-ui-1234"})
+        c2, r2 = app_state.submit_dataset_task({"mode": "windows", "chunk_max_bytes": 8192, "idempotency_key": "idem-ui-1234"})
+        assert c1 == 201 and c2 == 201 and r1["task"]["task_id"] == r2["task"]["task_id"]
+        assert sum(1 for c in calls if c == "POST /api/v1/tasks") == 1
+
+        # 4. Coordinator 429 triggers Retry-After backoff so repeated calls do NOT hit coordinator.
+        mode["status"] = 429
+        calls.clear()
+        code_429, err_429 = app_state.fetch_task_detail("t-active-429")
+        assert code_429 == 429 and err_429["retry_after_seconds"] == 7
+        hits_after_first = len(calls)
+        code_429_2, err_429_2 = app_state.fetch_task_detail("t-active-429")
+        assert code_429_2 == 429 and err_429_2["retry_after_seconds"] >= 1
+        assert len(calls) == hits_after_first  # Zero extra coordinator hits during backoff!
+    app_state.shutdown()
+
+
+def test_dashboard_survives_handler_exception_and_js_polling_guards() -> None:
+    from unittest.mock import patch
+
+    cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18796,
+        coordinator_worker_port=18798,
+        coordinator_admin_port=18799,
+        admin_token=None,
+    )
+    server, state = create_dashboard_server(cfg)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Unexpected exception inside state handler returns 500 JSON without killing server.
+        with patch.object(state, "fetch_coordinator_state", side_effect=RuntimeError("boom")):
+            code, err = _req("http://127.0.0.1:18796/api/dashboard/state")
+            assert code == 500 and err["error"] == "internal_dashboard_error"
+        h_code, _ = _req("http://127.0.0.1:18796/health")
+        assert h_code == 200
+
+        # 2. Verify UI JS uses non-overlapping polling, Retry-After, and unload cleanup.
+        with urllib.request.urlopen("http://127.0.0.1:18796/", timeout=5) as r:
+            html_text = r.read().decode("utf-8")
+        assert "setInterval(" not in html_text
+        assert "Retry-After" in html_text
+        assert "beforeunload" in html_text
+        assert "pagehide" in html_text
+        assert "visibilitychange" in html_text
+        assert "submitInFlight" in html_text
+        assert "TERMINAL_STATES" in html_text
+    finally:
+        state.shutdown()
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)

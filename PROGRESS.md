@@ -602,3 +602,41 @@ Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
   `pip check`, `git diff --check` all exit `0`. Android code unchanged
   (Stage 4.1 `103/103` JVM tests + debug build remain valid).
 - **Remote CI:** Not pushed (awaiting owner authorization).
+
+## Dashboard & Coordinator 429 / Connection-Error Fix (2026-12-28)
+
+- **Root causes:**
+  1. **Coordinator `429`:** `admin_auth_limiter` enforces `60 req / 60s` on
+     `admin:127.0.0.1`, while the dashboard browser polled `setInterval(..., 3000)`
+     triggering 4 admin calls per cycle (`snapshot`, `tasks`, `events/recent`,
+     and unconditional `tasks/{id}` even on terminal tasks) = **`80 req / 60s`**,
+     plus 4 more hits on submit.
+  2. **Dashboard `429`:** `tools/dashboard/server.py` forwarded coordinator `429`
+     directly without caching, coalescing, `Retry-After` forwarding, or backoff.
+  3. **`ERR_CONNECTION_RESET` / `ERR_CONNECTION_REFUSED`:** Unbounded
+     `ThreadingHTTPServer` socket churn (`65` `TIME_WAIT` sockets observed on
+     `:8090`), missing exception boundary around `do_GET`/`do_POST`, and dashboard
+     process replacement (`PID 1064` → `PID 11348` at `19:31:17`). No Python crash
+     entries appeared in Windows Application Event Log.
+- **Fixes (`tools/dashboard/server.py`, `tools/dashboard/ui.py`):**
+  - Added bounded concurrency (`_BoundedThreadingHTTPServer`, max `16` concurrent
+    requests, `allow_reuse_address`, `daemon_threads`, `handle_error` guard,
+    request timeout `10s`) and top-level exception boundaries (`500` JSON instead
+    of dropped sockets).
+  - Added `4.0s` coalescing cache for coordinator state, immutable terminal-task
+    cache, `2.0s` active-task cache, `Retry-After` forwarding, server-side `429`
+    backoff guard, and `idempotency_key` submission deduplication.
+  - Replaced `setInterval(loadState, 3000)` with single non-overlapping recursive
+    `setTimeout` (`5s` active / `10s` idle → `18–36` admin req/min, well under
+    `60/60s`), terminal-state task polling stop, `Retry-After` + exponential
+    backoff with jitter, `visibilitychange` pause, `beforeunload`/`pagehide`
+    cleanup, and in-flight `submitInFlight` button lock.
+  - Kept coordinator rate limits and security model completely unchanged.
+- **Verification:** Python 3.15.2 `pytest -q`: **300 passed, 1 warning in
+  221.52s** (`tests/test_stage41_dashboard.py` 6/6 including coalescing,
+  terminal cache, `429` backoff, dedupe, and handler exception survival);
+  `compileall`, `pip check`, `git diff --check` all exit `0`.
+- **Operational note:** Coordinator PID `7504` (`:8000`/`:8001`) requires no
+  restart; restart only dashboard PID `11348` (`:8090`) to load the updated
+  server/UI code.
+- **Remote CI:** Not pushed.

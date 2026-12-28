@@ -283,7 +283,20 @@ def render_dashboard_html(nonce: str) -> str:
       "use strict";
 
       let selectedTaskId = null;
+      let lastRenderedTaskId = null;
+      let selectedTaskTerminal = false;
       let lastState = null;
+      let pollTimer = null;
+      let stateInFlight = false;
+      let taskDetailInFlight = false;
+      let submitInFlight = false;
+      let pendingAbort = null;
+      let backoffAttempt = 0;
+      let pageUnloading = false;
+      const TERMINAL_STATES = new Set(["COMPLETED", "FAILED", "CANCELLED", "EXPIRED"]);
+      const ACTIVE_POLL_MS = 5000;
+      const IDLE_POLL_MS = 10000;
+      const MAX_BACKOFF_MS = 30000;
 
       function clear(node) {{ node.replaceChildren(); }}
       function el(tag, cls, text) {{
@@ -316,11 +329,54 @@ def render_dashboard_html(nonce: str) -> str:
       }}
 
       async function api(url, opts) {{
-        const resp = await fetch(url, Object.assign({{ cache: "no-store", credentials: "same-origin" }}, opts || {{}}));
+        const fetchOpts = Object.assign({{ cache: "no-store", credentials: "same-origin" }}, opts || {{}});
+        const resp = await fetch(url, fetchOpts);
         let data = {{}};
         try {{ data = await resp.json(); }} catch (_e) {{}}
-        if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+        if (!resp.ok) {{
+          const err = new Error(data.error || ("HTTP " + resp.status));
+          err.status = resp.status;
+          const ra = resp.headers.get("Retry-After");
+          if (ra) {{
+            const parsed = parseFloat(ra);
+            if (Number.isFinite(parsed) && parsed > 0) err.retryAfterSeconds = parsed;
+          }} else if (typeof data.retry_after_seconds === "number" && data.retry_after_seconds > 0) {{
+            err.retryAfterSeconds = data.retry_after_seconds;
+          }}
+          throw err;
+        }}
         return data;
+      }}
+
+      function clearPollTimer() {{
+        if (pollTimer !== null) {{
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }}
+      }}
+
+      function scheduleNextPoll(delayMs) {{
+        clearPollTimer();
+        if (pageUnloading || document.hidden) return;
+        pollTimer = setTimeout(function () {{
+          pollTimer = null;
+          loadState();
+        }}, delayMs);
+      }}
+
+      function computeBackoffMs(err) {{
+        if (err && typeof err.retryAfterSeconds === "number" && err.retryAfterSeconds > 0) {{
+          return Math.min(MAX_BACKOFF_MS, Math.ceil(err.retryAfterSeconds * 1000));
+        }}
+        const base = Math.min(MAX_BACKOFF_MS, ACTIVE_POLL_MS * Math.pow(2, backoffAttempt));
+        backoffAttempt = Math.min(backoffAttempt + 1, 5);
+        const jitter = Math.floor(Math.random() * 750);
+        return Math.min(MAX_BACKOFF_MS, base + jitter);
+      }}
+
+      function hasActiveTask(st) {{
+        const tasks = (st && st.tasks) || [];
+        return tasks.some(function (t) {{ return !TERMINAL_STATES.has(String(t.status || "").toUpperCase()); }});
       }}
 
       function renderState(st) {{
@@ -404,13 +460,15 @@ def render_dashboard_html(nonce: str) -> str:
 
         renderDatasetMeta(st.active_dataset || null);
 
-        // Tasks dropdown
+        // Tasks dropdown (poll detail only when changed or non-terminal)
         const tSel = document.getElementById("task-select");
         clear(tSel);
         const tasks = st.tasks || [];
         if (tasks.length === 0) {{
           tSel.appendChild(el("option", "", "No tasks on coordinator"));
           selectedTaskId = null;
+          lastRenderedTaskId = null;
+          selectedTaskTerminal = false;
           renderTaskDetail(null);
         }} else {{
           tasks.forEach(function (t) {{
@@ -422,7 +480,11 @@ def render_dashboard_html(nonce: str) -> str:
             selectedTaskId = tasks[0].task_id;
           }}
           tSel.value = selectedTaskId;
-          loadTaskDetail(selectedTaskId);
+          const summary = tasks.find(function (t) {{ return t.task_id === selectedTaskId; }});
+          const summaryTerminal = summary ? TERMINAL_STATES.has(String(summary.status || "").toUpperCase()) : false;
+          if (selectedTaskId !== lastRenderedTaskId || !selectedTaskTerminal || !summaryTerminal) {{
+            loadTaskDetail(selectedTaskId);
+          }}
         }}
 
         // Benchmarks
@@ -598,24 +660,61 @@ def render_dashboard_html(nonce: str) -> str:
       }}
 
       async function loadState() {{
+        if (pageUnloading || stateInFlight) return;
+        stateInFlight = true;
+        clearPollTimer();
         document.getElementById("refresh-status").textContent = "Refreshing...";
+        const ctrl = new AbortController();
+        pendingAbort = ctrl;
         try {{
-          const st = await api("/api/dashboard/state");
+          const st = await api("/api/dashboard/state", {{ signal: ctrl.signal }});
+          if (pageUnloading) return;
+          backoffAttempt = 0;
           renderState(st);
           document.getElementById("refresh-status").textContent = "Updated " + new Date().toLocaleTimeString();
+          const coordRetry = st.coordinator && st.coordinator.retry_after_seconds;
+          if (typeof coordRetry === "number" && coordRetry > 0) {{
+            scheduleNextPoll(Math.min(MAX_BACKOFF_MS, Math.ceil(coordRetry * 1000)));
+          }} else {{
+            scheduleNextPoll(hasActiveTask(st) ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+          }}
         }} catch (err) {{
-          document.getElementById("refresh-status").textContent = "Refresh failed";
-          showAction("State refresh failed: " + err.message, "err");
+          if (pageUnloading || (err && err.name === "AbortError")) return;
+          const waitMs = computeBackoffMs(err);
+          const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+          const cPill = document.getElementById("coord-pill");
+          cPill.textContent = "Unavailable";
+          cPill.className = "pill err";
+          document.getElementById("refresh-status").textContent = "Retrying in " + waitSec + "s";
+          showAction("Dashboard unreachable or rate-limited (" + err.message + "). Retrying in " + waitSec + "s.", "err");
+          scheduleNextPoll(waitMs);
+        }} finally {{
+          if (pendingAbort === ctrl) pendingAbort = null;
+          stateInFlight = false;
         }}
       }}
 
       async function loadTaskDetail(tid) {{
-        if (!tid) return;
+        if (!tid || pageUnloading || taskDetailInFlight) return;
+        taskDetailInFlight = true;
         try {{
           const d = await api("/api/dashboard/tasks/" + encodeURIComponent(tid));
+          if (pageUnloading || tid !== selectedTaskId) return;
+          lastRenderedTaskId = tid;
+          selectedTaskTerminal = Boolean(d.task && TERMINAL_STATES.has(String(d.task.status || "").toUpperCase()));
           renderTaskDetail(d);
         }} catch (err) {{
-          showAction("Could not load task " + tid + ": " + err.message, "err");
+          if (pageUnloading) return;
+          if (err && err.status === 429) {{
+            const waitMs = computeBackoffMs(err);
+            const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+            showAction("Coordinator rate limit active on task detail. Retrying in " + waitSec + "s.", "warn");
+            scheduleNextPoll(waitMs);
+          }} else {{
+            showAction("Could not load task " + tid + ": " + err.message, "err");
+          }}
+        }} finally {{
+          taskDetailInFlight = false;
         }}
       }}
 
@@ -676,26 +775,42 @@ def render_dashboard_html(nonce: str) -> str:
         }} catch (err) {{ showAction("Failed to stop Windows worker: " + err.message, "err"); }}
       }});
       document.getElementById("btn-submit").addEventListener("click", async function () {{
+        if (submitInFlight) return;
+        submitInFlight = true;
+        const submitBtn = document.getElementById("btn-submit");
+        submitBtn.disabled = true;
         const mode = document.getElementById("exec-mode").value;
         const maxB = parseInt(document.getElementById("chunk-bytes").value, 10);
+        const idemKey = "ui-" + mode + "-" + Date.now() + "-" + Math.random().toString(16).slice(2, 10);
         try {{
           const resp = await api("/api/dashboard/tasks/submit", {{
             method: "POST", headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ mode: mode, chunk_max_bytes: maxB }})
+            body: JSON.stringify({{ mode: mode, chunk_max_bytes: maxB, idempotency_key: idemKey }})
           }});
           selectedTaskId = resp.task.task_id;
+          lastRenderedTaskId = null;
+          selectedTaskTerminal = false;
           showAction("Submitted real task " + selectedTaskId + " (mode=" + mode + ", units=" + resp.units.length + ").", "ok");
           await loadState();
-        }} catch (err) {{ showAction("Task submission blocked: " + err.message, "err"); }}
+        }} catch (err) {{
+          showAction("Task submission blocked (not auto-retried): " + err.message, "err");
+        }} finally {{
+          submitInFlight = false;
+          submitBtn.disabled = false;
+        }}
       }});
       document.getElementById("task-select").addEventListener("change", function (e) {{
         selectedTaskId = e.target.value;
+        lastRenderedTaskId = null;
+        selectedTaskTerminal = false;
         loadTaskDetail(selectedTaskId);
       }});
       document.getElementById("btn-cancel-task").addEventListener("click", async function () {{
         if (!selectedTaskId) return;
         try {{
           await api("/api/dashboard/tasks/" + encodeURIComponent(selectedTaskId) + "/cancel", {{ method: "POST" }});
+          lastRenderedTaskId = null;
+          selectedTaskTerminal = false;
           showAction("Cancelled task " + selectedTaskId, "warn");
           await loadState();
         }} catch (err) {{ showAction("Cancel failed: " + err.message, "err"); }}
@@ -705,8 +820,25 @@ def render_dashboard_html(nonce: str) -> str:
         window.location.href = "/api/dashboard/tasks/" + encodeURIComponent(selectedTaskId) + "/result/download";
       }});
 
+      document.addEventListener("visibilitychange", function () {{
+        if (document.hidden) {{
+          clearPollTimer();
+        }} else if (!pageUnloading) {{
+          loadState();
+        }}
+      }});
+      function cleanupPolling() {{
+        pageUnloading = true;
+        clearPollTimer();
+        if (pendingAbort) {{
+          try {{ pendingAbort.abort(); }} catch (_e) {{}}
+          pendingAbort = null;
+        }}
+      }}
+      window.addEventListener("beforeunload", cleanupPolling);
+      window.addEventListener("pagehide", cleanupPolling);
+
       loadState();
-      setInterval(loadState, 3000);
     }})();
   </script>
 </body>
