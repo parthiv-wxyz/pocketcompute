@@ -1719,7 +1719,7 @@ class Database:
         with self.immediate_transaction() as connection:
             self._expire_and_reclaim_in_tx(connection, now)
             node = connection.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
-            if node is None or node["availability_state"] == "paused":
+            if node is None or node["availability_state"] == "paused" or node["status"] == "pending":
                 return None
             # Single-unit concurrency limit per worker in Stage 4 to protect 8 GB hosts & mobile thermals.
             busy_row = connection.execute(
@@ -1730,24 +1730,28 @@ class Database:
             if busy_row is not None:
                 return None
 
+            handler_pairs = list(dict.fromkeys(supported_handlers))
+            pair_clauses = " OR ".join("(t.handler_id = ? AND t.handler_version = ?)" for _ in handler_pairs)
+            pair_params: list[Any] = []
+            for h_id, h_ver in handler_pairs:
+                pair_params.extend([h_id, h_ver])
             candidates = connection.execute(
-                """SELECT u.*, t.handler_id, t.handler_version, t.deadline_at, t.lease_seconds
+                f"""SELECT u.*, t.handler_id, t.handler_version, t.deadline_at, t.lease_seconds
                 FROM work_units u
                 JOIN tasks t ON t.task_id = u.task_id
                 WHERE u.status = 'QUEUED'
                   AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
                   AND u.target_role IN ('any', ?)
+                  AND ({pair_clauses})
                 ORDER BY t.created_at ASC, u.unit_index ASC
                 LIMIT 64""",
-                (worker_role_tag,),
+                (worker_role_tag, *pair_params),
             ).fetchall()
-            handler_set = set(supported_handlers)
             chosen = None
             for row in candidates:
-                if (str(row["handler_id"]), str(row["handler_version"])) in handler_set:
-                    if not _is_expired_timestamp(row["deadline_at"], now):
-                        chosen = row
-                        break
+                if not _is_expired_timestamp(row["deadline_at"], now):
+                    chosen = row
+                    break
             if chosen is None:
                 return None
 
@@ -2068,20 +2072,28 @@ class Database:
             updated = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return updated, notify
 
-    def has_queued_work_for_node(self, node_id: str, worker_role_tag: str = "android") -> bool:
+    def has_queued_work_for_node(
+        self, node_id: str, worker_role_tag: str = "android", *, now: datetime | None = None
+    ) -> bool:
+        effective_now = now if now is not None else utc_now()
         with self.connection() as connection:
             handlers = connection.execute(
                 "SELECT handler_id, handler_version FROM node_handlers WHERE node_id = ?", (node_id,)
             ).fetchall()
-            handler_set = {(str(r["handler_id"]), str(r["handler_version"])) for r in handlers}
+            handler_set = [(str(r["handler_id"]), str(r["handler_version"])) for r in handlers]
             if not handler_set:
                 return False
+            pair_clauses = " OR ".join("(t.handler_id = ? AND t.handler_version = ?)" for _ in handler_set)
+            pair_params: list[Any] = []
+            for h_id, h_ver in handler_set:
+                pair_params.extend([h_id, h_ver])
             rows = connection.execute(
-                """SELECT t.handler_id, t.handler_version FROM work_units u
+                f"""SELECT t.deadline_at FROM work_units u
                 JOIN tasks t ON t.task_id = u.task_id
                 WHERE u.status = 'QUEUED' AND t.status IN ('QUEUED', 'ASSIGNED', 'RUNNING')
                   AND u.target_role IN ('any', ?)
+                  AND ({pair_clauses})
                 LIMIT 64""",
-                (worker_role_tag,),
+                (worker_role_tag, *pair_params),
             ).fetchall()
-            return any((str(r["handler_id"]), str(r["handler_version"])) in handler_set for r in rows)
+            return any(not _is_expired_timestamp(r["deadline_at"], effective_now) for r in rows)

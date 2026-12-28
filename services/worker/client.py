@@ -69,6 +69,10 @@ class WindowsLocalWorker:
         self._last_verified_at: float | None = None
         self._verify_cache_seconds = 30.0
 
+    def invalidate_verification_cache(self) -> None:
+        """Clear the bounded execution-loop challenge cache on disconnect, failure, or stop."""
+        self._last_verified_at = None
+
     def _http_json(
         self,
         method: str,
@@ -89,9 +93,12 @@ class WindowsLocalWorker:
             with urllib.request.urlopen(req, timeout=self.config.request_timeout_seconds) as resp:
                 raw = resp.read(_MAX_RESPONSE_BYTES + 1)
                 if len(raw) > _MAX_RESPONSE_BYTES:
+                    self.invalidate_verification_cache()
                     raise RuntimeError("Coordinator response exceeded size limit")
                 return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403) or exc.code >= 500:
+                self.invalidate_verification_cache()
             raw = exc.read(_MAX_RESPONSE_BYTES)
             parsed = {}
             try:
@@ -99,6 +106,9 @@ class WindowsLocalWorker:
             except ValueError:
                 pass
             return exc.code, parsed
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            self.invalidate_verification_cache()
+            raise
 
     def verify_coordinator_identity(self, *, force: bool = False) -> None:
         """Verify ECDSA P-256 challenge signature & pinned SPKI fingerprint before sending bearer token."""
@@ -111,12 +121,16 @@ class WindowsLocalWorker:
         nonce = secrets.token_hex(32)
         status, data = self._http_json("POST", "/api/v1/auth/challenge", body={"nonce": nonce})
         if status != 200:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError(f"Challenge endpoint returned HTTP {status}")
         if data.get("coordinator_id") != self.config.expected_coordinator_id:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Coordinator ID mismatch")
         if data.get("nonce") != nonce:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Challenge nonce mismatch")
         if data.get("signature_algorithm") != "ECDSA_P256_SHA256":
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Unsupported signature algorithm")
         spki_b64 = str(data.get("coordinator_public_key_spki_b64") or "")
         fp = str(data.get("coordinator_fingerprint_sha256") or "")
@@ -125,18 +139,22 @@ class WindowsLocalWorker:
         try:
             spki_der = base64.b64decode(spki_b64.encode("ascii"), validate=True)
         except Exception as exc:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Invalid coordinator SPKI encoding") from exc
         computed_fp = "sha256:" + hashlib.sha256(spki_der).hexdigest()
         if computed_fp != fp or not secrets.compare_digest(fp, self.config.pinned_fingerprint_sha256):
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Coordinator fingerprint mismatch; refusing to send credentials")
         try:
             issued_dt = datetime.fromisoformat(issued_at.replace("Z", "+00:00"))
         except ValueError as exc:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Invalid challenge timestamp") from exc
         if abs((datetime.now(timezone.utc) - issued_dt).total_seconds()) > _MAX_CHALLENGE_SKEW_SECONDS:
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Challenge timestamp outside allowed clock skew")
         if not verify_challenge_signature(spki_b64, self.config.expected_coordinator_id, nonce, issued_at, sig_b64):
-            self._last_verified_at = None
+            self.invalidate_verification_cache()
             raise CoordinatorIdentityError("Coordinator challenge signature verification failed")
         self._last_verified_at = time.monotonic()
 
@@ -202,18 +220,25 @@ class WindowsLocalWorker:
         timeout_seconds = float(assignment.get("timeout_seconds", 60))
 
         def _report_progress(pct: int) -> bool:
-            p_status, p_data = self._http_json(
-                "POST",
-                "/api/v1/work/progress",
-                body={
-                    "protocol_version": PROTOCOL_VERSION,
-                    "task_id": task_id,
-                    "work_unit_id": work_unit_id,
-                    "attempt_id": attempt_id,
-                    "progress_percent": pct,
-                },
-                bearer_token=self.config.access_token,
-            )
+            try:
+                p_status, p_data = self._http_json(
+                    "POST",
+                    "/api/v1/work/progress",
+                    body={
+                        "protocol_version": PROTOCOL_VERSION,
+                        "task_id": task_id,
+                        "work_unit_id": work_unit_id,
+                        "attempt_id": attempt_id,
+                        "progress_percent": pct,
+                    },
+                    bearer_token=self.config.access_token,
+                )
+            except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError):
+                self.invalidate_verification_cache()
+                return True
+            if p_status in (401, 403):
+                self.invalidate_verification_cache()
+                return False
             if p_status == 200 and p_data.get("cancelled"):
                 return False
             return True
@@ -295,4 +320,5 @@ class WindowsLocalWorker:
                 processed += 1
             else:
                 self.stop_event.wait(self.config.poll_interval_seconds)
+        self.invalidate_verification_cache()
         return processed

@@ -194,6 +194,7 @@ class WorkerExecutionCoordinator(
             } catch (exc: CancellationException) {
                 throw exc
             } catch (exc: WorkloadApiException) {
+                synchronized(lock) { lastVerifiedAtMillis = null }
                 if (exc.httpStatus == 401 || exc.httpStatus == 403) {
                     _message.value = "Workload auth rejected (HTTP ${exc.httpStatus})"
                     return
@@ -201,6 +202,7 @@ class WorkerExecutionCoordinator(
                 _message.value = exc.message?.take(160) ?: "Workload request failed"
                 false
             } catch (exc: Exception) {
+                synchronized(lock) { lastVerifiedAtMillis = null }
                 _message.value = exc.message?.take(160) ?: "Workload error"
                 false
             }
@@ -346,13 +348,17 @@ class WorkerExecutionCoordinator(
             )
             return true
         } finally {
+            var isCurrentOwner = false
             synchronized(lock) {
                 if (activeAttemptId == assignment.attemptId) {
                     activeAttemptId = null
+                    isCurrentOwner = true
                 }
             }
-            _activeTaskId.value = null
-            _activeUnitId.value = null
+            if (isCurrentOwner) {
+                _activeTaskId.value = null
+                _activeUnitId.value = null
+            }
         }
     }
 
@@ -364,7 +370,9 @@ class WorkerExecutionCoordinator(
         durationMs: Long,
     ) {
         if (ensureCoordinatorVerified() !is CoordinatorVerifyResult.Ok) return
-        _failedUnits.value = _failedUnits.value + 1
+        if (errorCode != "task_cancelled") {
+            _failedUnits.value = _failedUnits.value + 1
+        }
         _state.value = if (errorCode == "task_cancelled") WorkerExecutionState.CANCELLED else WorkerExecutionState.FAILED
         _message.value = errorMessage.take(160)
         runCatching {

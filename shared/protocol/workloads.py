@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, StrictInt, field_validator, model_validator
 
 from .models import PROTOCOL_VERSION, ProtocolModel, SafeIdentifier, SemVer
 
@@ -116,14 +116,14 @@ class WorkerHandlersUpdateResponse(ProtocolModel):
 
 
 class MandelbrotParameters(ProtocolModel):
-    width: int = Field(ge=1, le=MAX_IMAGE_DIM)
-    height: int = Field(ge=1, le=MAX_IMAGE_DIM)
-    center_x_q28: int = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
-    center_y_q28: int = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
-    pixel_step_q28: int = Field(gt=0, le=Q28_SCALE)
-    max_iterations: int = Field(ge=1, le=MAX_ITERATIONS)
-    tile_width: int = Field(ge=1, le=64)
-    tile_height: int = Field(ge=1, le=64)
+    width: StrictInt = Field(ge=1, le=MAX_IMAGE_DIM)
+    height: StrictInt = Field(ge=1, le=MAX_IMAGE_DIM)
+    center_x_q28: StrictInt = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
+    center_y_q28: StrictInt = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
+    pixel_step_q28: StrictInt = Field(gt=0, le=Q28_SCALE)
+    max_iterations: StrictInt = Field(ge=1, le=MAX_ITERATIONS)
+    tile_width: StrictInt = Field(ge=1, le=64)
+    tile_height: StrictInt = Field(ge=1, le=64)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "MandelbrotParameters":
@@ -149,17 +149,17 @@ class MandelbrotParameters(ProtocolModel):
 
 
 class MandelbrotTileInput(ProtocolModel):
-    tile_index: int = Field(ge=0, le=MAX_TILES_PER_TASK - 1)
-    offset_x: int = Field(ge=0, lt=MAX_IMAGE_DIM)
-    offset_y: int = Field(ge=0, lt=MAX_IMAGE_DIM)
-    tile_width: int = Field(ge=1, le=64)
-    tile_height: int = Field(ge=1, le=64)
-    image_width: int = Field(ge=1, le=MAX_IMAGE_DIM)
-    image_height: int = Field(ge=1, le=MAX_IMAGE_DIM)
-    center_x_q28: int = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
-    center_y_q28: int = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
-    pixel_step_q28: int = Field(gt=0, le=Q28_SCALE)
-    max_iterations: int = Field(ge=1, le=MAX_ITERATIONS)
+    tile_index: StrictInt = Field(ge=0, le=MAX_TILES_PER_TASK - 1)
+    offset_x: StrictInt = Field(ge=0, lt=MAX_IMAGE_DIM)
+    offset_y: StrictInt = Field(ge=0, lt=MAX_IMAGE_DIM)
+    tile_width: StrictInt = Field(ge=1, le=64)
+    tile_height: StrictInt = Field(ge=1, le=64)
+    image_width: StrictInt = Field(ge=1, le=MAX_IMAGE_DIM)
+    image_height: StrictInt = Field(ge=1, le=MAX_IMAGE_DIM)
+    center_x_q28: StrictInt = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
+    center_y_q28: StrictInt = Field(ge=-MAX_Q28_COORD, le=MAX_Q28_COORD)
+    pixel_step_q28: StrictInt = Field(gt=0, le=Q28_SCALE)
+    max_iterations: StrictInt = Field(ge=1, le=MAX_ITERATIONS)
 
     @model_validator(mode="after")
     def validate_tile(self) -> "MandelbrotTileInput":
@@ -183,22 +183,22 @@ class MandelbrotTileInput(ProtocolModel):
 
 
 class MandelbrotTileOutput(ProtocolModel):
-    tile_index: int = Field(ge=0, le=MAX_TILES_PER_TASK - 1)
-    offset_x: int = Field(ge=0, lt=MAX_IMAGE_DIM)
-    offset_y: int = Field(ge=0, lt=MAX_IMAGE_DIM)
-    tile_width: int = Field(ge=1, le=64)
-    tile_height: int = Field(ge=1, le=64)
-    max_iterations: int = Field(ge=1, le=MAX_ITERATIONS)
+    tile_index: StrictInt = Field(ge=0, le=MAX_TILES_PER_TASK - 1)
+    offset_x: StrictInt = Field(ge=0, lt=MAX_IMAGE_DIM)
+    offset_y: StrictInt = Field(ge=0, lt=MAX_IMAGE_DIM)
+    tile_width: StrictInt = Field(ge=1, le=64)
+    tile_height: StrictInt = Field(ge=1, le=64)
+    max_iterations: StrictInt = Field(ge=1, le=MAX_ITERATIONS)
     encoding: Literal["u16be_b64"] = "u16be_b64"
-    pixel_count: int = Field(ge=1, le=MAX_TILE_PIXELS)
+    pixel_count: StrictInt = Field(ge=1, le=MAX_TILE_PIXELS)
     iterations_u16be_b64: str = Field(min_length=4, max_length=MAX_RESULT_B64_LEN)
     output_sha256: Sha256Ref
 
 
 class ExecutionConstraints(ProtocolModel):
-    timeout_seconds: int = Field(default=60, ge=1, le=MAX_TASK_TIMEOUT_SECONDS)
-    lease_seconds: int = Field(default=60, ge=5, le=MAX_LEASE_SECONDS)
-    max_attempts: int = Field(default=3, ge=1, le=MAX_ATTEMPTS_LIMIT)
+    timeout_seconds: StrictInt = Field(default=60, ge=1, le=MAX_TASK_TIMEOUT_SECONDS)
+    lease_seconds: StrictInt = Field(default=60, ge=5, le=MAX_LEASE_SECONDS)
+    max_attempts: StrictInt = Field(default=3, ge=1, le=MAX_ATTEMPTS_LIMIT)
 
 
 class TaskErrorInfo(ProtocolModel):
@@ -316,7 +316,7 @@ class WorkProgressRequest(ProtocolModel):
     task_id: SafeIdentifier
     work_unit_id: SafeIdentifier
     attempt_id: SafeIdentifier
-    progress_percent: int = Field(ge=0, le=100)
+    progress_percent: StrictInt = Field(ge=0, le=100)
 
 
 class WorkProgressResponse(ProtocolModel):
@@ -337,7 +337,7 @@ class WorkResultRequest(ProtocolModel):
     output: dict[str, Any] | None = None
     output_sha256: Sha256Ref | None = None
     error: TaskErrorInfo | None = None
-    duration_ms: int = Field(ge=0, le=MAX_TASK_TIMEOUT_SECONDS * 1000)
+    duration_ms: StrictInt = Field(ge=0, le=MAX_TASK_TIMEOUT_SECONDS * 1000)
 
 
 class WorkResultResponse(ProtocolModel):

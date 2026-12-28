@@ -283,4 +283,156 @@ class WorkloadExecutionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun strictIntValidationRejectsBooleansStringsAndFloats() {
+        val base = JSONObject(
+            """{"tile_index":0,"offset_x":0,"offset_y":0,"tile_width":4,"tile_height":4,"image_width":8,"image_height":8,"center_x_q28":0,"center_y_q28":0,"pixel_step_q28":1024,"max_iterations":10}"""
+        )
+        val badValues: List<Any> = listOf(true, false, "4", 4.5, 4.0)
+        for (bad in badValues) {
+            val mutated = JSONObject(base.toString()).put("tile_width", bad)
+            var threw = false
+            try {
+                MandelbrotTileInput.fromJson(mutated)
+            } catch (_: HandlerValidationException) {
+                threw = true
+            }
+            assertTrue(threw, "Expected HandlerValidationException for tile_width=$bad")
+        }
+    }
+
+    @Test
+    fun challengeCacheInvalidatesOnHttpFailure() = runBlocking {
+        var verifyCalls = 0
+        var shouldFailClaim = true
+        val client = WorkerWorkloadClient(
+            baseUrl = "http://127.0.0.1:8000",
+            transport = AuthorizedHttpTransport { _, url, _, _, _, _ ->
+                when {
+                    url.endsWith("/handlers") -> AuthHttpResponse(
+                        200,
+                        JSONObject()
+                            .put("node_id", "android-test")
+                            .put("accepted_handlers", JSONArray().put(HandlerRef(MANDELBROT_HANDLER_ID, MANDELBROT_HANDLER_VERSION).toJson()))
+                            .toString(),
+                    )
+                    url.endsWith("/work/claim") -> {
+                        if (shouldFailClaim) {
+                            shouldFailClaim = false
+                            AuthHttpResponse(503, """{"error":{"code":"unavailable","message":"down"}}""")
+                        } else {
+                            AuthHttpResponse(200, """{"assignment":null}""")
+                        }
+                    }
+                    else -> AuthHttpResponse(404, "{}")
+                }
+            },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val coordinator = WorkerExecutionCoordinator(
+            client = client,
+            nodeIdProvider = { "android-test" },
+            accessTokenProvider = { "secret-token-value" },
+            canExecute = { true },
+            verifyCoordinator = {
+                verifyCalls += 1
+                CoordinatorVerifyResult.Ok
+            },
+            pollIntervalMillis = 40L,
+        )
+        try {
+            coordinator.start(scope)
+            withTimeout(5_000L) {
+                while (verifyCalls < 2) {
+                    delay(20L)
+                }
+            }
+            assertTrue(verifyCalls >= 2, "Expected challenge re-verification after HTTP 503 failure")
+        } finally {
+            coordinator.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coordinatorCancelEventStopsActiveExecutionWithoutIncrementingFailedUnits() = runBlocking {
+        val fixture = loadGoldenFixture()
+        val bigPayload = JSONObject(
+            """{"tile_index":0,"offset_x":0,"offset_y":0,"tile_width":64,"tile_height":64,"image_width":64,"image_height":64,"center_x_q28":0,"center_y_q28":0,"pixel_step_q28":1024,"max_iterations":1000}"""
+        )
+        var claimed = false
+        val client = WorkerWorkloadClient(
+            baseUrl = "http://127.0.0.1:8000",
+            transport = AuthorizedHttpTransport { _, url, _, _, _, _ ->
+                when {
+                    url.endsWith("/handlers") -> AuthHttpResponse(
+                        200,
+                        JSONObject()
+                            .put("node_id", "android-test")
+                            .put("accepted_handlers", JSONArray().put(HandlerRef(MANDELBROT_HANDLER_ID, MANDELBROT_HANDLER_VERSION).toJson()))
+                            .toString(),
+                    )
+                    url.endsWith("/work/claim") -> {
+                        if (!claimed) {
+                            claimed = true
+                            AuthHttpResponse(
+                                200,
+                                JSONObject().put(
+                                    "assignment",
+                                    JSONObject()
+                                        .put("protocol_version", "1.0.0")
+                                        .put("task_id", "task-cancel")
+                                        .put("work_unit_id", "task-cancel-u0000")
+                                        .put("attempt_id", "att-cancel-1")
+                                        .put("attempt_number", 1)
+                                        .put("handler_id", MANDELBROT_HANDLER_ID)
+                                        .put("handler_version", MANDELBROT_HANDLER_VERSION)
+                                        .put("input_sha256", fixture.getJSONArray("cases").getJSONObject(0).getJSONArray("tiles").getJSONObject(0).getString("input_sha256"))
+                                        .put("payload", bigPayload)
+                                        .put("timeout_seconds", 60),
+                                ).toString(),
+                            )
+                        } else {
+                            AuthHttpResponse(200, """{"assignment":null}""")
+                        }
+                    }
+                    url.endsWith("/work/progress") -> AuthHttpResponse(200, """{"accepted":false,"status":"CANCELLED","cancelled":true}""")
+                    url.endsWith("/work/result") -> AuthHttpResponse(
+                        200,
+                        """{"accepted":false,"task_status":"CANCELLED","unit_status":"CANCELLED","attempt_status":"CANCELLED","message":"stale"}""",
+                    )
+                    else -> AuthHttpResponse(404, "{}")
+                }
+            },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val coordinator = WorkerExecutionCoordinator(
+            client = client,
+            nodeIdProvider = { "android-test" },
+            accessTokenProvider = { "secret-token-value" },
+            canExecute = { true },
+            verifyCoordinator = { CoordinatorVerifyResult.Ok },
+            pollIntervalMillis = 50L,
+        )
+        try {
+            coordinator.start(scope)
+            withTimeout(5_000L) {
+                while (coordinator.state.value != WorkerExecutionState.RUNNING) {
+                    delay(10L)
+                }
+            }
+            coordinator.onWorkCancelled("att-cancel-1")
+            withTimeout(5_000L) {
+                while (coordinator.state.value == WorkerExecutionState.RUNNING) {
+                    delay(15L)
+                }
+            }
+            assertEquals(WorkerExecutionState.CANCELLED, coordinator.state.value)
+            assertEquals(0, coordinator.failedUnits.value)
+        } finally {
+            coordinator.stop()
+            scope.cancel()
+        }
+    }
 }

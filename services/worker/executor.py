@@ -101,6 +101,9 @@ def execute_unit_isolated(
                 if proc.is_alive():
                     proc.terminate()
                     proc.join(timeout=2.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=1.0)
                 return ExecutionOutcome(
                     status="cancelled",
                     error_code="task_cancelled",
@@ -112,6 +115,9 @@ def execute_unit_isolated(
                 cancel_event.set()
                 proc.terminate()
                 proc.join(timeout=2.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=1.0)
                 return ExecutionOutcome(
                     status="timed_out",
                     error_code="execution_timeout",
@@ -134,6 +140,9 @@ def execute_unit_isolated(
                         if proc.is_alive():
                             proc.terminate()
                             proc.join(timeout=2.0)
+                        if proc.is_alive():
+                            proc.kill()
+                            proc.join(timeout=1.0)
                         return ExecutionOutcome(
                             status="cancelled",
                             error_code="task_cancelled",
@@ -175,7 +184,15 @@ def execute_unit_isolated(
         if proc.is_alive():
             proc.terminate()
             proc.join(timeout=1.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1.0)
         try:
+            result_queue.cancel_join_thread()
             result_queue.close()
+        except Exception:
+            pass
+        try:
+            proc.close()
         except Exception:
             pass

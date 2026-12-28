@@ -1489,19 +1489,22 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 summary, _ = await asyncio.to_thread(
                     handler.aggregate, payload.task_id, task_params, verified_inputs
                 )
-            except HandlerValidationError as exc:
+            except (HandlerValidationError, ValidationError, TypeError, ValueError, KeyError) as exc:
+                err_time = utc_now()
                 await asyncio.to_thread(
                     database.finalize_task_failed,
                     task_id=payload.task_id,
                     error_code="aggregation_failed",
-                    error_message=str(exc),
-                    now=utc_now(),
+                    error_message=str(exc)[:512],
+                    now=err_time,
                 )
-                final_task_status = "FAILED"
+                latest_task = await asyncio.to_thread(database.get_task, payload.task_id)
+                final_task_status = str(latest_task["status"]) if latest_task is not None else "FAILED"
+                final_result_sha = None
                 event_hub.publish(
                     "task.failed",
                     payload={"task_id": payload.task_id, "error_code": "aggregation_failed"},
-                    occurred_at=utc_now(),
+                    occurred_at=err_time,
                 )
             else:
                 done_time = utc_now()
@@ -1524,6 +1527,13 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                         },
                         occurred_at=done_time,
                     )
+                else:
+                    latest_task = await asyncio.to_thread(database.get_task, payload.task_id)
+                    if latest_task is not None:
+                        final_task_status = str(latest_task["status"])
+                        final_result_sha = (
+                            latest_task["result_sha256"] if final_task_status == "COMPLETED" else None
+                        )
         elif final_task_status == "FAILED":
             event_hub.publish(
                 "task.failed",
