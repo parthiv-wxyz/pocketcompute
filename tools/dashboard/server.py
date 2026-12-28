@@ -149,6 +149,7 @@ class LocalWindowsWorkerController:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            pool_info = self._worker.pool_status() if self._worker is not None else None
             return {
                 "managed": True,
                 "running": self._running,
@@ -161,6 +162,7 @@ class LocalWindowsWorkerController:
                 "last_error": self._last_error,
                 "last_heartbeat": self._last_heartbeat,
                 "started_at": self._started_at,
+                "pool": pool_info,
             }
 
     def start(self) -> dict[str, Any]:
@@ -287,7 +289,7 @@ class LocalWindowsWorkerController:
             with self._lock:
                 self._last_error = str(exc)[:180]
         finally:
-            worker.invalidate_verification_cache()
+            worker.close()
             with self._lock:
                 self._running = False
 
@@ -303,7 +305,9 @@ class LocalWindowsWorkerController:
         if worker is not None:
             worker.stop_event.set()
         if thread is not None and thread.is_alive():
-            thread.join(timeout=5.0)
+            thread.join(timeout=8.0)
+        if worker is not None:
+            worker.close()
         if was_paired and self._config.admin_token:
             try:
                 _http_call(

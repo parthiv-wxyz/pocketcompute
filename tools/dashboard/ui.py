@@ -349,16 +349,20 @@ def render_dashboard_html(nonce: str) -> str:
           ["Task Count", c.task_count],
         ]);
 
-        // Windows worker card
+        // Windows worker card (with Stage 4.2 reusable process pool telemetry)
         const ww = st.windows_worker || {{}};
         const ctrl = ww.local_controller || {{}};
+        const pool = ctrl.pool || null;
         const wn = ww.node || null;
         const wPill = document.getElementById("win-pill");
         wPill.textContent = ww.ready_for_execution ? "Available" : "Disconnected";
         wPill.className = pillClass(ww.ready_for_execution ? "AVAILABLE" : "DISCONNECTED");
         setKv(document.getElementById("win-kv"), [
           ["Worker ID", (wn && wn.node_id) || ctrl.node_id, true],
-          ["State", ctrl.running ? "Running (local subprocess)" : (wn ? wn.status : "Not started")],
+          ["State", ctrl.running ? "Running (reusable pool)" : (wn ? wn.status : "Not started")],
+          ["Pool (Active / Max)", pool ? (pool.active_processes + " / " + pool.max_workers + " (" + pool.busy_workers + " busy, " + pool.idle_workers + " idle)") : "Not started"],
+          ["Queue / Restarts", pool ? (pool.queue_depth + " queued / " + pool.total_restarts + " restarts / " + pool.total_failed + " failed") : "Unavailable"],
+          ["Pool Startup / Exec", pool ? (pool.total_startup_ms + " ms / " + pool.total_exec_ms + " ms") : "Unavailable"],
           ["Handlers", (ctrl.supported_handlers || []).join(", ") || "Unavailable", true],
           ["Processed Units", ctrl.processed_units !== undefined ? ctrl.processed_units : "Unavailable"],
           ["Last Heartbeat", ctrl.last_heartbeat || (wn && wn.last_seen_at), true],
