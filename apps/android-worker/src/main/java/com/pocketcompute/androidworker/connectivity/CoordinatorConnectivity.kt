@@ -10,6 +10,7 @@ import com.pocketcompute.androidworker.auth.AuthBackoffOps
 import com.pocketcompute.androidworker.auth.AuthHttpResponse
 import com.pocketcompute.androidworker.auth.AuthorizedHttpTransport
 import com.pocketcompute.androidworker.auth.CoordinatorVerifyResult
+import com.pocketcompute.androidworker.auth.DelayedAuthSyncScheduler
 import com.pocketcompute.androidworker.auth.OperationBackoffController
 import com.pocketcompute.androidworker.auth.WorkerAuthCoordinator
 import com.pocketcompute.androidworker.auth.parseRetryAfterSeconds
@@ -891,7 +892,10 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     private val credentialStore = AndroidKeystoreCredentialStore(application)
     private val identity = AndroidWorkerIdentity.from(application, credentialStore.getOrCreateNodeId())
     private val authTransport = UrlConnectionTransport()
-    private val backoffController = OperationBackoffController()
+    // CLOCK_BOOTTIME: keeps advancing during Android deep sleep so lease/verify/backoff ages stay accurate.
+    private val bootClockMillis: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    private val backoffController = OperationBackoffController(clockMillis = bootClockMillis)
+    private val delayedAuthSyncScheduler = DelayedAuthSyncScheduler()
     private val authCoordinator = WorkerAuthCoordinator(
         store = credentialStore,
         client = WorkerPairingClient(endpoint.baseUrl, authTransport.asAuthorizedTransport()),
@@ -1003,6 +1007,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
             )
         },
         backoffController = backoffController,
+        clockMillis = bootClockMillis,
     )
 
     val coordinatorEndpoint: StateFlow<String> = MutableStateFlow(endpoint.baseUrl).asStateFlow()
@@ -1132,6 +1137,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         isForeground = false
         stopPairingWatcher()
         stopAuthSyncWatcher()
+        delayedAuthSyncScheduler.cancel()
         stopRenewalTimer()
         executionCoordinator.stop()
         wsManager.stop(resetState = true)
@@ -1150,6 +1156,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     fun disconnect() {
         stopPairingWatcher()
         stopAuthSyncWatcher()
+        delayedAuthSyncScheduler.cancel()
         stopRenewalTimer()
         executionCoordinator.stop()
         wsManager.stop(resetState = true)
@@ -1200,6 +1207,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
 
     fun clearLocalPairing() {
         stopAuthSyncWatcher()
+        delayedAuthSyncScheduler.cancel()
         stopPairingWatcher()
         stopRenewalTimer()
         executionCoordinator.stop()
@@ -1259,14 +1267,27 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
     }
 
     private fun scheduleCoalescedAuthSync(bypassBackoff: Boolean = false) {
-        val gateWaitMs = if (bypassBackoff) {
-            0L
+        if (bypassBackoff) {
+            delayedAuthSyncScheduler.cancel()
         } else {
-            backoffController.maxRemainingDelayMillis(AuthBackoffOps.AUTH_SYNC_OPS)
-        }
-        if (gateWaitMs > 0L) {
-            evaluateAuthSyncWatcher()
-            return
+            val gateWaitMs = backoffController.maxRemainingDelayMillis(AuthBackoffOps.AUTH_SYNC_OPS)
+            if (gateWaitMs > 0L) {
+                if (authCoordinator.state.value == WorkerAuthState.PAIRED) {
+                    evaluateAuthSyncWatcher()
+                } else if (!cleared && isForeground && monitoringEnabled.value &&
+                    state.value == ConnectivityState.CONNECTED
+                ) {
+                    delayedAuthSyncScheduler.schedule(viewModelScope, gateWaitMs) {
+                        if (!cleared && isForeground && monitoringEnabled.value &&
+                            state.value == ConnectivityState.CONNECTED
+                        ) {
+                            scheduleCoalescedAuthSync()
+                        }
+                    }
+                }
+                return
+            }
+            delayedAuthSyncScheduler.cancel()
         }
         synchronized(authJobLock) {
             if (cleared || state.value != ConnectivityState.CONNECTED || !monitoringEnabled.value) return
@@ -1583,6 +1604,7 @@ class CoordinatorConnectivityViewModel(application: Application) : AndroidViewMo
         isForeground = false
         stopPairingWatcher()
         stopAuthSyncWatcher()
+        delayedAuthSyncScheduler.cancel()
         stopRenewalTimer()
         wsManager.stop(resetState = true)
         cancelAuthWork()

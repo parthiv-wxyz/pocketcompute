@@ -80,10 +80,14 @@ class RateLimitBackoffTest {
     @Test
     fun parseRetryAfterSecondsAcceptsOnlyNonNegativeIntegersCappedAt120() {
         assertEquals(0L, parseRetryAfterSeconds("0"))
+        assertEquals(0L, parseRetryAfterSeconds("000000000000000"))
+        assertEquals(1L, parseRetryAfterSeconds("0000000000001"))
         assertEquals(5L, parseRetryAfterSeconds("5"))
         assertEquals(42L, parseRetryAfterSeconds(" 42 "))
         assertEquals(120L, parseRetryAfterSeconds("120"))
+        assertEquals(120L, parseRetryAfterSeconds("000000000000120"))
         assertEquals(120L, parseRetryAfterSeconds("999"))
+        assertEquals(120L, parseRetryAfterSeconds("000000000000999"))
         assertEquals(120L, parseRetryAfterSeconds("99999999999999999999999999999"))
 
         assertNull(parseRetryAfterSeconds(null))
@@ -409,11 +413,106 @@ class RateLimitBackoffTest {
     }
 
     @Test
+    fun challengeSoftRejectionDoesNotResetChallengeBackoff() = runBlocking {
+        val now = Instant.parse("2026-12-30T14:00:00Z")
+        val nowMs = 100_000L
+        val backoff = OperationBackoffController(clockMillis = { nowMs }, jitterMillis = { 0L })
+        val kp = generateP256KeyPair()
+        val store = seededStore(kp, now.plus(Duration.ofHours(2)).toString())
+        var step = 0
+
+        val coord = WorkerAuthCoordinator(
+            store = store,
+            client = WorkerPairingClient(
+                endpointBaseUrl = "http://127.0.0.1:8000",
+                transport = AuthorizedHttpTransport { _, _, body, _, _, _ ->
+                    step += 1
+                    val nonce = JSONObject(body!!).getString("nonce")
+                    if (step == 1) {
+                        AuthHttpResponse(429, errorJson("rate_limit_exceeded", "Too many requests"), retryAfterSeconds = 10L)
+                    } else if (step == 2) {
+                        // HTTP 200 but stale timestamp (>300s skew) -> soft rejection, NOT Verified!
+                        val staleTime = now.minus(Duration.ofMinutes(15)).toString()
+                        AuthHttpResponse(200, challengeResponseJson(kp, nonce, issuedAtUtc = staleTime).toString())
+                    } else {
+                        AuthHttpResponse(200, challengeResponseJson(kp, nonce, issuedAtUtc = now.toString()).toString())
+                    }
+                },
+                clock = { now },
+            ),
+            displayName = "Infinix",
+            agentVersion = "0.1.0",
+            clock = { now },
+            requireCoordinatorIdentityVerification = true,
+            backoffController = backoff,
+        )
+
+        // Step 1: 429 records 10s challenge backoff.
+        assertIs<CoordinatorVerifyResult.TransientError>(coord.verifyCoordinatorIdentity())
+        assertEquals(10_000L, backoff.remainingDelayMillis(AuthBackoffOps.CHALLENGE, nowMs))
+
+        // Step 2: HTTP 200 with stale timestamp MUST NOT reset challenge backoff.
+        assertIs<CoordinatorVerifyResult.IdentityMismatch>(coord.verifyCoordinatorIdentity())
+        assertEquals(10_000L, backoff.remainingDelayMillis(AuthBackoffOps.CHALLENGE, nowMs))
+
+        // Step 3: Valid signed challenge DOES reset challenge backoff.
+        assertIs<CoordinatorVerifyResult.Ok>(coord.verifyCoordinatorIdentity())
+        assertEquals(0L, backoff.remainingDelayMillis(AuthBackoffOps.CHALLENGE, nowMs))
+    }
+
+    @Test
+    fun delayedAuthSyncSchedulerRunsOnceAfterBackoffAndCancelsImmediately() = runBlocking {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val scheduledDelay = kotlinx.coroutines.CompletableDeferred<Long>()
+        val runs = java.util.concurrent.atomic.AtomicInteger(0)
+        val scheduler = DelayedAuthSyncScheduler(
+            delayFn = { ms ->
+                scheduledDelay.complete(ms)
+                gate.await()
+            },
+        )
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            // Multiple signals during backoff coalesce into ONE delayed sync.
+            assertTrue(scheduler.schedule(scope, 5_000L) { runs.incrementAndGet() })
+            assertFalse(scheduler.schedule(scope, 5_000L) { runs.incrementAndGet() })
+            assertEquals(5_000L, scheduledDelay.await())
+            assertEquals(0, runs.get())
+
+            gate.complete(Unit)
+            val ran = kotlinx.coroutines.CompletableDeferred<Unit>()
+            // Wait deterministically for completion via join.
+            scheduler.awaitCurrent()
+            assertEquals(1, runs.get())
+            ran.complete(Unit)
+
+            // Cancel prevents pending sync from running (e.g., revocation bypass or disconnect).
+            val cancelGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val cancelStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val cancelScheduler = DelayedAuthSyncScheduler(
+                delayFn = {
+                    cancelStarted.complete(Unit)
+                    cancelGate.await()
+                },
+            )
+            assertTrue(cancelScheduler.schedule(scope, 60_000L) { runs.incrementAndGet() })
+            cancelStarted.await()
+            cancelScheduler.cancel()
+            cancelScheduler.awaitCurrent()
+            assertEquals(1, runs.get())
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
     fun cancellableDelayCancelsPromptlyDuringBackoff() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
         val job = async {
+            started.complete(Unit)
             delay(60_000L)
         }
-        delay(20L)
+        started.await()
         job.cancel()
         var cancelled = false
         try {

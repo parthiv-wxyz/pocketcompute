@@ -46,9 +46,10 @@ def parse_retry_after_seconds(raw: str | None) -> int | None:
     trimmed = raw.strip()
     if not trimmed or not all("0" <= ch <= "9" for ch in trimmed):
         return None
-    if len(trimmed) > 12:
+    digits = trimmed.lstrip("0") or "0"
+    if len(digits) > 12:
         return MAX_RETRY_AFTER_SECONDS
-    return min(int(trimmed), MAX_RETRY_AFTER_SECONDS)
+    return min(int(digits), MAX_RETRY_AFTER_SECONDS)
 
 
 def is_transient_http_status(status_code: int) -> bool:
@@ -360,29 +361,48 @@ class WindowsLocalWorker:
         return True
 
     def _wait_with_heartbeat(self, wait_seconds: float, *, status_during_wait: str = "busy") -> bool:
-        """Wait cancellably for wait_seconds while keeping 15s heartbeats alive."""
-        remaining = max(0.0, wait_seconds)
+        """Wait cancellably up to an absolute deadline while keeping 15s heartbeats alive.
+
+        Propagates CoordinatorIdentityError and non-transient RuntimeError (e.g., HTTP 401/403)
+        so callers abort retry cleanly without spinning or crashing run_loop().
+        """
         heartbeat_interval = 15.0
-        while remaining > 0.0:
+        now = time.monotonic()
+        wait_deadline = now + max(0.0, wait_seconds)
+        next_hb_at = (
+            self._last_heartbeat_mono + heartbeat_interval
+            if self._last_heartbeat_mono > 0.0
+            else now + heartbeat_interval
+        )
+        while True:
             if self.stop_event.is_set():
                 return True
-            if self._last_heartbeat_mono > 0.0 and (time.monotonic() - self._last_heartbeat_mono) >= heartbeat_interval:
-                if self._backoff.remaining_delay("heartbeat") == 0.0:
+            now = time.monotonic()
+            remaining = wait_deadline - now
+            if remaining <= 0.0:
+                return self.stop_event.is_set()
+            if now >= next_hb_at:
+                hb_backoff = self._backoff.remaining_delay("heartbeat")
+                if hb_backoff == 0.0:
                     try:
-                        self.send_heartbeat(status_during_wait)
-                    except (CoordinatorIdentityError, RuntimeError, urllib.error.URLError, TimeoutError, OSError, ValueError):
-                        pass
-            if self._last_heartbeat_mono > 0.0:
-                until_hb = max(0.0, heartbeat_interval - (time.monotonic() - self._last_heartbeat_mono))
-                slice_s = min(remaining, until_hb) if until_hb > 0.0 else min(remaining, 1.0)
-            else:
-                slice_s = min(remaining, heartbeat_interval)
-            if slice_s <= 0.0:
-                slice_s = min(remaining, 0.5)
+                        sent = self.send_heartbeat(status_during_wait)
+                    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                        logger.warning("Heartbeat failed during result retry wait: %s", exc)
+                        sent = False
+                    now = time.monotonic()
+                    remaining = wait_deadline - now
+                    if remaining <= 0.0:
+                        return self.stop_event.is_set()
+                    if sent:
+                        next_hb_at = now + heartbeat_interval
+                    else:
+                        next_hb_at = now + max(heartbeat_interval, self._backoff.remaining_delay("heartbeat"))
+                else:
+                    next_hb_at = now + hb_backoff
+            until_hb = max(0.0, next_hb_at - time.monotonic())
+            slice_s = min(remaining, until_hb) if until_hb > 0.0 else min(remaining, heartbeat_interval)
             if self._wait_fn(slice_s):
                 return True
-            remaining -= slice_s
-        return self.stop_event.is_set()
 
     def _result_deadline_monotonic(
         self,
@@ -424,13 +444,21 @@ class WindowsLocalWorker:
     ) -> dict[str, Any] | None:
         task_id = str(assignment["task_id"])
         work_unit_id = str(assignment["work_unit_id"])
+        def _wait_for_retry(seconds: float) -> bool:
+            try:
+                return self._wait_with_heartbeat(seconds)
+            except (CoordinatorIdentityError, RuntimeError) as exc:
+                self.invalidate_verification_cache()
+                logger.warning("Aborting result retry after auth/identity failure during heartbeat: %s", exc)
+                return True
+
         while not self.stop_event.is_set():
             challenge_wait = self._backoff.remaining_delay("challenge")
             if challenge_wait > 0.0:
                 if time.monotonic() + challenge_wait >= deadline_mono:
                     logger.warning("Result retry window expired during challenge backoff task_id=%s unit_id=%s", task_id, work_unit_id)
                     return None
-                if self._wait_with_heartbeat(challenge_wait):
+                if _wait_for_retry(challenge_wait):
                     return None
                 continue
             try:
@@ -442,7 +470,7 @@ class WindowsLocalWorker:
                 if time.monotonic() + wait_s >= deadline_mono:
                     logger.warning("Result retry window expired verifying coordinator task_id=%s unit_id=%s", task_id, work_unit_id)
                     return None
-                if self._wait_with_heartbeat(wait_s):
+                if _wait_for_retry(wait_s):
                     return None
                 continue
 
@@ -451,7 +479,7 @@ class WindowsLocalWorker:
                 if time.monotonic() + result_wait >= deadline_mono:
                     logger.warning("Result retry window expired during result backoff task_id=%s unit_id=%s", task_id, work_unit_id)
                     return None
-                if self._wait_with_heartbeat(result_wait):
+                if _wait_for_retry(result_wait):
                     return None
                 continue
 
@@ -468,7 +496,7 @@ class WindowsLocalWorker:
                 if time.monotonic() + wait_s >= deadline_mono:
                     logger.warning("Result retry window expired after transport error task_id=%s unit_id=%s", task_id, work_unit_id)
                     return None
-                if self._wait_with_heartbeat(wait_s):
+                if _wait_for_retry(wait_s):
                     return None
                 continue
 
@@ -484,7 +512,7 @@ class WindowsLocalWorker:
                     logger.warning("Result retry window expired after HTTP %s task_id=%s unit_id=%s", r_status, task_id, work_unit_id)
                     return None
                 logger.warning("Result submit returned HTTP %s; retrying in %.2fs", r_status, wait_s)
-                if self._wait_with_heartbeat(wait_s):
+                if _wait_for_retry(wait_s):
                     return None
                 continue
             if r_status in (401, 403):

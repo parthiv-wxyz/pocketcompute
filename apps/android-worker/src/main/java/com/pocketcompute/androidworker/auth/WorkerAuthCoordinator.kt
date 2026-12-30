@@ -970,10 +970,7 @@ class WorkerAuthCoordinator(
         val nonce = challengeNonceGenerator()
         val result = client.requestAuthChallenge(nonce)
         val challenge = when (result) {
-            is AuthApiResult.Success -> {
-                backoffController.recordSuccess(AuthBackoffOps.CHALLENGE)
-                result.value
-            }
+            is AuthApiResult.Success -> result.value
             is AuthApiResult.Failure -> {
                 val err = result.error
                 return if (err.statusCode == 404 || err.statusCode == 405) {
@@ -1010,6 +1007,7 @@ class WorkerAuthCoordinator(
             )
         ) {
             is IdentityVerificationResult.Verified -> {
+                backoffController.recordSuccess(AuthBackoffOps.CHALLENGE)
                 _coordinatorIdentityMismatch.value = false
                 ChallengeCheckResult.Verified(verification.pin)
             }

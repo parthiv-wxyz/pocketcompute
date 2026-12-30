@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 import time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -88,10 +89,14 @@ def _make_worker(identity: CoordinatorIdentity, **kwargs: Any) -> WindowsLocalWo
 
 def test_parse_retry_after_seconds_strict_and_capped() -> None:
     assert parse_retry_after_seconds("0") == 0
+    assert parse_retry_after_seconds("000000000000000") == 0
+    assert parse_retry_after_seconds("0000000000001") == 1
     assert parse_retry_after_seconds("5") == 5
     assert parse_retry_after_seconds(" 42 ") == 42
     assert parse_retry_after_seconds("120") == 120
+    assert parse_retry_after_seconds("000000000000120") == 120
     assert parse_retry_after_seconds("999") == 120
+    assert parse_retry_after_seconds("000000000000999") == 120
     assert parse_retry_after_seconds("9" * 40) == 120
 
     for bad in (None, "", "   ", "-1", "+5", "1.5", "5s", "Wed, 21 Oct 2015 07:28:00 GMT", "5\r\nX: y"):
@@ -188,6 +193,7 @@ def test_windows_worker_429_on_result_retries_same_payload_and_handles_duplicate
     identity = _make_identity()
     worker = _make_worker(identity, use_spawn_once_baseline=True)
     now = [200.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     worker._backoff = OperationBackoff(clock=lambda: now[0], jitter_fn=lambda _b: 0.0)
     waited: list[float] = []
     worker._wait_fn = lambda secs: (waited.append(secs), now.__setitem__(0, now[0] + secs), False)[2]
@@ -282,6 +288,14 @@ def test_windows_worker_429_on_challenge_handlers_heartbeat_and_bad_sig(monkeypa
 def test_windows_worker_run_loop_cancels_promptly_during_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     identity = _make_identity()
     worker = _make_worker(identity)
+    entered_backoff = threading.Event()
+    real_wait = worker.stop_event.wait
+
+    def tracking_wait(timeout: float | None = None) -> bool:
+        entered_backoff.set()
+        return real_wait(timeout)
+
+    monkeypatch.setattr(worker.stop_event, "wait", tracking_wait)
 
     def fake_http(method: str, path: str, *, body: dict[str, Any] | None = None, bearer_token: str | None = None):
         if path == "/api/v1/auth/challenge":
@@ -298,7 +312,7 @@ def test_windows_worker_run_loop_cancels_promptly_during_backoff(monkeypatch: py
     monkeypatch.setattr(worker, "_http_json_full", fake_http)
     thread = threading.Thread(target=worker.run_loop, daemon=True)
     thread.start()
-    time.sleep(0.25)
+    assert entered_backoff.wait(timeout=5.0), "worker never entered backoff wait"
     worker.stop_event.set()
     start = time.monotonic()
     thread.join(timeout=2.0)
@@ -362,16 +376,67 @@ def test_windows_heartbeats_continue_during_result_retry_and_cancel_stops_wait(m
     assert len(heartbeats) >= 2
     assert all(s == "busy" for s in heartbeats)
 
-    # Shutdown cancels wait immediately.
-    real_wait_calls: list[float] = []
-    worker._wait_fn = lambda s: (real_wait_calls.append(s), worker.stop_event.wait(s))[1]
+    # Shutdown cancels wait immediately (event-driven, zero fixed sleep).
+    entered_wait = threading.Event()
+    worker._wait_fn = lambda s: (entered_wait.set(), worker.stop_event.wait(s))[1]
     worker.stop_event.clear()
     worker._last_heartbeat_mono = mono[0]
-    t = threading.Thread(target=lambda: (time.sleep(0.1), worker.stop_event.set()), daemon=True)
+    t = threading.Thread(target=lambda: (entered_wait.wait(timeout=5.0), worker.stop_event.set()), daemon=True)
     t.start()
     start_real = __import__("time").perf_counter()
     assert worker._wait_with_heartbeat(60.0) is True
     assert (__import__("time").perf_counter() - start_real) < 1.5
+
+
+def test_windows_failing_heartbeat_does_not_spin_and_obeys_absolute_wait_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    identity = _make_identity()
+    worker = _make_worker(identity)
+    mono = [200.0]
+    hb_attempts: list[float] = []
+
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+    worker._last_heartbeat_mono = 185.0  # due immediately at t=200
+
+    def slow_failing_hb(_status: str = "available") -> bool:
+        hb_attempts.append(mono[0])
+        mono[0] += 5.0  # simulate 5s timeout inside send_heartbeat
+        raise urllib.error.URLError("temporary network glitch")
+
+    monkeypatch.setattr(worker, "send_heartbeat", slow_failing_hb)
+    worker._wait_fn = lambda secs: (mono.__setitem__(0, mono[0] + secs), False)[1]
+
+    cancelled = worker._wait_with_heartbeat(20.0, status_during_wait="busy")
+    assert cancelled is False
+    # Must NOT overrun wait deadline (200 + 20 = 220s) even though send_heartbeat spent 5s.
+    assert mono[0] <= 220.5
+    # Must NOT spin every 1s on failing heartbeat (at most 2 attempts over 20s at 15s spacing!).
+    assert len(hb_attempts) <= 2, f"hb_attempts={hb_attempts}"
+
+
+def test_windows_heartbeat_401_or_identity_error_ends_result_retry_without_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    identity = _make_identity()
+    for exc_factory in (
+        lambda: CoordinatorIdentityError("pin mismatch"),
+        lambda: RuntimeError("Heartbeat failed with HTTP 401"),
+    ):
+        worker = _make_worker(identity)
+        mono = [300.0]
+        monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+        worker._last_heartbeat_mono = 280.0  # due immediately
+        monkeypatch.setattr(worker, "verify_coordinator_identity", lambda force=False: None)
+        monkeypatch.setattr(worker, "send_heartbeat", lambda _s="available", ef=exc_factory: (_ for _ in ()).throw(ef()))
+        monkeypatch.setattr(worker, "_http_json_full", lambda *_a, **_kw: (429, {"error": {"code": "rate_limit_exceeded"}}, 20))
+        worker._wait_fn = lambda secs: (mono.__setitem__(0, mono[0] + secs), False)[1]
+
+        assignment = {"task_id": "t1", "work_unit_id": "u1"}
+        body = {"status": "completed", "task_id": "t1", "work_unit_id": "u1"}
+        hb_calls: list[int] = []
+        orig_hb = worker.send_heartbeat
+        monkeypatch.setattr(worker, "send_heartbeat", lambda _s="available": (hb_calls.append(1), orig_hb(_s))[1])
+        res = worker._submit_result_with_retry(assignment=assignment, body=body, deadline_mono=400.0)
+        assert res is None
+        assert len(hb_calls) == 1, f"expected immediate abort on auth/identity failure, got {len(hb_calls)} heartbeats"
+        assert worker._last_verified_at is None
 
 
 def test_windows_result_deadline_immune_to_local_clock_skew() -> None:

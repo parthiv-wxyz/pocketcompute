@@ -458,6 +458,10 @@ class WorkerExecutionCoordinator(
             canExecute()
         ) {
             val nowMs = clockMillis()
+            if (nowMs >= deadlineMs) {
+                setStatusMessage("Result retry window expired")
+                return null
+            }
             val challengeWait = backoffController.remainingDelayMillis(AuthBackoffOps.CHALLENGE, nowMs)
             if (challengeWait > 0L) {
                 if (nowMs + challengeWait >= deadlineMs) {
@@ -465,6 +469,10 @@ class WorkerExecutionCoordinator(
                     return null
                 }
                 delayFn(challengeWait)
+                if (clockMillis() >= deadlineMs) {
+                    setStatusMessage("Result retry window expired after wait")
+                    return null
+                }
                 continue
             }
             val verifyBeforeSubmit = ensureCoordinatorVerified()
@@ -487,10 +495,18 @@ class WorkerExecutionCoordinator(
                 }
                 setTransientMessage("Coordinator verification throttled; retrying result submit")
                 delayFn(waitMs)
+                if (clockMillis() >= deadlineMs) {
+                    setStatusMessage("Result retry window expired after verification wait")
+                    return null
+                }
                 continue
             }
 
             val resultWaitNow = clockMillis()
+            if (resultWaitNow >= deadlineMs) {
+                setStatusMessage("Result retry window expired before submit")
+                return null
+            }
             val resultWait = backoffController.remainingDelayMillis(OP_RESULT, resultWaitNow)
             if (resultWait > 0L) {
                 if (resultWaitNow + resultWait >= deadlineMs) {
@@ -498,6 +514,10 @@ class WorkerExecutionCoordinator(
                     return null
                 }
                 delayFn(resultWait)
+                if (clockMillis() >= deadlineMs) {
+                    setStatusMessage("Result retry window expired after throttle wait")
+                    return null
+                }
                 continue
             }
 
@@ -542,6 +562,10 @@ class WorkerExecutionCoordinator(
                 }
                 setTransientMessage("Result submit throttled (HTTP ${exc.httpStatus}); retrying")
                 delayFn(waitMs)
+                if (clockMillis() >= deadlineMs) {
+                    setStatusMessage("Result retry window expired after HTTP ${exc.httpStatus} wait")
+                    return null
+                }
             } catch (exc: IOException) {
                 synchronized(lock) { lastVerifiedAtMillis = null }
                 val failNow = clockMillis()
@@ -552,6 +576,10 @@ class WorkerExecutionCoordinator(
                 }
                 setTransientMessage("Result submit transport error; retrying")
                 delayFn(waitMs)
+                if (clockMillis() >= deadlineMs) {
+                    setStatusMessage("Result retry window expired after transport wait")
+                    return null
+                }
             }
         }
         return null

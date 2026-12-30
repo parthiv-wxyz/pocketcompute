@@ -269,11 +269,11 @@ class ExecutionBackoff429Test {
                 delayFn = { ms -> nowMs += ms },
             )
             exec.start(scope)
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (submitStatuses.isEmpty() && System.currentTimeMillis() < deadline) {
-                delay(20L)
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (submitStatuses.isEmpty() || exec.completedUnits.value < 1) {
+                    delay(10L)
+                }
             }
-            delay(100L)
             assertEquals(listOf("completed"), submitStatuses)
             assertEquals(1, exec.completedUnits.value)
             assertEquals(0, exec.failedUnits.value)
@@ -457,11 +457,11 @@ class ExecutionBackoff429Test {
                 delayFn = { ms -> nowMs += ms },
             )
             exec.start(scope)
-            val deadline1 = System.currentTimeMillis() + 5_000L
-            while (claimStep.get() < 2 && System.currentTimeMillis() < deadline1) {
-                delay(20L)
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (claimStep.get() < 2 || exec.message.value != "Ready for registered CPU workloads") {
+                    delay(10L)
+                }
             }
-            delay(40L)
             // After 429 followed by successful verify + empty 200 claim, stale 429 message MUST be cleared.
             assertEquals("Ready for registered CPU workloads", exec.message.value)
 
@@ -518,5 +518,195 @@ class ExecutionBackoff429Test {
         assertTrue(execReading in monoBefore..monoAfter, "exec clock=$execReading not in monotonic range $monoBefore..$monoAfter")
         // Sanity check: monotonic uptime millis differs from epoch wall millis (since year 1970).
         assertTrue(kotlin.math.abs(wallMs - execReading) > 1_000_000_000L)
+    }
+
+    @Test
+    fun deepSleepDuringBackoffStopsResultRetryPastLeaseAndExpiresVerificationCache() = runBlocking {
+        var bootMs = 1_000_000L
+        val backoff = OperationBackoffController(clockMillis = { bootMs }, jitterMillis = { 0L })
+        val verifyCalls = AtomicInteger(0)
+        val submitCalls = AtomicInteger(0)
+        val completedOrStopped = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var claimed = false
+
+        val transport = AuthorizedHttpTransport { _, url, _, _, _, _ ->
+            when {
+                url.endsWith("/handlers") -> AuthHttpResponse(200, JSONObject().put("accepted_handlers", org.json.JSONArray()).toString())
+                url.endsWith("/api/v1/work/claim") -> {
+                    if (!claimed) {
+                        claimed = true
+                        AuthHttpResponse(200, wordCountAssignmentJson(timeoutSeconds = 60))
+                    } else {
+                        AuthHttpResponse(200, JSONObject().put("assignment", JSONObject.NULL).toString())
+                    }
+                }
+                url.endsWith("/api/v1/work/progress") -> AuthHttpResponse(
+                    200,
+                    JSONObject().put("accepted", true).put("status", "RUNNING").put("cancelled", false).toString(),
+                )
+                url.endsWith("/api/v1/work/result") -> {
+                    submitCalls.incrementAndGet()
+                    AuthHttpResponse(429, error429(), retryAfterSeconds = 0L)
+                }
+                else -> error("Unexpected url=$url")
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val exec = WorkerExecutionCoordinator(
+                client = WorkerWorkloadClient("http://127.0.0.1:8000", transport),
+                nodeIdProvider = { "android-node-1" },
+                accessTokenProvider = { "tok-1" },
+                canExecute = { true },
+                verifyCoordinator = {
+                    verifyCalls.incrementAndGet()
+                    CoordinatorVerifyResult.Ok
+                },
+                pollIntervalMillis = 50L,
+                clockMillis = { bootMs },
+                backoffController = backoff,
+                delayFn = {
+                    // Simulate device deep sleep of 120s during the 2s backoff wait (past 60s lease!).
+                    bootMs += 120_000L
+                    completedOrStopped.complete(Unit)
+                },
+            )
+            exec.start(scope)
+            kotlinx.coroutines.withTimeout(5_000L) { completedOrStopped.await() }
+            // Wait until post-sleep loop records expiry message (zero fixed sleep).
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (exec.message.value?.contains("expired") != true) {
+                    delay(10L)
+                }
+            }
+            // Must NOT retry submitResult after waking past the lease deadline, and must NOT report execution_failed!
+            assertEquals(1, submitCalls.get())
+            assertEquals(0, exec.failedUnits.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancellingRealExecutionCoordinatorDuringBackoffStopsWithoutExtraRequests() = runBlocking {
+        var nowMs = 9_000_000L
+        val backoff = OperationBackoffController(clockMillis = { nowMs }, jitterMillis = { 0L })
+        val claimCalls = AtomicInteger(0)
+        val enteredBackoff = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val neverComplete = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        val transport = AuthorizedHttpTransport { _, url, _, _, _, _ ->
+            when {
+                url.endsWith("/handlers") -> AuthHttpResponse(200, JSONObject().put("accepted_handlers", org.json.JSONArray()).toString())
+                url.endsWith("/api/v1/work/claim") -> {
+                    claimCalls.incrementAndGet()
+                    AuthHttpResponse(429, error429(), retryAfterSeconds = 60L)
+                }
+                else -> error("Unexpected url=$url")
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val exec = WorkerExecutionCoordinator(
+                client = WorkerWorkloadClient("http://127.0.0.1:8000", transport),
+                nodeIdProvider = { "android-node-1" },
+                accessTokenProvider = { "tok-1" },
+                canExecute = { true },
+                verifyCoordinator = { CoordinatorVerifyResult.Ok },
+                pollIntervalMillis = 50L,
+                clockMillis = { nowMs },
+                backoffController = backoff,
+                delayFn = {
+                    enteredBackoff.complete(Unit)
+                    neverComplete.await() // cancellable suspend point!
+                },
+            )
+            exec.start(scope)
+            kotlinx.coroutines.withTimeout(5_000L) { enteredBackoff.await() }
+            assertEquals(1, claimCalls.get())
+            exec.stop()
+            assertEquals(1, claimCalls.get())
+            assertEquals(WorkerExecutionState.IDLE, exec.state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun deepSleepExpiresVerificationCacheAfterDelayBeforeNextSubmit() = runBlocking {
+        var bootMs = 2_000_000L
+        val backoff = OperationBackoffController(clockMillis = { bootMs }, jitterMillis = { 0L })
+        val verifyCalls = AtomicInteger(0)
+        val submitCalls = AtomicInteger(0)
+        val wokeFromDelay = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val doneSubmitting = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var claimed = false
+
+        val transport = AuthorizedHttpTransport { _, url, _, _, _, _ ->
+            when {
+                url.endsWith("/handlers") -> AuthHttpResponse(200, JSONObject().put("accepted_handlers", org.json.JSONArray()).toString())
+                url.endsWith("/api/v1/work/claim") -> {
+                    if (!claimed) {
+                        claimed = true
+                        AuthHttpResponse(200, wordCountAssignmentJson(timeoutSeconds = 120))
+                    } else {
+                        AuthHttpResponse(200, JSONObject().put("assignment", JSONObject.NULL).toString())
+                    }
+                }
+                url.endsWith("/api/v1/work/progress") -> AuthHttpResponse(
+                    200,
+                    JSONObject().put("accepted", true).put("status", "RUNNING").put("cancelled", false).toString(),
+                )
+                url.endsWith("/api/v1/work/result") -> {
+                    val n = submitCalls.incrementAndGet()
+                    if (n == 1) {
+                        AuthHttpResponse(429, error429(), retryAfterSeconds = 0L)
+                    } else {
+                        doneSubmitting.complete(Unit)
+                        AuthHttpResponse(
+                            200,
+                            JSONObject()
+                                .put("accepted", true)
+                                .put("task_status", "COMPLETED")
+                                .put("unit_status", "COMPLETED")
+                                .put("attempt_status", "COMPLETED")
+                                .put("message", "accepted")
+                                .toString(),
+                        )
+                    }
+                }
+                else -> error("Unexpected url=$url")
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val exec = WorkerExecutionCoordinator(
+                client = WorkerWorkloadClient("http://127.0.0.1:8000", transport),
+                nodeIdProvider = { "android-node-1" },
+                accessTokenProvider = { "tok-1" },
+                canExecute = { true },
+                verifyCoordinator = {
+                    verifyCalls.incrementAndGet()
+                    CoordinatorVerifyResult.Ok
+                },
+                pollIntervalMillis = 50L,
+                clockMillis = { bootMs },
+                backoffController = backoff,
+                delayFn = {
+                    // Simulate 35s deep sleep (>30s verifyCacheMillis, <120s lease).
+                    bootMs += 35_000L
+                    wokeFromDelay.complete(Unit)
+                },
+            )
+            exec.start(scope)
+            kotlinx.coroutines.withTimeout(5_000L) { doneSubmitting.await() }
+            assertEquals(2, submitCalls.get())
+            assertTrue(verifyCalls.get() >= 2, "expected re-verification after deep sleep, got ${verifyCalls.get()}")
+        } finally {
+            scope.cancel()
+        }
     }
 }

@@ -1,5 +1,10 @@
 package com.pocketcompute.androidworker.auth
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 const val MAX_RETRY_AFTER_SECONDS: Long = 120L
@@ -41,12 +46,9 @@ fun parseRetryAfterSeconds(raw: String?): Long? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
     if (!trimmed.all { it in '0'..'9' }) return null
-    val parsed = try {
-        trimmed.toLong()
-    } catch (_: NumberFormatException) {
-        return MAX_RETRY_AFTER_SECONDS
-    }
-    return parsed.coerceAtMost(MAX_RETRY_AFTER_SECONDS)
+    val digits = trimmed.trimStart('0').ifEmpty { "0" }
+    if (digits.length > 12) return MAX_RETRY_AFTER_SECONDS
+    return digits.toLong().coerceAtMost(MAX_RETRY_AFTER_SECONDS)
 }
 
 fun isTransientHttpStatus(statusCode: Int): Boolean =
@@ -127,5 +129,58 @@ class OperationBackoffController(
 
     fun resetAll() = synchronized(lock) {
         states.clear()
+    }
+}
+
+/**
+ * Schedules at most one delayed, cancellable auth-sync retry when a non-revocation signal
+ * arrives while backoff is active (e.g., WS session_renewed while AUTHENTICATED).
+ */
+class DelayedAuthSyncScheduler(
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    private val lock = Any()
+    private var pendingJob: Job? = null
+
+    fun schedule(
+        scope: CoroutineScope,
+        delayMillis: Long,
+        action: suspend () -> Unit,
+    ): Boolean {
+        val waitMs = delayMillis.coerceAtLeast(0L)
+        synchronized(lock) {
+            if (pendingJob?.isActive == true) return false
+            lateinit var job: Job
+            job = scope.launch(Dispatchers.IO) {
+                if (waitMs > 0L) {
+                    delayFn(waitMs)
+                }
+                synchronized(lock) {
+                    if (pendingJob === job) pendingJob = null
+                }
+                action()
+            }
+            pendingJob = job
+            job.invokeOnCompletion {
+                synchronized(lock) {
+                    if (pendingJob === job) pendingJob = null
+                }
+            }
+            return true
+        }
+    }
+
+    fun cancel() {
+        val toCancel = synchronized(lock) {
+            val existing = pendingJob
+            pendingJob = null
+            existing
+        }
+        toCancel?.cancel()
+    }
+
+    suspend fun awaitCurrent() {
+        val job = synchronized(lock) { pendingJob }
+        job?.join()
     }
 }
