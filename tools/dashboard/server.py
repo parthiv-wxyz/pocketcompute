@@ -259,7 +259,7 @@ class LocalWindowsWorkerController:
                     node_id=node_id,
                     access_token=access_token,
                     pinned_fingerprint_sha256=fp,
-                    poll_interval_seconds=0.5,
+                    poll_interval_seconds=2.0,
                 )
             )
             self._worker = worker
@@ -284,10 +284,11 @@ class LocalWindowsWorkerController:
                 now_mono = time.monotonic()
                 if now_mono - last_hb_mono >= 15.0:
                     try:
-                        worker.send_heartbeat("available")
-                        with self._lock:
-                            self._last_heartbeat = _utc_iso()
-                        last_hb_mono = now_mono
+                        hb_ok = worker.send_heartbeat("available")
+                        if hb_ok:
+                            with self._lock:
+                                self._last_heartbeat = _utc_iso()
+                            last_hb_mono = now_mono
                     except Exception as exc:
                         with self._lock:
                             self._last_error = f"Heartbeat error: {type(exc).__name__}"
@@ -302,9 +303,9 @@ class LocalWindowsWorkerController:
                 except Exception as exc:
                     with self._lock:
                         self._last_error = str(exc)[:180]
-                    worker.stop_event.wait(1.5)
+                    worker.stop_event.wait(max(1.5, worker.recommended_wait_seconds()))
                     continue
-                worker.stop_event.wait(0.5)
+                worker.stop_event.wait(worker.recommended_wait_seconds())
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)[:180]
