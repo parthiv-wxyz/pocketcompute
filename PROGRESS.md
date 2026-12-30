@@ -640,3 +640,33 @@ Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
   restart; restart only dashboard PID `11348` (`:8090`) to load the updated
   server/UI code.
 - **Remote CI:** Not pushed.
+
+## Stage 4.3 — Physical Cross-Device Verification & Controlled Benchmarking (2026-12-30)
+
+- **Scope:** Verified real physical execution of `pocketcompute.text.wordcount@1.0.0`
+  across `android`, `windows`, and `distributed` modes on live coordinator
+  (`PID 5236`, `:8000`/`:8001`), dashboard (`PID 11272`, `:8090`, in-page admin
+  token), Windows reusable pool worker (`windows-dashboard-local`), and physical
+  **Infinix X6815B** (`0788731237162842`, Android 12 / API 31, ARM64).
+- **Historical evidence preserved (excluded from Stage 4.3 stats):**
+  `task-00906acdc46e4d5e98a4` (`4` Android / `1` Windows, `5/5`,
+  `sha256:7d69e6f693678f893c1321124cd9c011a5bc54e2bf4030bcda20c0e105ad4e56`).
+- **Sherlock controlled benchmarks (`19,972` B, `5` units, 1 warm-up + 3 measured/mode;
+  12/12 `COMPLETED`, `0` retries, `0` failures, exact reference hash match):**
+  - Android-only: median **`2,300.55 ms`** (mean `2,208.52`, min `2,003.81`, max `2,321.20`).
+  - Windows-only: median **`2,038.52 ms`** (mean `2,593.96`, min `1,906.21`, max `3,837.14`).
+  - Distributed: median **`1,901.41 ms`** (mean `8,207.71`, min `1,741.56`, max `20,980.16`).
+  - Median speedups: `dist/android = 1.21×`, `dist/windows = 1.072×`, `windows/android = 1.129×`.
+  - Actual CPU compute remained `22–26 ms` (Windows) and `501–733 ms` (Android);
+    multi-second Windows-involved tail spikes (`16.7–46.7 s`) occurred outside
+    compute (`duration_ms=4–7 ms`) and are documented honestly in
+    `STAGE_4_3_VERIFICATION.md`.
+- **Iris CSV (`4,551` B, `4` units):** all 3 modes matched independent reference
+  `sha256:02d0bff45d5a17dfda02a0df795249a286d1a111dfb640c23804585e281a29d3`
+  (`android` `1,642.97 ms`, `windows` `16,685.43 ms`, `distributed` `18,340.61 ms`
+  where Android claimed `4/4`).
+- **Verification:** Android `124` JVM tests + debug APK (`BUILD SUCCESSFUL in 17s`);
+  Python `313 passed, 1 warning in 187.74s`; `compileall`, `pip check`,
+  `git diff --check` all exit `0`.
+- **Full report & Stage 5 assessment:** `STAGE_4_3_VERIFICATION.md`.
+- **Remote CI:** Not pushed.
