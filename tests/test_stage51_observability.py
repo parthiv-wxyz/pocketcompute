@@ -102,10 +102,16 @@ def test_trace_lifecycle_auth_restart_and_consistency(tmp_path: Path) -> None:
         assert create.status_code == 201
         task_id = create.json()["task"]["task_id"]
 
-        # Trace endpoint enforces authentication and 404.
+        # Trace endpoint enforces authentication, rejects worker Bearer tokens, rejects non-loopback, validates limit, and 404.
         assert client.get(f"/api/v1/tasks/{task_id}/trace").status_code == 401
+        assert client.get(f"/api/v1/tasks/{task_id}/trace", headers={"Authorization": f"Bearer {tok}"}).status_code == 401
         assert client.get(f"/api/v1/tasks/{task_id}/trace", headers={"X-Coordinator-Token": "wrong-token"}).status_code == 401
+        assert client.get(f"/api/v1/tasks/{task_id}/trace?limit=0", headers=a_hdr).status_code == 422
+        assert client.get(f"/api/v1/tasks/{task_id}/trace?limit=5000", headers=a_hdr).status_code == 422
         assert client.get("/api/v1/tasks/task-does-not-exist/trace", headers=a_hdr).status_code == 404
+
+        with TestClient(app, base_url="http://127.0.0.1:8000", client=("192.168.1.50", 50001)) as remote_client:
+            assert remote_client.get(f"/api/v1/tasks/{task_id}/trace", headers=a_hdr).status_code == 403
 
         # Claim -> execute -> submit result.
         cl = client.post(
@@ -254,3 +260,84 @@ def test_trace_cancellation_missing_stages_privacy_and_retention(tmp_path: Path)
     with db.connection() as conn:
         cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM execution_traces").fetchone()["cnt"])
     assert cnt <= 199  # pruned on every 100th row insert
+
+
+def test_trace_non_finite_nested_metadata_v3_upgrade_and_active_retention(tmp_path: Path) -> None:
+    import math
+    import sqlite3
+
+    # 1. Non-finite floats, negative durations, and nested structures are safely rejected/clamped.
+    db_path = tmp_path / "obs_sec.sqlite3"
+    db = Database(db_path)
+    now = datetime.now(timezone.utc)
+    db.create_task_with_units(
+        task_id="task-active-1",
+        idempotency_key=None,
+        handler_id=TEXT_WORDCOUNT_HANDLER_ID,
+        handler_version=TEXT_WORDCOUNT_HANDLER_VERSION,
+        parameters_json="{}",
+        deadline_at=now + timedelta(seconds=60),
+        lease_seconds=60,
+        max_attempts=3,
+        units=[{"work_unit_id": "task-active-1-u0000", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
+        now=now,
+    )
+    db.record_execution_trace(
+        task_id="task-active-1",
+        stage="task.validated",
+        duration_ms=-5.0,
+        occurred_at=now,
+        metadata={
+            "total_units": 1,
+            "worker_duration_ms": float("nan"),
+            "progress_percent": float("inf"),
+            "reason": {"nested": "should-be-dropped"},
+        },
+    )
+    db.record_execution_trace(
+        task_id="task-active-1",
+        stage="task.persisted",
+        duration_ms=float("inf"),
+        occurred_at=now,
+        metadata={"unit_count": float("-inf")},
+    )
+    rows = db.get_task_traces("task-active-1")
+    assert rows[0]["duration_ms"] == 0.0
+    assert rows[0]["metadata"] == {"total_units": 1}
+    assert rows[1]["duration_ms"] is None
+    assert rows[1]["metadata"] is None
+    # Strict RFC 8259 JSON round-trip (allow_nan=False).
+    json.dumps(rows, allow_nan=False)
+
+    # 2. Failed trace insert does NOT corrupt existing task state.
+    assert db.record_execution_trace(task_id="non-existent-fk-task", stage="task.submitted") is None
+    assert db.get_task("task-active-1") is not None
+
+    # 3. Existing v3 DB missing execution_traces auto-creates table non-destructively.
+    with sqlite3.connect(db_path) as raw:
+        raw.execute("DROP TABLE execution_traces")
+        raw.execute("PRAGMA user_version = 3")
+        raw.commit()
+    reopened = Database(db_path)
+    assert reopened.get_schema_version() == 3
+    assert reopened.get_task("task-active-1") is not None
+    assert reopened.get_task_traces("task-active-1") == []
+
+    # 4. Retention pruning prefers terminal tasks over active tasks.
+    reopened.create_task_with_units(
+        task_id="task-term-1",
+        idempotency_key=None,
+        handler_id=TEXT_WORDCOUNT_HANDLER_ID,
+        handler_version=TEXT_WORDCOUNT_HANDLER_VERSION,
+        parameters_json="{}",
+        deadline_at=now + timedelta(seconds=60),
+        lease_seconds=60,
+        max_attempts=3,
+        units=[{"work_unit_id": "task-term-1-u0000", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
+        now=now,
+    )
+    reopened.finalize_task_completed(task_id="task-term-1", result_sha256="sha256:" + "a" * 64, summary_json="{}", now=now)
+    reopened.record_execution_trace(task_id="task-active-1", stage="task.submitted", occurred_at=now)
+    for i in range(110):
+        reopened.record_execution_trace(task_id="task-term-1", stage="work.progress", occurred_at=now + timedelta(milliseconds=i), max_rows=100)
+    assert reopened.get_task_traces("task-active-1") != []

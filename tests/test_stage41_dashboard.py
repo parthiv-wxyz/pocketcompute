@@ -597,16 +597,17 @@ def test_dashboard_admin_token_preservation_csrf_content_type_and_throttle(monke
         )
         assert code_bad_json == 400
 
-        # 3. Host, Origin, Origin: null, and Sec-Fetch-Site checks.
-        for hdrs in (
-            {"Host": "evil.example:18839", "Content-Type": "application/json"},
-            {"Host": "127.0.0.1:18839", "Origin": "https://evil.example", "Content-Type": "application/json"},
-            {"Host": "127.0.0.1:18839", "Origin": "null", "Content-Type": "application/json"},
-            {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
-            {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "same-site", "Content-Type": "application/json"},
-        ):
-            c, _, _ = _raw_post("/api/dashboard/admin-token/clear", b"{}", hdrs)
-            assert c == 403
+        # 3. Host, Origin, Origin: null, and Sec-Fetch-Site checks (repeated to guard against WinError 10053 RST).
+        for _ in range(5):
+            for hdrs in (
+                {"Host": "evil.example:18839", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Origin": "https://evil.example", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Origin": "null", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "same-site", "Content-Type": "application/json"},
+            ):
+                c, _, _ = _raw_post("/api/dashboard/admin-token/clear", b"{}", hdrs)
+                assert c == 403
 
         # same-origin & none allowed on clear.
         for sfs in ("same-origin", "none"):

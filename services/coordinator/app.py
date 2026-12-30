@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -2578,7 +2578,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         task_id: str,
         request: Request,
         coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
-        limit: int = 200,
+        limit: int = Query(default=200, ge=1, le=1000),
     ) -> dict[str, Any]:
         _require_admin_loopback(
             request,

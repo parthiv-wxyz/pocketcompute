@@ -682,5 +682,6 @@ Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
   - Uncontended queue→claim latency dominates: `windows` `625–654 ms`, `android` `842–862 ms`, `distributed` `367–394 ms`.
   - Wall medians: `windows` `1,618.64 ms` (`0` spikes), `android` `2,165.53 ms` (`1` spike `12,779.0 ms`), `distributed` `1,309.52 ms` (`1` spike `16,496.7 ms`).
 - **Full report:** `STAGE_5_1_EXECUTION_OBSERVABILITY.md`.
-- **Tests:** Added `tests/test_stage51_observability.py` (`2/2` passed); full Python suite running.
-- **Remote CI:** Not pushed (local commit on `fix/idle-429-backoff-recovery`).
+- **Tests:** Added `tests/test_stage51_observability.py` (`3/3` passed after remediation); full Python suite **`319 passed, 1 warning in 206.47s`**; Android `:app:testDebugUnitTest :app:assembleDebug` **`BUILD SUCCESSFUL in 39s`**.
+- **Final verification & security audit:** `STAGE_5_1_FINAL_VERIFICATION.md` (fixed `WinError 10053` early-POST body drain, active-task-preserving retention pruning, non-finite float / negative duration guards, and HTTP `Query` `limit` validation).
+- **Remote CI:** **NOT VERIFIED** — requires authorized push (previous PR #1 run `52797246356` on `8157650` passed Windows, failed Ubuntu hardcoded port `18610` and Android `CoordinatorConnectivityTest.kt:1099`).

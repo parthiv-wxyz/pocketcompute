@@ -1068,17 +1068,35 @@ def create_dashboard_server(
                 for k, v in extra.items():
                     self.send_header(k, v)
 
+        def _drain_body_bounded(self) -> None:
+            """Drain small unread POST bodies before sending 403/415 to avoid TCP RST (WinError 10053)."""
+            if self.command != "POST":
+                return
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return
+            if 0 < length <= _MAX_UPLOAD_REQUEST_BYTES:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+
         def _check_boundary(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if host not in allowed_hosts:
+                self._drain_body_bounded()
                 self._send_json(403, {"error": "invalid_host"})
                 return False
             origin = (self.headers.get("Origin") or "").strip().lower()
             if origin and origin not in allowed_origins:
+                self._drain_body_bounded()
                 self._send_json(403, {"error": "invalid_origin"})
                 return False
             fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if fetch_site and fetch_site not in {"same-origin", "none"}:
+                self._drain_body_bounded()
                 self._send_json(403, {"error": "invalid_fetch_site"})
                 return False
             return True
@@ -1215,12 +1233,14 @@ def create_dashboard_server(
             path = urlparse(self.path).path
             if path in ("/api/dashboard/admin-token", "/api/dashboard/admin-token/clear"):
                 if not self._is_json_content_type():
+                    self._drain_body_bounded()
                     self._send_json(415, {"error": "Content-Type must be application/json"})
                     return
             else:
                 raw_len = (self.headers.get("Content-Length") or "0").strip()
                 if raw_len not in ("", "0") and (self.headers.get("Content-Type") or "").strip():
                     if not self._is_json_content_type():
+                        self._drain_body_bounded()
                         self._send_json(415, {"error": "Content-Type must be application/json"})
                         return
             try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -2168,16 +2169,27 @@ class Database:
         """
         safe_meta: dict[str, Any] | None = None
         if metadata:
-            filtered = {
-                k: v
-                for k, v in metadata.items()
-                if k in self._TRACE_SAFE_METADATA_KEYS and isinstance(v, (int, float, bool, str))
-            }
+            filtered: dict[str, Any] = {}
+            for k, v in metadata.items():
+                if k not in self._TRACE_SAFE_METADATA_KEYS:
+                    continue
+                if isinstance(v, bool):
+                    filtered[k] = v
+                elif isinstance(v, int):
+                    filtered[k] = v
+                elif isinstance(v, float):
+                    if math.isfinite(v):
+                        filtered[k] = v
+                elif isinstance(v, str):
+                    filtered[k] = v[:80]
             if filtered:
-                # Truncate any string value to avoid leaking large text or payloads.
-                safe_meta = {k: (v[:80] if isinstance(v, str) else v) for k, v in filtered.items()}
-        encoded_meta = json.dumps(safe_meta, separators=(",", ":"), sort_keys=True) if safe_meta else None
-        rounded_dur = round(float(duration_ms), 3) if duration_ms is not None else None
+                safe_meta = filtered
+        encoded_meta = json.dumps(safe_meta, separators=(",", ":"), sort_keys=True, allow_nan=False) if safe_meta else None
+        rounded_dur: float | None = None
+        if duration_ms is not None and not isinstance(duration_ms, bool):
+            f_dur = float(duration_ms)
+            if math.isfinite(f_dur):
+                rounded_dur = round(max(0.0, f_dur), 3)
         when = encode_time(occurred_at if occurred_at is not None else utc_now())
         bounded_max = max(100, min(int(max_rows), 50_000))
         try:
@@ -2210,12 +2222,25 @@ class Database:
                     total = int(count_row["cnt"]) if count_row is not None else 0
                     if total > bounded_max:
                         excess = total - bounded_max
-                        connection.execute(
+                        # Prefer pruning traces belonging to terminal tasks so active task traces stay intact.
+                        cur_del = connection.execute(
                             """DELETE FROM execution_traces WHERE trace_id IN (
-                                SELECT trace_id FROM execution_traces ORDER BY trace_id ASC LIMIT ?
+                                SELECT et.trace_id FROM execution_traces et
+                                LEFT JOIN tasks t ON t.task_id = et.task_id
+                                WHERE t.status IS NULL OR t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                                ORDER BY et.trace_id ASC LIMIT ?
                             )""",
                             (excess,),
                         )
+                        removed = cur_del.rowcount if cur_del.rowcount and cur_del.rowcount > 0 else 0
+                        remaining_excess = excess - removed
+                        if remaining_excess > 0:
+                            connection.execute(
+                                """DELETE FROM execution_traces WHERE trace_id IN (
+                                    SELECT trace_id FROM execution_traces ORDER BY trace_id ASC LIMIT ?
+                                )""",
+                                (remaining_excess,),
+                            )
                 return row_id
         except sqlite3.Error as exc:
             logger.debug("Execution trace write skipped task_id=%s stage=%s: %s", task_id, stage, type(exc).__name__)
