@@ -130,11 +130,23 @@ Using temporary Windows HTTP/pool-wait tracing and timestamped Uvicorn access lo
   - Honoured explicit positive `Retry-After` shorter than `2 s` on the first failure (`failures == 0`), keeping exponential growth (`2, 4, 8, 16, 32, 60 s + jitter`) on repeated failures or missing/`0` `Retry-After`.
   - Added `100 ms` cancellable pacing between back-to-back unit claims in `LocalWindowsWorkerController._run_loop`.
 
-### Post-Fix Physical Sherlock Comparison (`5` `windows` + `4` `distributed` + `3` `android`, `60` units, `12/12` hash match)
-- **Total `HTTP 429`s:** dropped from **`41`** (pre-fix 9-run Windows trace alone) to **`10`** across all 12 runs (**`0` on `progress`**; all `10` occurred during `distributed-4` when 8 back-to-back 5-unit tasks genuinely crossed the `120 req/60 s` shared bucket).
-- **Requests across all 12 runs:** `275` total (`253` × `200`, `12` × `201`, `10` × `429`), **`4.58 req/unit`**, `28` `/work/progress` calls (matching Android's `27` completed units).
+### Post-Fix Physical Sherlock Run (`5` `windows` + `4` `distributed` + `3` `android`, `60` units, `12/12` hash match)
+- **Non-comparable notice:** The pre-fix trace (`5` `windows` + `4` `distributed`, no Android-only runs) and the post-fix run (`5` `windows` + `4` `distributed` + `3` `android`) are **not** controlled A/B runs; do not treat the `41` vs `10` `429` counts or the Android median shift (`2,300.55 ms` in Section 3 vs `1,604.89 ms` below) as an apples-to-apples performance proof. Treat `22df5be` as a **security fix with partial `429` mitigation**.
 - **Measured elapsed times:**
-  - `windows` (`n=5`): median **`1,460.93 ms`**, mean `1,597.21 ms`, min `1,404.76`, max `2,078.72`, **`0` spikes ≥10 s**.
-  - `android` (`n=3`): median **`1,604.89 ms`**, mean `1,656.39 ms`, min `1,588.72`, max `1,775.55`, **`0` spikes ≥10 s**.
-  - `distributed` (`n=4`): median **`1,089.73 ms`**, mean `12,468.91 ms`, min `1,066.40`, max `46,629.76` (`distributed-4` burst outlier; **`1` spike ≥10 s**).
-- **Honest limitation:** Because both workers share `ip:127.0.0.1` (`120 req/60 s`), sustained back-to-back benchmark bursts still cross the coordinator limit (and Android does not yet have client-side progress throttling / shared cooldown — unchanged in this Python-only pre-merge fix).
+  - `windows`-only (`n=5`): median `1,460.93 ms`, mean `1,597.21 ms`, min `1,404.76`, max `2,078.72`, **`0` spikes ≥10 s in these 5 runs**.
+  - `android`-only (`n=3`): median `1,604.89 ms`, mean `1,656.39 ms`, min `1,588.72`, max `1,775.55`, **`0` spikes ≥10 s in these 3 runs**.
+  - `distributed` (`n=4`): median `1,089.73 ms`, mean `12,468.91 ms`, min `1,066.40`, max **`46,629.76`** (`distributed-4` outlier: `u0002` Windows stalled **`26.10 s`** after a single `result 429` and succeeded on its first retry; `u0003` Android stalled **`19.53 s`** across 4 `429`s).
+- **All `10` `HTTP 429`s occurred in `distributed-4` (`275` total requests: `253`×`200`, `12`×`201`, `10`×`429`, `4.58 req/unit`, `0` on `/work/progress`):**
+  1. `21:21:08.267` Windows `:63701` `POST /api/v1/work/result` `429` (`u0002`)
+  2. `21:21:08.416` Android `:51036` `POST /api/v1/work/claim` `429`
+  3. `21:21:34.737` Android `:63751` `POST /api/v1/work/result` `429` (`u0003`)
+  4. `21:21:34.789` Windows `:63761` `POST /api/v1/work/claim` `429`
+  5. `21:21:37.875` Android `:63751` `POST /api/v1/work/result` `429` (`u0003`)
+  6. `21:21:39.781` Windows `:53560` `POST /api/v1/auth/challenge` `429`
+  7. `21:21:41.830` Windows `:53567` `POST /api/v1/work/claim` `429`
+  8. `21:21:42.493` Android `:63751` `POST /api/v1/auth/challenge` `429` (`u0003`)
+  9. `21:21:45.073` Android `:63751` `POST /api/v1/work/result` `429` (`u0003`)
+  10. `21:21:45.946` Windows `:53576` `POST /api/v1/auth/challenge` `429`
+- **Inference note:** That Windows's `26.02 s` wait on `u0002` came from a coordinator-issued `Retry-After` (`services/coordinator/security.py:169`) is an **inference** because Uvicorn's access log does not record response headers.
+- **Cooldown vs. liveness / lease check:** The coordinator does **not** run a heartbeat-timeout sweep to mark HTTP workers `offline` (nodes transition to `offline` on WS disconnect, revoke/unpair, or coordinator startup), so pausing heartbeats during a `60 s` cooldown does not mark the Windows worker offline. However, the default work-unit lease is **`60 s`** (`shared/protocol/workloads.py:298`, range `5–300 s`): if a cooldown/backoff reaches `lease_expires_at`, `_submit_result_with_retry()` aborts cleanly instead of submitting late, and the coordinator reclaims the lease for retry.
+- **Honest limitations:** Because both workers share `ip:127.0.0.1` (`120 req/60 s`, `~26 units/min` at `4.58 req/unit`), sustained bursts still saturate the limiter; Android does not yet have client-side progress throttling or shared cooldown (tracked as follow-up).

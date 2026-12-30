@@ -631,7 +631,12 @@ def test_dashboard_admin_token_preservation_csrf_content_type_and_throttle(monke
         assert r0["configured"] is True
         assert r0["verified"] is False
         assert state.config.admin_token == existing_token
+        assert state._admin_token_verified is False
         assert existing_token not in json.dumps(r0)
+        s0, st_unv = _req("http://127.0.0.1:18839/api/dashboard/state")
+        assert s0 == 200
+        assert st_unv["coordinator"]["admin_token_configured"] is True
+        assert st_unv["coordinator"]["admin_token_verified"] is False
 
         # 5. Existing token + unreachable listener MUST preserve existing token (503).
         c1, r1, _ = _raw_post(
@@ -662,6 +667,7 @@ def test_dashboard_admin_token_preservation_csrf_content_type_and_throttle(monke
         assert r2["configured"] is True
         assert r2["verified"] is True
         assert state.config.admin_token == replacement_token
+        assert state._admin_token_verified is True
         assert replacement_token not in json.dumps(r2)
 
         # 7. Repeated invalid token submissions trigger local 429 throttle with Retry-After.

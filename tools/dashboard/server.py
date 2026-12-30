@@ -364,6 +364,7 @@ class DashboardAppState:
         self._state_fetch_lock = threading.Lock()
         self._task_cache: dict[str, tuple[float, bool, dict[str, Any]]] = {}
         self._admin_backoff_until: float = 0.0
+        self._admin_token_verified: bool | None = None
         self._admin_token_fail_times: list[float] = []
         self._recent_submissions: dict[str, tuple[float, int, dict[str, Any]]] = {}
         if config.benchmark_file is not None and config.benchmark_file.is_file():
@@ -446,6 +447,7 @@ class DashboardAppState:
                 has_existing = bool(self.config.admin_token)
                 if not has_existing:
                     self.config.admin_token = candidate
+                    self._admin_token_verified = False
                     self._state_cache = None
                     self._task_cache.clear()
             if has_existing:
@@ -463,6 +465,7 @@ class DashboardAppState:
         if s_snap == 200:
             with self._lock:
                 self.config.admin_token = candidate
+                self._admin_token_verified = True
                 self._admin_backoff_until = 0.0
                 self._state_cache = None
                 self._task_cache.clear()
@@ -498,6 +501,7 @@ class DashboardAppState:
         """Remove any in-memory admin token and invalidate cached coordinator state."""
         with self._lock:
             self.config.admin_token = None
+            self._admin_token_verified = None
             self._admin_backoff_until = 0.0
             self._state_cache = None
             self._task_cache.clear()
@@ -580,6 +584,8 @@ class DashboardAppState:
                 )
                 if s_snap == 200:
                     admin_listener_ok = True
+                    with self._lock:
+                        self._admin_token_verified = True
                     coordinator_id = snap.get("coordinator_id") or coordinator_id
                     instance_id = snap.get("instance_id")
                     nodes = snap.get("nodes", [])
@@ -587,6 +593,9 @@ class DashboardAppState:
                     admin_retry_after = self._note_admin_429(hdr_snap)
                     unavailable_reason = f"Admin listener returned HTTP 429; retry after {admin_retry_after}s"
                 else:
+                    if s_snap in (401, 403):
+                        with self._lock:
+                            self._admin_token_verified = False
                     unavailable_reason = f"Admin listener returned HTTP {s_snap}"
             except Exception as exc:
                 unavailable_reason = f"Admin listener unreachable: {type(exc).__name__}"
@@ -649,6 +658,11 @@ class DashboardAppState:
                 "worker_listener_ok": worker_listener_ok,
                 "admin_listener_ok": admin_listener_ok,
                 "admin_token_configured": bool(self.config.admin_token),
+                "admin_token_verified": (
+                    self._admin_token_verified
+                    if self.config.admin_token
+                    else None
+                ),
                 "coordinator_id": coordinator_id,
                 "instance_id": instance_id,
                 "task_count": len(tasks) if admin_listener_ok else None,

@@ -410,7 +410,7 @@ def render_dashboard_html(nonce: str) -> str:
           ["Instance ID", c.instance_id, true],
           ["Worker Listener", c.worker_listener_ok ? "OK (" + c.worker_listener_url + ")" : "Disconnected"],
           ["Admin Listener", c.admin_listener_ok ? "OK (" + c.admin_listener_url + ")" : "Unavailable"],
-          ["Admin Token", c.admin_token_configured ? "Configured (server memory)" : "Not set"],
+          ["Admin Token", !c.admin_token_configured ? "Not set" : (c.admin_token_verified === true ? "Verified (server memory)" : "Configured (unverified)")],
           ["Task Count", c.task_count],
         ]);
         document.getElementById("btn-clear-token").disabled = !c.admin_token_configured;
