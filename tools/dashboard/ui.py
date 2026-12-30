@@ -155,6 +155,14 @@ def render_dashboard_html(nonce: str) -> str:
           <span id="coord-card-pill" class="pill">Unavailable</span>
         </div>
         <div id="coord-kv" class="kv"></div>
+        <div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+          <div class="row">
+            <input id="admin-token-input" type="password" placeholder="Coordinator admin token" autocomplete="off" spellcheck="false" style="flex:1; min-width:150px;" aria-label="Coordinator admin token" />
+            <button id="btn-set-token" type="button" class="primary">Connect</button>
+            <button id="btn-clear-token" type="button" class="danger" disabled>Clear</button>
+          </div>
+          <div class="sub" style="margin-top:4px;">Held in server memory only (never stored in browser).</div>
+        </div>
       </section>
       <section class="card">
         <div class="card-head">
@@ -402,8 +410,10 @@ def render_dashboard_html(nonce: str) -> str:
           ["Instance ID", c.instance_id, true],
           ["Worker Listener", c.worker_listener_ok ? "OK (" + c.worker_listener_url + ")" : "Disconnected"],
           ["Admin Listener", c.admin_listener_ok ? "OK (" + c.admin_listener_url + ")" : "Unavailable"],
+          ["Admin Token", c.admin_token_configured ? "Configured (server memory)" : "Not set"],
           ["Task Count", c.task_count],
         ]);
+        document.getElementById("btn-clear-token").disabled = !c.admin_token_configured;
 
         // Windows worker card (with Stage 4.2 reusable process pool telemetry)
         const ww = st.windows_worker || {{}};
@@ -719,6 +729,46 @@ def render_dashboard_html(nonce: str) -> str:
       }}
 
       document.getElementById("btn-refresh").addEventListener("click", loadState);
+      async function submitAdminToken() {{
+        const input = document.getElementById("admin-token-input");
+        const tokenVal = input.value;
+        input.value = "";
+        if (!tokenVal || tokenVal.trim().length < 16) {{
+          showAction("Enter a valid admin token (at least 16 characters).", "warn");
+          return;
+        }}
+        try {{
+          const resp = await api("/api/dashboard/admin-token", {{
+            method: "POST", headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ token: tokenVal }})
+          }});
+          if (resp.verified) {{
+            showAction("Admin token verified and held in server memory.", "ok");
+          }} else {{
+            showAction(resp.warning || "Admin token stored in server memory (not yet verified).", "warn");
+          }}
+          await loadState();
+        }} catch (err) {{
+          showAction("Admin token rejected: " + err.message, "err");
+        }}
+      }}
+      document.getElementById("btn-set-token").addEventListener("click", submitAdminToken);
+      document.getElementById("admin-token-input").addEventListener("keydown", function (e) {{
+        if (e.key === "Enter") {{
+          e.preventDefault();
+          submitAdminToken();
+        }}
+      }});
+      document.getElementById("btn-clear-token").addEventListener("click", async function () {{
+        document.getElementById("admin-token-input").value = "";
+        try {{
+          await api("/api/dashboard/admin-token/clear", {{ method: "POST" }});
+          showAction("Cleared server-side admin token from memory.", "warn");
+          await loadState();
+        }} catch (err) {{
+          showAction("Failed to clear admin token: " + err.message, "err");
+        }}
+      }});
       document.getElementById("btn-load-sample").addEventListener("click", async function () {{
         const name = document.getElementById("sample-select").value;
         try {{

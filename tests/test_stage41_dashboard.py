@@ -445,3 +445,103 @@ def test_dashboard_survives_handler_exception_and_js_polling_guards() -> None:
         server.shutdown()
         server.server_close()
         t.join(timeout=5)
+
+
+def test_dashboard_admin_token_can_be_set_and_cleared_in_page_without_leaking(tmp_path: Path) -> None:
+    valid_token = "in-page-valid-admin-token-0123456789"
+    bad_token = "in-page-wrong-admin-token-0123456789"
+
+    # Spin up an isolated temp coordinator with valid_token.
+    coord_cfg = CoordinatorConfig(
+        database_path=tmp_path / "coord.sqlite3",
+        admin_token=valid_token,
+        host="127.0.0.1",
+        port=18820,
+        admin_host="127.0.0.1",
+        admin_port=18821,
+        usb_auto_monitor=False,
+    )
+    runtime = build_runtime(coord_cfg)
+    w_server = uvicorn.Server(uvicorn.Config(create_worker_app(runtime, manage_shutdown=False), host="127.0.0.1", port=18820, log_level="error"))
+    a_server = uvicorn.Server(uvicorn.Config(create_admin_app(runtime, manage_shutdown=False), host="127.0.0.1", port=18821, log_level="error"))
+    wt = threading.Thread(target=w_server.run, daemon=True)
+    at = threading.Thread(target=a_server.run, daemon=True)
+    wt.start()
+    at.start()
+
+    dash_cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18829,
+        coordinator_worker_port=18820,
+        coordinator_admin_port=18821,
+        admin_token=None,  # Start with NO CLI token!
+    )
+    server, _state = create_dashboard_server(dash_cfg)
+    dt = threading.Thread(target=server.serve_forever, daemon=True)
+    dt.start()
+    try:
+        _wait_health(18820)
+        _wait_health(18821)
+        _wait_health(18829)
+
+        # 1. Initially unconfigured; HTML has password input and no localStorage usage.
+        with urllib.request.urlopen("http://127.0.0.1:18829/", timeout=5) as r:
+            html_text = r.read().decode("utf-8")
+        assert 'id="admin-token-input"' in html_text
+        assert 'type="password"' in html_text
+        assert "localStorage" not in html_text
+        assert "sessionStorage" not in html_text
+
+        s_code, st0 = _req("http://127.0.0.1:18829/api/dashboard/state")
+        assert s_code == 200
+        assert st0["coordinator"]["admin_token_configured"] is False
+        assert st0["coordinator"]["admin_listener_ok"] is False
+
+        # 2. Invalid format (empty / too short / control char) rejected with 400.
+        for invalid in ("", "   ", "short", "bad\ntoken-0123456789"):
+            c, _ = _req("http://127.0.0.1:18829/api/dashboard/admin-token", method="POST", body={"token": invalid})
+            assert c == 400
+
+        # 3. Wrong token rejected with 401 and never echoed back.
+        c_bad, r_bad = _req("http://127.0.0.1:18829/api/dashboard/admin-token", method="POST", body={"token": bad_token})
+        assert c_bad == 401
+        assert r_bad["configured"] is False
+        assert r_bad["verified"] is False
+        assert bad_token not in json.dumps(r_bad)
+
+        # 4. Valid token accepted, verified, never echoed in POST or GET state/HTML.
+        c_ok, r_ok = _req("http://127.0.0.1:18829/api/dashboard/admin-token", method="POST", body={"token": valid_token})
+        assert c_ok == 200
+        assert r_ok["configured"] is True
+        assert r_ok["verified"] is True
+        assert valid_token not in json.dumps(r_ok)
+
+        s_code2, st1 = _req("http://127.0.0.1:18829/api/dashboard/state")
+        assert s_code2 == 200
+        assert st1["coordinator"]["admin_token_configured"] is True
+        assert st1["coordinator"]["admin_listener_ok"] is True
+        assert valid_token not in json.dumps(st1)
+
+        # 5. A wrong token submitted later does NOT overwrite the working token.
+        c_bad2, r_bad2 = _req("http://127.0.0.1:18829/api/dashboard/admin-token", method="POST", body={"token": bad_token})
+        assert c_bad2 == 401
+        assert r_bad2["configured"] is True
+        assert r_bad2["verified"] is False
+
+        # 6. Clear removes token from server memory.
+        c_clr, r_clr = _req("http://127.0.0.1:18829/api/dashboard/admin-token/clear", method="POST", body={})
+        assert c_clr == 200
+        assert r_clr["configured"] is False
+        s_code3, st2 = _req("http://127.0.0.1:18829/api/dashboard/state")
+        assert s_code3 == 200
+        assert st2["coordinator"]["admin_token_configured"] is False
+        assert st2["coordinator"]["admin_listener_ok"] is False
+    finally:
+        _state.shutdown()
+        server.shutdown()
+        server.server_close()
+        w_server.should_exit = True
+        a_server.should_exit = True
+        wt.join(timeout=5)
+        at.join(timeout=5)
+        dt.join(timeout=5)

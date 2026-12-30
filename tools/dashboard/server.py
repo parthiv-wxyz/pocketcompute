@@ -5,15 +5,15 @@ read from real sources (the PocketCompute coordinator listeners, real dataset
 files, and actual worker executions). No fictional data or simulated DEMO mode
 exists.
 
-Admin credentials are read ONLY server-side from ``--admin-token-file`` or
-``POCKETCOMPUTE_ADMIN_TOKEN`` and are never exposed to browser HTML, JS,
-cookies, localStorage, or JSON responses.
+Admin credentials stay strictly server-side in memory (entered via the
+dashboard Coordinator card, or optionally preloaded from ``--admin-token-file``
+or ``POCKETCOMPUTE_ADMIN_TOKEN``) and are never exposed to browser HTML, JS,
+cookies, localStorage, sessionStorage, or JSON responses.
 
 Usage:
   .\\.venv\\Scripts\\python.exe -m tools.dashboard.server \\
       --worker-port 8000 \\
-      --admin-port 8001 \\
-      --admin-token-file <path-to-token-file>
+      --admin-port 8001
 """
 
 from __future__ import annotations
@@ -376,9 +376,87 @@ class DashboardAppState:
         self.datasets.cleanup()
 
     def _admin_headers(self) -> dict[str, str]:
-        if not self.config.admin_token:
+        with self._lock:
+            tok = self.config.admin_token
+        if not tok:
             raise RuntimeError("No server-side admin token configured")
-        return {"X-Coordinator-Token": self.config.admin_token}
+        return {"X-Coordinator-Token": tok}
+
+    def set_admin_token(self, raw_token: Any) -> tuple[int, dict[str, Any]]:
+        """Validate and store the coordinator admin token in server memory only."""
+        if not isinstance(raw_token, str):
+            return 400, {"error": "Admin token must be a string"}
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
+            return 400, {"error": "Admin token contains invalid control characters"}
+        candidate = raw_token.strip()
+        if len(candidate) < 16 or len(candidate) > 512:
+            return 400, {"error": "Admin token must be between 16 and 512 characters"}
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {rem}s",
+                "retry_after_seconds": rem,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        try:
+            s_snap, snap, hdr_snap = _http_call(
+                self.config.coordinator_host,
+                self.config.coordinator_admin_port,
+                "GET",
+                "/api/v1/admin/snapshot",
+                headers={"X-Coordinator-Token": candidate},
+                timeout=3.0,
+            )
+        except Exception as exc:
+            with self._lock:
+                self.config.admin_token = candidate
+                self._state_cache = None
+                self._task_cache.clear()
+            return 200, {
+                "configured": True,
+                "verified": False,
+                "warning": f"Admin listener unreachable ({type(exc).__name__}); token kept in memory for retry.",
+            }
+        if s_snap == 200:
+            with self._lock:
+                self.config.admin_token = candidate
+                self._admin_backoff_until = 0.0
+                self._state_cache = None
+                self._task_cache.clear()
+            return 200, {
+                "configured": True,
+                "verified": True,
+                "coordinator_id": snap.get("coordinator_id"),
+                "instance_id": snap.get("instance_id"),
+            }
+        if s_snap == 429:
+            retry_after = self._note_admin_429(hdr_snap)
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {retry_after}s",
+                "retry_after_seconds": retry_after,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        if s_snap in (401, 403):
+            return 401, {
+                "error": "Admin token rejected by coordinator",
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        return s_snap, {
+            "error": f"Admin listener returned HTTP {s_snap}",
+            "configured": bool(self.config.admin_token),
+            "verified": False,
+        }
+
+    def clear_admin_token(self) -> dict[str, Any]:
+        """Remove any in-memory admin token and invalidate cached coordinator state."""
+        with self._lock:
+            self.config.admin_token = None
+            self._admin_backoff_until = 0.0
+            self._state_cache = None
+            self._task_cache.clear()
+        return {"configured": False, "verified": False}
 
     def _note_admin_429(self, resp_headers: dict[str, str] | None) -> int:
         retry_after = _parse_retry_after(resp_headers, default_seconds=5)
@@ -441,7 +519,7 @@ class DashboardAppState:
             pass
 
         if not self.config.admin_token:
-            unavailable_reason = "No server-side admin token configured (pass --admin-token-file or POCKETCOMPUTE_ADMIN_TOKEN)."
+            unavailable_reason = "No server-side admin token configured — enter it in the Coordinator card below (or pass --admin-token-file / POCKETCOMPUTE_ADMIN_TOKEN)."
         elif (rem := self._remaining_admin_backoff()) > 0:
             admin_retry_after = rem
             unavailable_reason = f"Coordinator admin rate limit active; retrying in {rem}s"
@@ -1037,6 +1115,14 @@ def create_dashboard_server(
                 self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/dashboard/admin-token":
+                code, resp = state.set_admin_token(body.get("token"))
+                self._send_json(code, resp, retry_after=resp.get("retry_after_seconds"))
+                return
+            if path == "/api/dashboard/admin-token/clear":
+                resp = state.clear_admin_token()
+                self._send_json(200, resp)
+                return
             if path == "/api/dashboard/datasets/select":
                 try:
                     loaded = state.datasets.select_sample(str(body.get("dataset_name", "")))
