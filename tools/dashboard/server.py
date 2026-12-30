@@ -52,6 +52,8 @@ _TERMINAL_TASK_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "EXPIRED"
 _STATE_CACHE_TTL_SECONDS = 4.0
 _ACTIVE_TASK_CACHE_TTL_SECONDS = 2.0
 _SUBMIT_DEDUPE_WINDOW_SECONDS = 5.0
+_ADMIN_TOKEN_FAIL_WINDOW_SECONDS = 60.0
+_ADMIN_TOKEN_MAX_FAILS_PER_WINDOW = 5
 _FORBIDDEN_RESPONSE_KEYS = frozenset(
     {
         "token",
@@ -299,6 +301,8 @@ class LocalWindowsWorkerController:
                             self._processed_units += 1
                             self._last_error = None
                             self._last_heartbeat = _utc_iso()
+                        # Pace back-to-back unit claims slightly so fast Windows units don't burst the shared limiter.
+                        worker.stop_event.wait(max(0.1, worker.pending_backoff_seconds()))
                         continue
                 except Exception as exc:
                     with self._lock:
@@ -360,6 +364,7 @@ class DashboardAppState:
         self._state_fetch_lock = threading.Lock()
         self._task_cache: dict[str, tuple[float, bool, dict[str, Any]]] = {}
         self._admin_backoff_until: float = 0.0
+        self._admin_token_fail_times: list[float] = []
         self._recent_submissions: dict[str, tuple[float, int, dict[str, Any]]] = {}
         if config.benchmark_file is not None and config.benchmark_file.is_file():
             try:
@@ -382,8 +387,37 @@ class DashboardAppState:
             raise RuntimeError("No server-side admin token configured")
         return {"X-Coordinator-Token": tok}
 
+    def _remaining_admin_token_throttle(self) -> int:
+        now = time.monotonic()
+        cutoff = now - _ADMIN_TOKEN_FAIL_WINDOW_SECONDS
+        with self._lock:
+            self._admin_token_fail_times = [t for t in self._admin_token_fail_times if t > cutoff]
+            if len(self._admin_token_fail_times) < _ADMIN_TOKEN_MAX_FAILS_PER_WINDOW:
+                return 0
+            oldest = self._admin_token_fail_times[0]
+            rem = (oldest + _ADMIN_TOKEN_FAIL_WINDOW_SECONDS) - now
+        return max(1, int(math.ceil(rem)))
+
+    def _record_admin_token_failure(self) -> None:
+        now = time.monotonic()
+        cutoff = now - _ADMIN_TOKEN_FAIL_WINDOW_SECONDS
+        with self._lock:
+            self._admin_token_fail_times = [t for t in self._admin_token_fail_times if t > cutoff]
+            self._admin_token_fail_times.append(now)
+
+    def _clear_admin_token_failures(self) -> None:
+        with self._lock:
+            self._admin_token_fail_times.clear()
+
     def set_admin_token(self, raw_token: Any) -> tuple[int, dict[str, Any]]:
         """Validate and store the coordinator admin token in server memory only."""
+        if (throttle_rem := self._remaining_admin_token_throttle()) > 0:
+            return 429, {
+                "error": f"Too many invalid admin token attempts; retry after {throttle_rem}s",
+                "retry_after_seconds": throttle_rem,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
         if not isinstance(raw_token, str):
             return 400, {"error": "Admin token must be a string"}
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
@@ -409,9 +443,18 @@ class DashboardAppState:
             )
         except Exception as exc:
             with self._lock:
-                self.config.admin_token = candidate
-                self._state_cache = None
-                self._task_cache.clear()
+                has_existing = bool(self.config.admin_token)
+                if not has_existing:
+                    self.config.admin_token = candidate
+                    self._state_cache = None
+                    self._task_cache.clear()
+            if has_existing:
+                return 503, {
+                    "error": f"Admin listener unreachable ({type(exc).__name__}); existing admin token preserved.",
+                    "configured": True,
+                    "verified": False,
+                    "preserved_existing": True,
+                }
             return 200, {
                 "configured": True,
                 "verified": False,
@@ -423,6 +466,7 @@ class DashboardAppState:
                 self._admin_backoff_until = 0.0
                 self._state_cache = None
                 self._task_cache.clear()
+            self._clear_admin_token_failures()
             return 200, {
                 "configured": True,
                 "verified": True,
@@ -438,6 +482,7 @@ class DashboardAppState:
                 "verified": False,
             }
         if s_snap in (401, 403):
+            self._record_admin_token_failure()
             return 401, {
                 "error": "Admin token rejected by coordinator",
                 "configured": bool(self.config.admin_token),
@@ -989,7 +1034,18 @@ def create_dashboard_server(
             if origin and origin not in allowed_origins:
                 self._send_json(403, {"error": "invalid_origin"})
                 return False
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in {"same-origin", "none"}:
+                self._send_json(403, {"error": "invalid_fetch_site"})
+                return False
             return True
+
+        def _is_json_content_type(self) -> bool:
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            if not raw_ct:
+                return False
+            media_type = raw_ct.split(";", 1)[0].strip().lower()
+            return media_type == "application/json"
 
         def _send_json(
             self,
@@ -1109,6 +1165,16 @@ def create_dashboard_server(
             if not self._check_boundary():
                 return
             path = urlparse(self.path).path
+            if path in ("/api/dashboard/admin-token", "/api/dashboard/admin-token/clear"):
+                if not self._is_json_content_type():
+                    self._send_json(415, {"error": "Content-Type must be application/json"})
+                    return
+            else:
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                if raw_len not in ("", "0") and (self.headers.get("Content-Type") or "").strip():
+                    if not self._is_json_content_type():
+                        self._send_json(415, {"error": "Content-Type must be application/json"})
+                        return
             try:
                 body = self._read_json_body()
             except ValueError as exc:

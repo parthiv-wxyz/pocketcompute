@@ -72,6 +72,7 @@ class OperationBackoff:
         self._jitter_fn = jitter_fn or (lambda base: random.uniform(0.0, min(1.0, base * 0.25)))
         self._lock = threading.Lock()
         self._states: dict[str, tuple[int, float]] = {}
+        self._shared_cooldown_until: float = 0.0
 
     def record_transient_failure(
         self,
@@ -86,13 +87,24 @@ class OperationBackoff:
             delay = base + jitter
             if retry_after_seconds is not None:
                 clamped = max(0, min(int(retry_after_seconds), MAX_RETRY_AFTER_SECONDS))
-                delay = max(delay, float(clamped))
-            self._states[operation] = (min(failures + 1, 1000), now + delay)
+                if failures == 0 and clamped > 0 and float(clamped) < delay:
+                    # Respect an explicit positive Retry-After shorter than 2s on the first failure.
+                    delay = float(clamped) + max(0.0, float(self._jitter_fn(float(clamped))))
+                else:
+                    delay = max(delay, float(clamped))
+            until = now + delay
+            self._states[operation] = (min(failures + 1, 1000), until)
+            self._shared_cooldown_until = max(self._shared_cooldown_until, until)
             return delay
 
     def record_success(self, operation: str) -> None:
         with self._lock:
             self._states.pop(operation, None)
+
+    def shared_cooldown_remaining(self) -> float:
+        now = self._clock()
+        with self._lock:
+            return max(0.0, self._shared_cooldown_until - now)
 
     def remaining_delay(self, operation: str) -> float:
         now = self._clock()
@@ -130,6 +142,7 @@ class WorkerClientConfig:
     expected_coordinator_id: str = "windows-coordinator"
     poll_interval_seconds: float = 2.0
     request_timeout_seconds: float = 10.0
+    progress_min_interval_seconds: float = 0.5
     pool_size: int = DEFAULT_POOL_SIZE
     use_spawn_once_baseline: bool = False
 
@@ -192,7 +205,10 @@ class WindowsLocalWorker:
         self._last_verified_at = None
 
     def pending_backoff_seconds(self, operations: tuple[str, ...] = ("challenge", "handlers", "claim")) -> float:
-        return self._backoff.max_remaining_delay(operations)
+        return max(
+            self._backoff.max_remaining_delay(operations),
+            self._backoff.shared_cooldown_remaining(),
+        )
 
     def recommended_wait_seconds(self) -> float:
         return max(self.config.poll_interval_seconds, self.pending_backoff_seconds())
@@ -303,7 +319,7 @@ class WindowsLocalWorker:
         self._backoff.record_success("challenge")
 
     def register_handlers(self) -> dict[str, Any] | None:
-        if self._backoff.remaining_delay("handlers") > 0.0:
+        if self._backoff.remaining_delay("handlers") > 0.0 or self._backoff.shared_cooldown_remaining() > 0.0:
             return None
         try:
             self.verify_coordinator_identity()
@@ -329,7 +345,7 @@ class WindowsLocalWorker:
         return data
 
     def send_heartbeat(self, status_value: str = "available") -> bool:
-        if self._backoff.remaining_delay("heartbeat") > 0.0:
+        if self._backoff.remaining_delay("heartbeat") > 0.0 or self._backoff.shared_cooldown_remaining() > 0.0:
             return False
         try:
             self.verify_coordinator_identity()
@@ -453,6 +469,14 @@ class WindowsLocalWorker:
                 return True
 
         while not self.stop_event.is_set():
+            shared_wait = self._backoff.shared_cooldown_remaining()
+            if shared_wait > 0.0:
+                if time.monotonic() + shared_wait >= deadline_mono:
+                    logger.warning("Result retry window expired during shared cooldown task_id=%s unit_id=%s", task_id, work_unit_id)
+                    return None
+                if _wait_for_retry(shared_wait):
+                    return None
+                continue
             challenge_wait = self._backoff.remaining_delay("challenge")
             if challenge_wait > 0.0:
                 if time.monotonic() + challenge_wait >= deadline_mono:
@@ -522,9 +546,11 @@ class WindowsLocalWorker:
 
     def run_once(self) -> dict[str, Any] | None:
         """Claim and execute at most one work unit. Returns submission summary or None."""
-        if self._backoff.remaining_delay("challenge") > 0.0:
-            return None
-        if self._backoff.remaining_delay("claim") > 0.0:
+        if (
+            self._backoff.shared_cooldown_remaining() > 0.0
+            or self._backoff.remaining_delay("challenge") > 0.0
+            or self._backoff.remaining_delay("claim") > 0.0
+        ):
             return None
         try:
             self.verify_coordinator_identity()
@@ -569,9 +595,18 @@ class WindowsLocalWorker:
         attempt_id = str(assignment["attempt_id"])
         timeout_seconds = float(assignment.get("timeout_seconds", 60))
 
+        last_progress_sent_at = start_mono
+        progress_interval = max(0.0, float(self.config.progress_min_interval_seconds))
+
         def _report_progress(pct: int) -> bool:
-            if self._backoff.remaining_delay("progress") > 0.0:
+            nonlocal last_progress_sent_at
+            now_mono = time.monotonic()
+            # Throttle redundant progress calls on fast (e.g., 3-4ms) units; final result reports completion.
+            if progress_interval > 0.0 and (now_mono - last_progress_sent_at) < progress_interval:
                 return True
+            if self._backoff.remaining_delay("progress") > 0.0 or self._backoff.shared_cooldown_remaining() > 0.0:
+                return True
+            last_progress_sent_at = now_mono
             try:
                 p_status, p_data, p_retry = self._http_json_full(
                     "POST",

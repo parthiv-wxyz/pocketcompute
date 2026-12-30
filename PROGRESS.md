@@ -669,4 +669,5 @@ Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
   Python `313 passed, 1 warning in 187.74s`; `compileall`, `pip check`,
   `git diff --check` all exit `0`.
 - **Full report & Stage 5 assessment:** `STAGE_4_3_VERIFICATION.md`.
+- **Pre-merge trace & P0/P1 fixes (2026-12-30):** Confirmed `16–46 s` spikes were caused by shared `ip:127.0.0.1` `HTTP 429` (`120 req/60 s`) compounded by per-op backoff and `progress 429 → challenge 429` cascades (max HTTP RTT `110.85 ms`, max pool wait `0.18 ms`). Implemented P0 admin-token preservation + `Content-Type: application/json` / `Sec-Fetch-Site` / local invalid-auth throttle in `tools/dashboard/server.py`, and P1 progress throttling (`0.5 s`), shared worker cooldown, first-failure `Retry-After` respect, and `100 ms` Windows dashboard loop pacing. Post-fix 12-run Sherlock check cut `429`s from `41` (9-run pre-fix Windows trace) to `10` (all in `distributed-4` burst; `0` `windows` or `android` spikes, `windows` median `1,460.93 ms`, `distributed` median `1,089.73 ms`, `android` median `1,604.89 ms`).
 - **Remote CI:** Not pushed.

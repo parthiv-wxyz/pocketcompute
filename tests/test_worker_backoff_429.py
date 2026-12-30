@@ -272,7 +272,8 @@ def test_windows_worker_429_on_challenge_handlers_heartbeat_and_bad_sig(monkeypa
         assert worker.send_heartbeat("available") is False
         assert worker._backoff.remaining_delay("heartbeat") == 6.0
 
-        # handlers 429 backs off without raising
+        # handlers 429 backs off without raising (after heartbeat cooldown expires)
+        now[0] += 6.0
         mode["step"] = "handlers_429"
         assert worker.register_handlers() is None
         assert worker._backoff.remaining_delay("handlers") == 8.0
@@ -466,4 +467,70 @@ def test_windows_result_deadline_immune_to_local_clock_skew() -> None:
     # Without server Date header, fall back cleanly to start_mono + timeout_seconds.
     deadline_fallback = worker._result_deadline_monotonic(assignment_30s, start_mono, 45.0, server_date_header=None)
     assert deadline_fallback == pytest.approx(545.0, abs=0.01)
+
+
+def test_operation_backoff_respects_short_retry_after_on_first_failure_and_keeps_shared_cooldown() -> None:
+    now = [1000.0]
+    bo = OperationBackoff(clock=lambda: now[0], jitter_fn=lambda _base: 0.0)
+
+    # First failure with explicit Retry-After: 1 respects 1s (no unnecessary 2s floor).
+    d1 = bo.record_transient_failure("progress", retry_after_seconds=1)
+    assert d1 == 1.0
+    assert bo.shared_cooldown_remaining() == 1.0
+
+    # Strict reset: challenge success must NOT clear shared cooldown set by progress 429.
+    bo.record_success("challenge")
+    assert bo.shared_cooldown_remaining() == 1.0
+
+    # Second failure on same op still grows exponentially even when server says Retry-After: 1.
+    now[0] += 1.0
+    d2 = bo.record_transient_failure("progress", retry_after_seconds=1)
+    assert d2 == 4.0
+    assert bo.shared_cooldown_remaining() == 4.0
+
+
+def test_windows_worker_throttles_fast_progress_and_honors_shared_cooldown_before_challenge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = _make_identity()
+    worker = _make_worker(identity, use_spawn_once_baseline=True, progress_min_interval_seconds=0.5)
+    now = [500.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    worker._backoff = OperationBackoff(clock=lambda: now[0], jitter_fn=lambda _b: 0.0)
+    waited: list[float] = []
+    worker._wait_fn = lambda secs: (waited.append(secs), now.__setitem__(0, now[0] + secs), False)[2]
+
+    calls: list[tuple[str, float]] = []
+
+    def fake_http(method: str, path: str, *, body: dict[str, Any] | None = None, bearer_token: str | None = None):
+        calls.append((path, now[0]))
+        if path == "/api/v1/auth/challenge":
+            assert body is not None
+            return 200, _signed_challenge_body(identity, str(body["nonce"])), None
+        if path.endswith("/handlers"):
+            return 200, {"accepted_handlers": []}, None
+        if path == "/api/v1/work/claim":
+            return 200, _wordcount_assignment(), None
+        if path == "/api/v1/work/progress":
+            return 200, {"cancelled": False}, None
+        if path == "/api/v1/work/result":
+            return 200, {"accepted": True, "task_status": "COMPLETED", "unit_status": "COMPLETED"}, None
+        raise AssertionError(f"unexpected {method} {path}")
+
+    monkeypatch.setattr(worker, "_http_json_full", fake_http)
+    try:
+        # Fast unit completes in <0.5s -> zero redundant /api/v1/work/progress calls!
+        res = worker.run_once()
+        assert res is not None
+        assert all(p != "/api/v1/work/progress" for p, _ in calls)
+
+        # Shared cooldown set by a progress 429 delays follow-up challenge/claim/result until elapsed.
+        worker.invalidate_verification_cache()
+        worker._backoff.record_transient_failure("progress", retry_after_seconds=1)
+        calls.clear()
+        assert worker.run_once() is None
+        assert calls == []
+        assert worker.pending_backoff_seconds() == 1.0
+    finally:
+        worker.close()
 

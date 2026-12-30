@@ -1,7 +1,7 @@
 # PocketCompute — Stage 4.3 Physical Cross-Device Verification & Controlled Benchmarking
 
 **Date:** 2026-12-30  
-**Branch:** `fix/idle-429-backoff-recovery` (based on `fd80fbe` + uncommitted in-page dashboard admin token update)  
+**Branch:** `fix/idle-429-backoff-recovery` (based on `fd80fbe` + `da3eaae` in-page dashboard admin token entry)
 **Runtime:** Python `3.15.2`  
 **Handler:** `pocketcompute.text.wordcount@1.0.0`  
 **Primary Dataset:** `sherlock_scandal_excerpt.txt` (`19,972` bytes, `468` lines, `chunk_max_bytes=4096`, `5` units)  
@@ -70,7 +70,7 @@ All 12 runs returned `status=COMPLETED`, `5/5` units completed, `0` failed attem
 
 - Actual CPU compute per 5-chunk Sherlock task is tiny on both platforms: **`22–26 ms`** total on Windows (`4–7 ms`/unit) and **`501–733 ms`** total on Android (`100–203 ms`/unit).
 - End-to-end wall time is therefore dominated by coordination, polling, HTTP round-trips, and host scheduling—not CPU execution.
-- Multi-second tail spikes were observed on Windows-involved runs (`windows warmup-1` `46.7 s`, `distributed warmup-1` `28.7 s`, `distributed measured-1` `20.98 s`, `iris windows` `16.7 s`, `iris distributed` `18.3 s`). Inspecting `work_attempts` confirmed that actual unit compute remained `4–7 ms` during those spikes (e.g., `u0004` in `distributed warmup-1` reported `duration_ms=7` across a `23.19 s` `started_at → finished_at` span). Because the existing live coordinator PID `5236` was started without redirecting stdout access logs, whether those gaps came from transient Windows HTTP/coordinator overhead or loopback scheduling cannot be attributed definitively without a dedicated trace.
+- Multi-second tail spikes were observed on Windows-involved runs (`windows warmup-1` `46.7 s`, `distributed warmup-1` `28.7 s`, `distributed measured-1` `20.98 s`, `iris windows` `16.7 s`, `iris distributed` `18.3 s`). Inspecting `work_attempts` confirmed that actual unit compute remained `4–7 ms` during those spikes (e.g., `u0004` in `distributed warmup-1` reported `duration_ms=7` across a `23.19 s` `started_at → finished_at` span). **Subsequent dedicated tracing (Section 7 below) confirmed these spikes were caused by shared `ip:127.0.0.1` HTTP `429` responses (`120 req/60 s`) compounded by per-operation exponential backoff and `progress 429 → challenge 429` cache-invalidation cascades — not pool waits, HTTP timeouts, or SQLite locks.**
 - **Do not claim general distributed acceleration from this workload.** While median distributed time (`1,901.41 ms`) edged out both single-device medians, **mean** distributed time (`8,207.71 ms`) was slower than both single-device means due to the `20.98 s` outlier.
 - Android battery stayed at `99%` and temperature at `35.3 °C` (USB-powered) across all 12 Sherlock runs; `~20 KB` word-count is too short/light to measure meaningful battery discharge.
 
@@ -109,3 +109,32 @@ Now that both physical devices execute deterministically with verified cross-pla
 3. **Larger real datasets (`1–10 MB+`)** where compute + transfer actually outweigh fixed `~1.5–2 s` coordination overhead, so distributed speedup becomes genuinely meaningful.
 4. **Practical CPU preprocessing & ML handlers** (e.g., CSV statistics/normalization, TF-IDF/bag-of-words matrix construction, batched NumPy/Kotlin CPU inference) registered strictly as versioned, allow-listed handlers with golden parity fixtures.
 5. **Measured cost-aware scheduling** only *after* collecting per-device compute throughput and USB/LAN transfer bandwidth curves on larger payloads.
+
+---
+
+## 7. Pre-Merge Root-Cause Trace & P0/P1 Fixes (2026-12-30)
+
+### Root Cause Confirmed (Pre-Fix Trace)
+Using temporary Windows HTTP/pool-wait tracing and timestamped Uvicorn access logging across 9 back-to-back Sherlock runs (`5` `windows`, `4` `distributed`):
+- Windows recorded **`254` HTTP requests**: `213` × `200 OK`, **`41` × `HTTP 429`**, `0` transport errors/timeouts, `0` `401`/`403`/`5xx`.
+- Max HTTP round-trip was **`110.85 ms`**; pool execution (`34` events, `33/34` reused) had **`max_pool_wait_ms = 0.18 ms`**, `max_startup_ms = 0.0 ms`, `max_duration_ms = 4 ms`.
+- **Two compounding causes:** (1) Windows's `3–4 ms`/unit execution looped immediately (`if res is not None: continue`) with per-unit `/work/progress` calls, burning the shared `ip:127.0.0.1` bucket (`120 req/60 s`); (2) a `429` on `/work/progress` invalidated the verification cache, immediately triggering `/auth/challenge` into the exhausted bucket (`36` logged backoff events across `claim`, `challenge`, `result`, `heartbeat`, plus `5` `progress` `429`s), producing `19.7 s`, `34.8 s`, and `39.1 s` spikes. Android also hit `429`s on the shared bucket during burst runs, just less frequently because its per-unit compute is `~92–203 ms`.
+
+### Fixes Implemented (Coordinator Rate Limiter Unchanged)
+- **P0 (`tools/dashboard/server.py`, `tools/dashboard/ui.py`):**
+  - `set_admin_token()` preserves an existing configured token (returning `503`, `preserved_existing=True`) when the admin listener is unreachable.
+  - Enforced `Content-Type: application/json` (`415` on missing/non-JSON) on `POST /api/dashboard/admin-token` and `POST /api/dashboard/admin-token/clear`, added `Sec-Fetch-Site` (`same-origin`/`none`) check alongside existing `Host` and `Origin` (including `Origin: null`) validation, and added a local `5` invalid-auth (`401/403`) / `60 s` throttle (`429` + `Retry-After`).
+- **P1 (`services/worker/client.py`, `tools/dashboard/server.py`):**
+  - Throttled Windows `POST /api/v1/work/progress` via `progress_min_interval_seconds=0.5` (eliminates redundant progress calls on `3–4 ms` units).
+  - Added shared per-worker cooldown (`_shared_cooldown_until`) in `OperationBackoff` so any `429` pauses subsequent `challenge`/`claim`/`result`/`heartbeat`/`progress` calls instead of cascading (while preserving strict per-operation reset on success and verification-cache invalidation).
+  - Honoured explicit positive `Retry-After` shorter than `2 s` on the first failure (`failures == 0`), keeping exponential growth (`2, 4, 8, 16, 32, 60 s + jitter`) on repeated failures or missing/`0` `Retry-After`.
+  - Added `100 ms` cancellable pacing between back-to-back unit claims in `LocalWindowsWorkerController._run_loop`.
+
+### Post-Fix Physical Sherlock Comparison (`5` `windows` + `4` `distributed` + `3` `android`, `60` units, `12/12` hash match)
+- **Total `HTTP 429`s:** dropped from **`41`** (pre-fix 9-run Windows trace alone) to **`10`** across all 12 runs (**`0` on `progress`**; all `10` occurred during `distributed-4` when 8 back-to-back 5-unit tasks genuinely crossed the `120 req/60 s` shared bucket).
+- **Requests across all 12 runs:** `275` total (`253` × `200`, `12` × `201`, `10` × `429`), **`4.58 req/unit`**, `28` `/work/progress` calls (matching Android's `27` completed units).
+- **Measured elapsed times:**
+  - `windows` (`n=5`): median **`1,460.93 ms`**, mean `1,597.21 ms`, min `1,404.76`, max `2,078.72`, **`0` spikes ≥10 s**.
+  - `android` (`n=3`): median **`1,604.89 ms`**, mean `1,656.39 ms`, min `1,588.72`, max `1,775.55`, **`0` spikes ≥10 s**.
+  - `distributed` (`n=4`): median **`1,089.73 ms`**, mean `12,468.91 ms`, min `1,066.40`, max `46,629.76` (`distributed-4` burst outlier; **`1` spike ≥10 s**).
+- **Honest limitation:** Because both workers share `ip:127.0.0.1` (`120 req/60 s`), sustained back-to-back benchmark bursts still cross the coordinator limit (and Android does not yet have client-side progress throttling / shared cooldown — unchanged in this Python-only pre-merge fix).

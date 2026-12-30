@@ -762,7 +762,9 @@ def render_dashboard_html(nonce: str) -> str:
       document.getElementById("btn-clear-token").addEventListener("click", async function () {{
         document.getElementById("admin-token-input").value = "";
         try {{
-          await api("/api/dashboard/admin-token/clear", {{ method: "POST" }});
+          await api("/api/dashboard/admin-token/clear", {{
+            method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}"
+          }});
           showAction("Cleared server-side admin token from memory.", "warn");
           await loadState();
         }} catch (err) {{

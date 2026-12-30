@@ -545,3 +545,146 @@ def test_dashboard_admin_token_can_be_set_and_cleared_in_page_without_leaking(tm
         wt.join(timeout=5)
         at.join(timeout=5)
         dt.join(timeout=5)
+
+
+def test_dashboard_admin_token_preservation_csrf_content_type_and_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import tools.dashboard.server as dash_srv
+
+    existing_token = "existing-valid-admin-token-0123456789"
+    new_candidate = "unreachable-candidate-token-0123456789"
+    replacement_token = "replacement-valid-token-0123456789"
+
+    dash_cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18839,
+        coordinator_worker_port=18830,
+        coordinator_admin_port=18831,
+        admin_token=None,
+    )
+    server, state = create_dashboard_server(dash_cfg)
+    dt = threading.Thread(target=server.serve_forever, daemon=True)
+    dt.start()
+
+    def _raw_post(path: str, body_bytes: bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        conn = http.client.HTTPConnection("127.0.0.1", 18839, timeout=5)
+        try:
+            conn.request("POST", path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, (json.loads(raw) if raw else {}), hdrs
+        finally:
+            conn.close()
+
+    try:
+        _wait_health(18839)
+
+        # 1. Missing Content-Type & wrong Content-Type rejected with 415 on set and clear.
+        for path in ("/api/dashboard/admin-token", "/api/dashboard/admin-token/clear"):
+            code_miss, _, _ = _raw_post(path, b"{}", {"Host": "127.0.0.1:18839"})
+            assert code_miss == 415
+            code_wrong, _, _ = _raw_post(
+                path, b"token=abc", {"Host": "127.0.0.1:18839", "Content-Type": "text/plain"}
+            )
+            assert code_wrong == 415
+
+        # 2. Malformed JSON rejected with 400.
+        code_bad_json, _, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            b"{not-json",
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert code_bad_json == 400
+
+        # 3. Host, Origin, Origin: null, and Sec-Fetch-Site checks.
+        for hdrs in (
+            {"Host": "evil.example:18839", "Content-Type": "application/json"},
+            {"Host": "127.0.0.1:18839", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            {"Host": "127.0.0.1:18839", "Origin": "null", "Content-Type": "application/json"},
+            {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+            {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "same-site", "Content-Type": "application/json"},
+        ):
+            c, _, _ = _raw_post("/api/dashboard/admin-token/clear", b"{}", hdrs)
+            assert c == 403
+
+        # same-origin & none allowed on clear.
+        for sfs in ("same-origin", "none"):
+            c, _, _ = _raw_post(
+                "/api/dashboard/admin-token/clear",
+                b"{}",
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": sfs, "Content-Type": "application/json; charset=utf-8"},
+            )
+            assert c == 200
+
+        # 4. No configured token + unreachable listener stores candidate unverified (200).
+        def _unreachable(*_args: Any, **_kwargs: Any) -> Any:
+            raise ConnectionRefusedError("listener down")
+
+        monkeypatch.setattr(dash_srv, "_http_call", _unreachable)
+        c0, r0, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": existing_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert c0 == 200
+        assert r0["configured"] is True
+        assert r0["verified"] is False
+        assert state.config.admin_token == existing_token
+        assert existing_token not in json.dumps(r0)
+
+        # 5. Existing token + unreachable listener MUST preserve existing token (503).
+        c1, r1, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": new_candidate}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert c1 == 503
+        assert r1["configured"] is True
+        assert r1["verified"] is False
+        assert r1["preserved_existing"] is True
+        assert state.config.admin_token == existing_token
+        assert new_candidate not in json.dumps(r1)
+        assert existing_token not in json.dumps(r1)
+
+        # 6. Existing token + valid replacement succeeds and updates in-memory token.
+        monkeypatch.setattr(
+            dash_srv,
+            "_http_call",
+            lambda *_a, **_kw: (200, {"coordinator_id": "windows-coordinator", "instance_id": "inst-1"}, {}),
+        )
+        c2, r2, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": replacement_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json; charset=utf-8"},
+        )
+        assert c2 == 200
+        assert r2["configured"] is True
+        assert r2["verified"] is True
+        assert state.config.admin_token == replacement_token
+        assert replacement_token not in json.dumps(r2)
+
+        # 7. Repeated invalid token submissions trigger local 429 throttle with Retry-After.
+        monkeypatch.setattr(dash_srv, "_http_call", lambda *_a, **_kw: (401, {}, {}))
+        for _ in range(5):
+            ci, ri, _ = _raw_post(
+                "/api/dashboard/admin-token",
+                json.dumps({"token": "wrong-candidate-token-0123456789"}).encode("utf-8"),
+                {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+            )
+            assert ci == 401
+            assert state.config.admin_token == replacement_token
+            assert "wrong-candidate-token-0123456789" not in json.dumps(ri)
+        cth, rth, hth = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": replacement_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert cth == 429
+        assert rth["retry_after_seconds"] >= 1
+        assert int(hth["retry-after"]) >= 1
+    finally:
+        state.shutdown()
+        server.shutdown()
+        server.server_close()
+        dt.join(timeout=5)
