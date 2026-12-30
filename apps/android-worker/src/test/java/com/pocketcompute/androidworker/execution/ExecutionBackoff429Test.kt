@@ -511,9 +511,9 @@ class ExecutionBackoff429Test {
             canExecute = { false },
             verifyCoordinator = { CoordinatorVerifyResult.Ok },
         )
-        val monoAfter = System.nanoTime() / 1_000_000L
         val boReading = backoff.clockMillis()
         val execReading = exec.clockMillis()
+        val monoAfter = System.nanoTime() / 1_000_000L
         assertTrue(boReading in monoBefore..monoAfter, "backoff clock=$boReading not in monotonic range $monoBefore..$monoAfter")
         assertTrue(execReading in monoBefore..monoAfter, "exec clock=$execReading not in monotonic range $monoBefore..$monoAfter")
         // Sanity check: monotonic uptime millis differs from epoch wall millis (since year 1970).

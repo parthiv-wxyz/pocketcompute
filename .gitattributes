@@ -1,0 +1,4 @@
+# Preserve LF line endings for datasets and fixtures whose exact byte lengths and SHA-256 hashes are verified in tests.
+tools/dashboard/datasets/*.txt text eol=lf
+tools/dashboard/datasets/*.csv text eol=lf
+shared/protocol/fixtures/*.json text eol=lf
