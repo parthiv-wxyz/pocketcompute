@@ -170,6 +170,37 @@ class Database:
                 self._migrate_v1_to_v2()
             if version < 3:
                 self._migrate_v2_to_v3()
+            self._ensure_execution_traces_table()
+
+    def _ensure_execution_traces_table(self) -> None:
+        """Create bounded observability table on both fresh and existing v3 databases."""
+        with self.immediate_transaction(foreign_keys=True) as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution_traces (
+                    trace_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    work_unit_id TEXT,
+                    attempt_id TEXT,
+                    node_id TEXT,
+                    handler_id TEXT,
+                    handler_version TEXT,
+                    stage TEXT NOT NULL,
+                    status TEXT,
+                    duration_ms REAL,
+                    correlation_id TEXT,
+                    occurred_at TEXT NOT NULL,
+                    metadata_json TEXT,
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_execution_traces_task ON execution_traces(task_id, trace_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_execution_traces_occurred ON execution_traces(occurred_at)"
+            )
 
     def _migrate_v0_to_v1(self) -> None:
         """Create/upgrade base schema to version 1 atomically without executescript()."""
@@ -2097,3 +2128,276 @@ class Database:
                 (worker_role_tag, *pair_params),
             ).fetchall()
             return any(not _is_expired_timestamp(r["deadline_at"], effective_now) for r in rows)
+
+    _TRACE_SAFE_METADATA_KEYS: frozenset[str] = frozenset(
+        {
+            "total_units",
+            "attempt_number",
+            "worker_duration_ms",
+            "progress_percent",
+            "error_code",
+            "target_role",
+            "created",
+            "accepted",
+            "reason",
+            "reclaimed_count",
+            "unit_count",
+        }
+    )
+
+    def record_execution_trace(
+        self,
+        *,
+        task_id: str,
+        stage: str,
+        occurred_at: datetime | None = None,
+        work_unit_id: str | None = None,
+        attempt_id: str | None = None,
+        node_id: str | None = None,
+        handler_id: str | None = None,
+        handler_version: str | None = None,
+        status: str | None = None,
+        duration_ms: float | None = None,
+        correlation_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        max_rows: int = 10_000,
+    ) -> int | None:
+        """Persist a bounded, privacy-safe execution lifecycle trace record.
+
+        Best-effort: callers never fail task execution if trace storage fails.
+        """
+        safe_meta: dict[str, Any] | None = None
+        if metadata:
+            filtered = {
+                k: v
+                for k, v in metadata.items()
+                if k in self._TRACE_SAFE_METADATA_KEYS and isinstance(v, (int, float, bool, str))
+            }
+            if filtered:
+                # Truncate any string value to avoid leaking large text or payloads.
+                safe_meta = {k: (v[:80] if isinstance(v, str) else v) for k, v in filtered.items()}
+        encoded_meta = json.dumps(safe_meta, separators=(",", ":"), sort_keys=True) if safe_meta else None
+        rounded_dur = round(float(duration_ms), 3) if duration_ms is not None else None
+        when = encode_time(occurred_at if occurred_at is not None else utc_now())
+        bounded_max = max(100, min(int(max_rows), 50_000))
+        try:
+            with self.connection() as connection:
+                cur = connection.execute(
+                    """INSERT INTO execution_traces (
+                        task_id, work_unit_id, attempt_id, node_id,
+                        handler_id, handler_version, stage, status,
+                        duration_ms, correlation_id, occurred_at, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        task_id,
+                        work_unit_id,
+                        attempt_id,
+                        node_id,
+                        handler_id,
+                        handler_version,
+                        stage[:64],
+                        status[:32] if status is not None else None,
+                        rounded_dur,
+                        correlation_id[:64] if correlation_id is not None else None,
+                        when,
+                        encoded_meta,
+                    ),
+                )
+                row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+                # Prune oldest rows periodically when table grows beyond bounded retention limit.
+                if row_id is not None and row_id % 100 == 0:
+                    count_row = connection.execute("SELECT COUNT(*) AS cnt FROM execution_traces").fetchone()
+                    total = int(count_row["cnt"]) if count_row is not None else 0
+                    if total > bounded_max:
+                        excess = total - bounded_max
+                        connection.execute(
+                            """DELETE FROM execution_traces WHERE trace_id IN (
+                                SELECT trace_id FROM execution_traces ORDER BY trace_id ASC LIMIT ?
+                            )""",
+                            (excess,),
+                        )
+                return row_id
+        except sqlite3.Error as exc:
+            logger.debug("Execution trace write skipped task_id=%s stage=%s: %s", task_id, stage, type(exc).__name__)
+            return None
+
+    def get_task_traces(self, task_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 1000))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT trace_id, task_id, work_unit_id, attempt_id, node_id,
+                          handler_id, handler_version, stage, status,
+                          duration_ms, correlation_id, occurred_at, metadata_json
+                   FROM execution_traces
+                   WHERE task_id = ?
+                   ORDER BY trace_id ASC
+                   LIMIT ?""",
+                (task_id, bounded),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            meta = json.loads(r["metadata_json"]) if r["metadata_json"] else None
+            out.append(
+                {
+                    "trace_id": int(r["trace_id"]),
+                    "task_id": str(r["task_id"]),
+                    "work_unit_id": r["work_unit_id"],
+                    "attempt_id": r["attempt_id"],
+                    "node_id": r["node_id"],
+                    "handler_id": r["handler_id"],
+                    "handler_version": r["handler_version"],
+                    "stage": str(r["stage"]),
+                    "status": r["status"],
+                    "duration_ms": float(r["duration_ms"]) if r["duration_ms"] is not None else None,
+                    "correlation_id": r["correlation_id"],
+                    "occurred_at": str(r["occurred_at"]),
+                    "metadata": meta,
+                }
+            )
+        return out
+
+    def build_task_trace_summary(self, task_id: str, *, limit: int = 200) -> dict[str, Any]:
+        """Compute non-overlapping stage latency breakdown from persisted trace rows.
+
+        Missing stages are represented as None (never fabricated as 0).
+        """
+        traces = self.get_task_traces(task_id, limit=limit)
+        task_submitted_at: datetime | None = None
+        task_persisted_at: datetime | None = None
+        task_completed_at: datetime | None = None
+        validation_ms: float | None = None
+        persist_ms: float | None = None
+        aggregation_ms: float | None = None
+        reclaim_count = 0
+        cancelled = False
+
+        unit_map: dict[str, dict[str, Any]] = {}
+        queue_waits: list[float] = []
+        worker_execs: list[float] = []
+        validate_totals: list[float] = []
+        commit_totals: list[float] = []
+        attempt_ids: set[str] = set()
+
+        for row in traces:
+            stage = row["stage"]
+            ts = _parse_utc_timestamp(row["occurred_at"])
+            dur = row["duration_ms"]
+            meta = row["metadata"] or {}
+            uid = row["work_unit_id"]
+            aid = row["attempt_id"]
+            if aid:
+                attempt_ids.add(aid)
+
+            if stage == "task.submitted" and ts is not None and task_submitted_at is None:
+                task_submitted_at = ts
+            elif stage == "task.validated" and dur is not None:
+                validation_ms = dur
+            elif stage == "task.persisted":
+                if ts is not None and task_persisted_at is None:
+                    task_persisted_at = ts
+                if dur is not None:
+                    persist_ms = dur
+            elif stage == "task.aggregation_completed" and dur is not None:
+                aggregation_ms = dur
+            elif stage == "task.completed" and ts is not None:
+                task_completed_at = ts
+            elif stage == "task.cancelled":
+                cancelled = True
+                if ts is not None and task_completed_at is None:
+                    task_completed_at = ts
+            elif stage == "work.reclaimed":
+                reclaim_count += 1
+
+            if uid:
+                entry = unit_map.setdefault(
+                    uid,
+                    {
+                        "work_unit_id": uid,
+                        "node_id": None,
+                        "attempt_count": 0,
+                        "status": None,
+                        "queue_wait_ms": None,
+                        "assign_to_result_ms": None,
+                        "worker_duration_ms": None,
+                        "validate_ms": None,
+                        "commit_ms": None,
+                        "_assigned_at": None,
+                        "_result_at": None,
+                        "_attempts": set(),
+                    },
+                )
+                if aid:
+                    entry["_attempts"].add(aid)
+                    entry["attempt_count"] = len(entry["_attempts"])
+                if row["node_id"]:
+                    entry["node_id"] = row["node_id"]
+                if stage == "work.assigned":
+                    if entry["_assigned_at"] is None and ts is not None:
+                        entry["_assigned_at"] = ts
+                        if task_persisted_at is not None:
+                            qw = round(max(0.0, (ts - task_persisted_at).total_seconds() * 1000.0), 2)
+                            entry["queue_wait_ms"] = qw
+                            queue_waits.append(qw)
+                    entry["status"] = "ASSIGNED"
+                elif stage == "work.result_received":
+                    if ts is not None:
+                        entry["_result_at"] = ts
+                        if entry["_assigned_at"] is not None:
+                            entry["assign_to_result_ms"] = round(
+                                max(0.0, (ts - entry["_assigned_at"]).total_seconds() * 1000.0), 2
+                            )
+                elif stage == "work.result_validated" and dur is not None:
+                    entry["validate_ms"] = round(dur, 2)
+                    validate_totals.append(dur)
+                elif stage in ("work.completed", "work.failed"):
+                    entry["status"] = "COMPLETED" if stage == "work.completed" else "FAILED"
+                    if dur is not None:
+                        entry["commit_ms"] = round(dur, 2)
+                        commit_totals.append(dur)
+                    wd = meta.get("worker_duration_ms")
+                    if isinstance(wd, (int, float)):
+                        entry["worker_duration_ms"] = round(float(wd), 2)
+                        worker_execs.append(float(wd))
+
+        per_unit = []
+        for uid in sorted(unit_map):
+            item = unit_map[uid]
+            per_unit.append(
+                {
+                    "work_unit_id": item["work_unit_id"],
+                    "node_id": item["node_id"],
+                    "attempt_count": item["attempt_count"],
+                    "status": item["status"],
+                    "queue_wait_ms": item["queue_wait_ms"],
+                    "assign_to_result_ms": item["assign_to_result_ms"],
+                    "worker_duration_ms": item["worker_duration_ms"],
+                    "validate_ms": item["validate_ms"],
+                    "commit_ms": item["commit_ms"],
+                }
+            )
+
+        total_server_ms = None
+        if task_submitted_at is not None and task_completed_at is not None:
+            total_server_ms = round(max(0.0, (task_completed_at - task_submitted_at).total_seconds() * 1000.0), 2)
+
+        return {
+            "task_id": task_id,
+            "trace_count": len(traces),
+            "summary": {
+                "total_server_ms": total_server_ms,
+                "validation_ms": round(validation_ms, 2) if validation_ms is not None else None,
+                "persist_ms": round(persist_ms, 2) if persist_ms is not None else None,
+                "aggregation_ms": round(aggregation_ms, 2) if aggregation_ms is not None else None,
+                "queue_to_claim_avg_ms": round(sum(queue_waits) / len(queue_waits), 2) if queue_waits else None,
+                "queue_to_claim_max_ms": round(max(queue_waits), 2) if queue_waits else None,
+                "worker_exec_total_ms": round(sum(worker_execs), 2) if worker_execs else None,
+                "worker_exec_avg_ms": round(sum(worker_execs) / len(worker_execs), 2) if worker_execs else None,
+                "result_validate_total_ms": round(sum(validate_totals), 2) if validate_totals else None,
+                "result_commit_total_ms": round(sum(commit_totals), 2) if commit_totals else None,
+                "attempt_count": len(attempt_ids),
+                "reclaim_count": reclaim_count,
+                "cancelled": cancelled,
+            },
+            "per_unit": per_unit,
+            "traces": traces,
+        }

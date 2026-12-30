@@ -833,6 +833,35 @@ class DashboardAppState:
             self._state_cache = None
         return status_code, result_payload
 
+    def fetch_task_trace(self, task_id: str) -> tuple[int, dict[str, Any]]:
+        if not _TASK_ID_RE.match(task_id):
+            return 400, {"error": "Invalid task_id"}
+        if not self.config.admin_token:
+            return 503, {"error": "No server-side admin token configured"}
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {rem}s",
+                "retry_after_seconds": rem,
+            }
+        try:
+            code, resp, hdr = _http_call(
+                self.config.coordinator_host,
+                self.config.coordinator_admin_port,
+                "GET",
+                f"/api/v1/tasks/{task_id}/trace?limit=200",
+                headers=self._admin_headers(),
+                timeout=5.0,
+            )
+        except Exception as exc:
+            return 503, {"error": f"Coordinator admin listener unreachable: {type(exc).__name__}"}
+        if code == 429:
+            retry_after = self._note_admin_429(hdr)
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {retry_after}s",
+                "retry_after_seconds": retry_after,
+            }
+        return code, sanitize_output(resp)
+
     def fetch_task_detail(self, task_id: str) -> tuple[int, dict[str, Any]]:
         if not _TASK_ID_RE.fullmatch(task_id):
             return 400, {"error": "Invalid task_id"}
@@ -1148,6 +1177,11 @@ def create_dashboard_server(
                     return
                 safe_file = f"{re.sub(r'[^A-Za-z0-9._-]', '_', tid)}_result.json"
                 self._send_json(200, detail, attachment_name=safe_file)
+                return
+            if path.startswith("/api/dashboard/tasks/") and path.endswith("/trace"):
+                tid = path[len("/api/dashboard/tasks/") : -len("/trace")]
+                code, trace_data = state.fetch_task_trace(tid)
+                self._send_json(code, trace_data, retry_after=trace_data.get("retry_after_seconds"))
                 return
             if path.startswith("/api/dashboard/tasks/"):
                 tid = path[len("/api/dashboard/tasks/") :]

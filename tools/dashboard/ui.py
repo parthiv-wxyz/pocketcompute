@@ -239,6 +239,7 @@ def render_dashboard_html(nonce: str) -> str:
         <h2>3. Live Task Execution &amp; Result Verification</h2>
         <div class="row">
           <select id="task-select" aria-label="Select coordinator task"></select>
+          <button id="btn-load-trace" type="button">Load Trace</button>
           <button id="btn-cancel-task" type="button" class="danger" disabled>Cancel Task</button>
           <button id="btn-download-result" type="button" disabled>Download Result JSON</button>
         </div>
@@ -252,6 +253,9 @@ def render_dashboard_html(nonce: str) -> str:
         </table>
       </div>
       <div id="result-box" style="margin-top:10px;"></div>
+      <div id="trace-box" style="margin-top:12px;">
+        <div class="sub">Execution diagnostics load on demand (never auto-polled) to avoid rate-limit overhead.</div>
+      </div>
     </section>
 
     <!-- 5. Real Benchmark Comparison & Event Stream -->
@@ -729,6 +733,50 @@ def render_dashboard_html(nonce: str) -> str:
       }}
 
       document.getElementById("btn-refresh").addEventListener("click", loadState);
+      document.getElementById("btn-load-trace").addEventListener("click", async function () {{
+        const box = document.getElementById("trace-box");
+        if (!selectedTaskId) {{
+          showAction("Select a task first to load its execution trace.", "warn");
+          return;
+        }}
+        clear(box);
+        box.appendChild(el("div", "sub", "Loading real execution trace for " + selectedTaskId + "..."));
+        try {{
+          const data = await api("/api/dashboard/tasks/" + encodeURIComponent(selectedTaskId) + "/trace");
+          clear(box);
+          const s = data.summary || {{}};
+          const fmt = (v) => (v === null || v === undefined ? "Unavailable" : (Number(v).toFixed(2) + " ms"));
+          box.appendChild(el("div", "sub", "Execution Trace (" + (data.trace_count || 0) + " records) — Total server: " + fmt(s.total_server_ms) + " | Validate: " + fmt(s.validation_ms) + " | Persist: " + fmt(s.persist_ms) + " | Avg queue->claim: " + fmt(s.queue_to_claim_avg_ms) + " | Worker exec: " + fmt(s.worker_exec_total_ms) + " | Aggregation: " + fmt(s.aggregation_ms)));
+          const wrap = el("div", "table-wrap");
+          wrap.style.marginTop = "6px";
+          const tbl = el("table");
+          const thead = el("thead");
+          const hr = el("tr");
+          ["Unit", "Status", "Worker", "Attempts", "Queue Wait", "Assign->Result", "Worker Exec", "Validate", "Commit"].forEach(function (h) {{ hr.appendChild(el("th", "", h)); }});
+          thead.appendChild(hr);
+          tbl.appendChild(thead);
+          const tbody = el("tbody");
+          (data.per_unit || []).forEach(function (u) {{
+            const tr = el("tr");
+            tr.appendChild(el("td", "mono", u.work_unit_id));
+            tr.appendChild(el("td", "", u.status || "—"));
+            tr.appendChild(el("td", "mono", u.node_id || "—"));
+            tr.appendChild(el("td", "mono", String(u.attempt_count || 0)));
+            tr.appendChild(el("td", "mono", fmt(u.queue_wait_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.assign_to_result_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.worker_duration_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.validate_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.commit_ms)));
+            tbody.appendChild(tr);
+          }});
+          tbl.appendChild(tbody);
+          wrap.appendChild(tbl);
+          box.appendChild(wrap);
+        }} catch (err) {{
+          clear(box);
+          box.appendChild(el("div", "banner err", "Trace unavailable: " + err.message));
+        }}
+      }});
       async function submitAdminToken() {{
         const input = document.getElementById("admin-token-input");
         const tokenVal = input.value;
