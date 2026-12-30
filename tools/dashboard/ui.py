@@ -301,6 +301,7 @@ def render_dashboard_html(nonce: str) -> str:
       let pollTimer = null;
       let stateInFlight = false;
       let taskDetailInFlight = false;
+      let traceInFlight = false;
       let submitInFlight = false;
       let pendingAbort = null;
       let backoffAttempt = 0;
@@ -739,20 +740,25 @@ def render_dashboard_html(nonce: str) -> str:
           showAction("Select a task first to load its execution trace.", "warn");
           return;
         }}
+        if (traceInFlight) return;
+        const requestedTaskId = selectedTaskId;
+        traceInFlight = true;
         clear(box);
-        box.appendChild(el("div", "sub", "Loading real execution trace for " + selectedTaskId + "..."));
+        box.appendChild(el("div", "sub", "Loading real execution trace for " + requestedTaskId + "..."));
         try {{
-          const data = await api("/api/dashboard/tasks/" + encodeURIComponent(selectedTaskId) + "/trace");
+          const data = await api("/api/dashboard/tasks/" + encodeURIComponent(requestedTaskId) + "/trace");
+          if (selectedTaskId !== requestedTaskId) return;
           clear(box);
           const s = data.summary || {{}};
           const fmt = (v) => (v === null || v === undefined ? "Unavailable" : (Number(v).toFixed(2) + " ms"));
-          box.appendChild(el("div", "sub", "Execution Trace (" + (data.trace_count || 0) + " records) — Total server: " + fmt(s.total_server_ms) + " | Validate: " + fmt(s.validation_ms) + " | Persist: " + fmt(s.persist_ms) + " | Avg queue->claim: " + fmt(s.queue_to_claim_avg_ms) + " | Worker exec: " + fmt(s.worker_exec_total_ms) + " | Aggregation: " + fmt(s.aggregation_ms)));
+          const truncNote = data.truncated ? " [truncated view; summary uses full lifecycle]" : "";
+          box.appendChild(el("div", "sub", "Execution Trace (" + (data.trace_count || 0) + "/" + (data.total_trace_count || data.trace_count || 0) + " records" + truncNote + ") — Total server: " + fmt(s.total_server_ms) + " | Validate: " + fmt(s.validation_ms) + " | Agg: " + fmt(s.aggregation_ms) + " | Avg queue->claim: " + fmt(s.queue_to_claim_avg_ms) + " | Worker exec: " + fmt(s.worker_exec_total_ms) + " | Failed exec: " + fmt(s.failed_worker_exec_total_ms)));
           const wrap = el("div", "table-wrap");
           wrap.style.marginTop = "6px";
           const tbl = el("table");
           const thead = el("thead");
           const hr = el("tr");
-          ["Unit", "Status", "Worker", "Attempts", "Queue Wait", "Assign->Result", "Worker Exec", "Validate", "Commit"].forEach(function (h) {{ hr.appendChild(el("th", "", h)); }});
+          ["Unit", "Status", "Worker", "Attempts", "Queue Wait", "Assign->Result", "Worker Exec", "Validate"].forEach(function (h) {{ hr.appendChild(el("th", "", h)); }});
           thead.appendChild(hr);
           tbl.appendChild(thead);
           const tbody = el("tbody");
@@ -766,15 +772,17 @@ def render_dashboard_html(nonce: str) -> str:
             tr.appendChild(el("td", "mono", fmt(u.assign_to_result_ms)));
             tr.appendChild(el("td", "mono", fmt(u.worker_duration_ms)));
             tr.appendChild(el("td", "mono", fmt(u.validate_ms)));
-            tr.appendChild(el("td", "mono", fmt(u.commit_ms)));
             tbody.appendChild(tr);
           }});
           tbl.appendChild(tbody);
           wrap.appendChild(tbl);
           box.appendChild(wrap);
         }} catch (err) {{
+          if (selectedTaskId !== requestedTaskId) return;
           clear(box);
           box.appendChild(el("div", "banner err", "Trace unavailable: " + err.message));
+        }} finally {{
+          traceInFlight = false;
         }}
       }});
       async function submitAdminToken() {{

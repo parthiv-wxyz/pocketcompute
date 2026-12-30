@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1115,7 +1116,10 @@ class CoordinatorConnectivityTest {
         )
         try {
             harness.controller.onForeground()
-            withTimeout(1_000) { connected.await() }
+            withTimeout(1_000) {
+                connected.await()
+                harness.state.first { it == ConnectivityState.CONNECTED }
+            }
             assertEquals(ConnectivityState.CONNECTED, harness.state.value)
             assertTrue(harness.monitoringEnabled.value)
 

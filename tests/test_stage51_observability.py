@@ -167,7 +167,7 @@ def test_trace_lifecycle_auth_restart_and_consistency(tmp_path: Path) -> None:
         s = body["summary"]
         assert s["total_server_ms"] is not None and s["total_server_ms"] >= 0.0
         assert s["validation_ms"] is not None
-        assert s["persist_ms"] is not None
+        assert s["persist_ms"] is None  # task.persisted is emitted in-tx (zero extra transaction)
         assert s["aggregation_ms"] is not None
         assert s["queue_to_claim_avg_ms"] is not None
         assert s["worker_exec_total_ms"] == 7.0
@@ -179,7 +179,7 @@ def test_trace_lifecycle_auth_restart_and_consistency(tmp_path: Path) -> None:
         assert u0["status"] == "COMPLETED"
         assert u0["worker_duration_ms"] == 7.0
         assert u0["validate_ms"] is not None
-        assert u0["commit_ms"] is not None
+        assert u0["commit_ms"] is None  # work.completed is emitted in-tx (zero extra transaction)
 
         # Never leak secret tokens or dataset text in trace JSON.
         raw_dump = json.dumps(body)
@@ -281,6 +281,7 @@ def test_trace_non_finite_nested_metadata_v3_upgrade_and_active_retention(tmp_pa
         max_attempts=3,
         units=[{"work_unit_id": "task-active-1-u0000", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
         now=now,
+        emit_traces=False,
     )
     db.record_execution_trace(
         task_id="task-active-1",
@@ -341,3 +342,133 @@ def test_trace_non_finite_nested_metadata_v3_upgrade_and_active_retention(tmp_pa
     for i in range(110):
         reopened.record_execution_trace(task_id="task-term-1", stage="work.progress", occurred_at=now + timedelta(milliseconds=i), max_rows=100)
     assert reopened.get_task_traces("task-active-1") != []
+
+
+def test_trace_retry_isolation_truncation_reclaim_slug_filter_and_strict_bound(tmp_path: Path) -> None:
+    db = Database(tmp_path / "obs_deep.sqlite3")
+    now = datetime.now(timezone.utc)
+    db.create_task_with_units(
+        task_id="t-retry",
+        idempotency_key=None,
+        handler_id=TEXT_WORDCOUNT_HANDLER_ID,
+        handler_version=TEXT_WORDCOUNT_HANDLER_VERSION,
+        parameters_json="{}",
+        deadline_at=now + timedelta(seconds=120),
+        lease_seconds=60,
+        max_attempts=3,
+        units=[{"work_unit_id": "t-retry-u0", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
+        now=now,
+    )
+    # Finding #1: Retry does NOT contaminate assign_to_result_ms or mix failed/completed exec totals.
+    db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a1", node_id="w1", stage="work.assigned", occurred_at=now + timedelta(milliseconds=100))
+    db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a1", node_id="w1", stage="work.failed", occurred_at=now + timedelta(milliseconds=5000), metadata={"worker_duration_ms": 500, "error_code": "worker_timeout"})
+    db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a2", node_id="w2", stage="work.assigned", occurred_at=now + timedelta(milliseconds=10000))
+    db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a2", node_id="w2", stage="work.result_received", occurred_at=now + timedelta(milliseconds=10200))
+    db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a2", node_id="w2", stage="work.completed", occurred_at=now + timedelta(milliseconds=10210), metadata={"worker_duration_ms": 20})
+    sr = db.build_task_trace_summary("t-retry")
+    u0 = sr["per_unit"][0]
+    assert u0["attempt_id"] == "a2"
+    assert u0["attempt_count"] == 2
+    assert u0["assign_to_result_ms"] == pytest.approx(200.0, abs=0.5)
+    assert u0["worker_duration_ms"] == 20.0
+    assert sr["summary"]["worker_exec_total_ms"] == 20.0
+    assert sr["summary"]["failed_worker_exec_total_ms"] == 500.0
+    assert len(u0["attempts"]) == 2
+
+    # Finding #2: >200 progress rows still preserve task.completed and aggregation_ms in summary + truncated=True.
+    for i in range(250):
+        db.record_execution_trace(task_id="t-retry", work_unit_id="t-retry-u0", attempt_id="a2", stage="work.progress", occurred_at=now + timedelta(milliseconds=i), metadata={"progress_percent": i % 100})
+    db.record_execution_trace(task_id="t-retry", stage="task.aggregation_completed", duration_ms=12.5, occurred_at=now + timedelta(milliseconds=10500))
+    db.record_execution_trace(task_id="t-retry", stage="task.completed", occurred_at=now + timedelta(milliseconds=10510))
+    trunc = db.build_task_trace_summary("t-retry", limit=200)
+    assert trunc["truncated"] is True
+    assert trunc["trace_count"] == 200
+    assert trunc["total_trace_count"] > 200
+    assert trunc["summary"]["aggregation_ms"] == 12.5
+    assert trunc["summary"]["total_server_ms"] is not None
+
+    # Finding #5: Bearer/secret text in reason or error_code is dropped by strict slug regex.
+    db.record_execution_trace(task_id="t-retry", stage="work.failed", metadata={"reason": "Bearer secret-token-value", "error_code": "bad code with spaces"})
+    last = db.get_task_traces("t-retry", limit=1000)[-1]
+    assert last["metadata"] is None
+
+    # Finding #10: Custom max_rows=100 is strictly enforced at 199 inserts.
+    db_strict = Database(tmp_path / "obs_strict.sqlite3")
+    db_strict.create_task_with_units(
+        task_id="t-strict",
+        idempotency_key=None,
+        handler_id=TEXT_WORDCOUNT_HANDLER_ID,
+        handler_version=TEXT_WORDCOUNT_HANDLER_VERSION,
+        parameters_json="{}",
+        deadline_at=now + timedelta(seconds=60),
+        lease_seconds=60,
+        max_attempts=3,
+        units=[{"work_unit_id": "t-strict-u0", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
+        now=now,
+    )
+    for i in range(199):
+        db_strict.record_execution_trace(task_id="t-strict", stage="work.progress", max_rows=100, occurred_at=now + timedelta(milliseconds=i))
+    with db_strict.connection() as conn:
+        cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM execution_traces").fetchone()["cnt"])
+    assert cnt <= 100
+
+
+def test_reclaim_emits_trace_and_rejected_result_does_not_pollute_traces(tmp_path: Path) -> None:
+    db = Database(tmp_path / "obs_reclaim.sqlite3")
+    now = datetime.now(timezone.utc)
+    db.create_task_with_units(
+        task_id="t-rec",
+        idempotency_key=None,
+        handler_id=TEXT_WORDCOUNT_HANDLER_ID,
+        handler_version=TEXT_WORDCOUNT_HANDLER_VERSION,
+        parameters_json="{}",
+        deadline_at=now + timedelta(seconds=120),
+        lease_seconds=5,
+        max_attempts=3,
+        units=[{"work_unit_id": "t-rec-u0", "unit_index": 0, "payload_json": "{}", "input_sha256": "sha256:" + "0" * 64, "target_role": "any"}],
+        now=now,
+    )
+    db.create_node(
+        {
+            "node_id": "w1",
+            "display_name": "Worker 1",
+            "role": "worker",
+            "agent_version": "0.1.0",
+            "protocol_version": "1.0.0",
+        },
+        now,
+    )
+    db.set_node_handlers("w1", [(TEXT_WORDCOUNT_HANDLER_ID, TEXT_WORDCOUNT_HANDLER_VERSION)], now=now)
+    claimed = db.claim_next_work_unit(
+        node_id="w1",
+        supported_handlers=[(TEXT_WORDCOUNT_HANDLER_ID, TEXT_WORDCOUNT_HANDLER_VERSION)],
+        worker_role_tag="windows",
+        attempt_id="att-rec-1",
+        now=now,
+    )
+    assert claimed is not None
+
+    # Finding #6: Wrong-worker result submission is rejected and writes NO work.result_received trace.
+    bad = db.commit_work_result(
+        task_id="t-rec",
+        work_unit_id="t-rec-u0",
+        attempt_id="att-rec-1",
+        node_id="wrong-worker",
+        succeeded=True,
+        result_json="{}",
+        result_sha256="sha256:" + "a" * 64,
+        error_code=None,
+        error_message=None,
+        duration_ms=999,
+        now=now + timedelta(seconds=1),
+    )
+    assert bad["accepted"] is False
+    stages_before = [r["stage"] for r in db.get_task_traces("t-rec")]
+    assert "work.result_received" not in stages_before
+
+    # Finding #4: Lease expiry reclaim emits work.reclaimed and increments reclaim_count.
+    reclaimed = db.reclaim_expired_work(now + timedelta(seconds=10))
+    assert reclaimed["requeued_units"] == ["t-rec-u0"]
+    summary = db.build_task_trace_summary("t-rec")
+    assert summary["summary"]["reclaim_count"] == 1
+    assert any(r["stage"] == "work.reclaimed" and r["attempt_id"] == "att-rec-1" for r in summary["traces"])

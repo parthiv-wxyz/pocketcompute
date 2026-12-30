@@ -1318,31 +1318,16 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             return WorkClaimResponse(assignment=None)
         now = utc_now()
         attempt_id = f"att-{uuid4().hex[:24]}"
-        t_claim0 = time.perf_counter()
         claimed = database.claim_next_work_unit(
             node_id=node_id,
             supported_handlers=supported,
             worker_role_tag=payload.worker_role_tag,
             attempt_id=attempt_id,
             now=now,
+            trace_correlation_id=request_id(request),
         )
-        claim_ms = (time.perf_counter() - t_claim0) * 1000.0
         if claimed is None:
             return WorkClaimResponse(assignment=None)
-        database.record_execution_trace(
-            task_id=claimed["task_id"],
-            work_unit_id=claimed["work_unit_id"],
-            attempt_id=claimed["attempt_id"],
-            node_id=node_id,
-            handler_id=claimed["handler_id"],
-            handler_version=claimed["handler_version"],
-            stage="work.assigned",
-            status="ASSIGNED",
-            duration_ms=claim_ms,
-            correlation_id=request_id(request),
-            occurred_at=now,
-            metadata={"attempt_number": claimed["attempt_number"]},
-        )
         event_hub.publish(
             "work.assigned",
             node_id=node_id,
@@ -1391,19 +1376,8 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             node_id=node_id,
             progress_percent=payload.progress_percent,
             now=now_prog,
+            trace_correlation_id=request_id(request),
         )
-        if res["accepted"]:
-            database.record_execution_trace(
-                task_id=payload.task_id,
-                work_unit_id=payload.work_unit_id,
-                attempt_id=payload.attempt_id,
-                node_id=node_id,
-                stage="work.progress",
-                status=res["status"],
-                correlation_id=request_id(request),
-                occurred_at=now_prog,
-                metadata={"progress_percent": int(payload.progress_percent)},
-            )
         return WorkProgressResponse(
             accepted=bool(res["accepted"]),
             status=res["status"],
@@ -1434,21 +1408,6 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         if task_row["handler_id"] != payload.handler_id or task_row["handler_version"] != payload.handler_version:
             raise api_error(400, "handler_mismatch", "Result handler does not match task handler")
 
-        await asyncio.to_thread(
-            database.record_execution_trace,
-            task_id=payload.task_id,
-            work_unit_id=payload.work_unit_id,
-            attempt_id=payload.attempt_id,
-            node_id=node_id,
-            handler_id=payload.handler_id,
-            handler_version=payload.handler_version,
-            stage="work.result_received",
-            status=payload.status.upper(),
-            correlation_id=corr_id,
-            occurred_at=now,
-            metadata={"worker_duration_ms": payload.duration_ms},
-        )
-
         units = await asyncio.to_thread(database.get_task_units, payload.task_id)
         unit_row = next((u for u in units if u["work_unit_id"] == payload.work_unit_id), None)
         if unit_row is None:
@@ -1468,22 +1427,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             except HandlerValidationError as exc:
                 raise api_error(422, "invalid_result", str(exc)) from exc
             val_ms = (time.perf_counter() - t_val0) * 1000.0
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=payload.task_id,
-                work_unit_id=payload.work_unit_id,
-                attempt_id=payload.attempt_id,
-                node_id=node_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="work.result_validated",
-                status="VALID",
-                duration_ms=val_ms,
-                correlation_id=corr_id,
-                occurred_at=utc_now(),
-            )
             verified_json = canonical_json(verified_output)
-            t_commit0 = time.perf_counter()
             commit = await asyncio.to_thread(
                 database.commit_work_result,
                 task_id=payload.task_id,
@@ -1497,12 +1441,14 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 error_message=None,
                 duration_ms=payload.duration_ms,
                 now=now,
+                handler_id=payload.handler_id,
+                handler_version=payload.handler_version,
+                trace_validate_ms=val_ms,
+                trace_correlation_id=corr_id,
             )
-            commit_ms = (time.perf_counter() - t_commit0) * 1000.0
         else:
             err_code = payload.error.code if payload.error is not None else "execution_failed"
             err_msg = payload.error.message if payload.error is not None else "Worker reported failure"
-            t_commit0 = time.perf_counter()
             commit = await asyncio.to_thread(
                 database.commit_work_result,
                 task_id=payload.task_id,
@@ -1516,8 +1462,10 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 error_message=err_msg,
                 duration_ms=payload.duration_ms,
                 now=now,
+                handler_id=payload.handler_id,
+                handler_version=payload.handler_version,
+                trace_correlation_id=corr_id,
             )
-            commit_ms = (time.perf_counter() - t_commit0) * 1000.0
 
         if not commit["accepted"]:
             return WorkResultResponse(
@@ -1532,21 +1480,6 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         final_task_status = commit["task_status"]
         final_result_sha = verified_sha
         if payload.status == "completed":
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=payload.task_id,
-                work_unit_id=payload.work_unit_id,
-                attempt_id=payload.attempt_id,
-                node_id=node_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="work.completed",
-                status=commit["unit_status"],
-                duration_ms=commit_ms,
-                correlation_id=corr_id,
-                occurred_at=now,
-                metadata={"worker_duration_ms": payload.duration_ms},
-            )
             event_hub.publish(
                 "work.completed",
                 node_id=node_id,
@@ -1559,24 +1492,6 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 occurred_at=now,
             )
         else:
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=payload.task_id,
-                work_unit_id=payload.work_unit_id,
-                attempt_id=payload.attempt_id,
-                node_id=node_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="work.failed",
-                status=commit["unit_status"],
-                duration_ms=commit_ms,
-                correlation_id=corr_id,
-                occurred_at=now,
-                metadata={
-                    "worker_duration_ms": payload.duration_ms,
-                    "error_code": payload.error.code if payload.error is not None else "execution_failed",
-                },
-            )
             event_hub.publish(
                 "work.failed",
                 node_id=node_id,
@@ -1590,7 +1505,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             )
 
         if commit["all_units_completed"]:
-            t_agg0 = time.perf_counter()
+            agg_ms: float | None = None
             try:
                 fresh_units = await asyncio.to_thread(database.get_task_units, payload.task_id)
                 verified_inputs = [
@@ -1598,11 +1513,13 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                     for u in fresh_units
                 ]
                 task_params = json.loads(task_row["parameters_json"])
+                # Measure handler.aggregate() strictly (excludes SQLite read and JSON decode).
+                t_agg0 = time.perf_counter()
                 summary, _ = await asyncio.to_thread(
                     handler.aggregate, payload.task_id, task_params, verified_inputs
                 )
-            except (HandlerValidationError, ValidationError, TypeError, ValueError, KeyError) as exc:
                 agg_ms = (time.perf_counter() - t_agg0) * 1000.0
+            except (HandlerValidationError, ValidationError, TypeError, ValueError, KeyError) as exc:
                 err_time = utc_now()
                 await asyncio.to_thread(
                     database.record_execution_trace,
@@ -1632,40 +1549,23 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                     occurred_at=err_time,
                 )
             else:
-                agg_ms = (time.perf_counter() - t_agg0) * 1000.0
                 done_time = utc_now()
-                await asyncio.to_thread(
-                    database.record_execution_trace,
-                    task_id=payload.task_id,
-                    handler_id=payload.handler_id,
-                    handler_version=payload.handler_version,
-                    stage="task.aggregation_completed",
-                    status="COMPLETED",
-                    duration_ms=agg_ms,
-                    correlation_id=corr_id,
-                    occurred_at=done_time,
-                )
+                unit_count = getattr(summary, "tile_count", getattr(summary, "chunk_count", 0))
                 finalized = await asyncio.to_thread(
                     database.finalize_task_completed,
                     task_id=payload.task_id,
                     result_sha256=summary.result_sha256,
                     summary_json=summary.model_dump_json(),
                     now=done_time,
+                    handler_id=payload.handler_id,
+                    handler_version=payload.handler_version,
+                    trace_aggregation_ms=agg_ms,
+                    trace_unit_count=unit_count,
+                    trace_correlation_id=corr_id,
                 )
                 if finalized:
                     final_task_status = "COMPLETED"
                     final_result_sha = summary.result_sha256
-                    await asyncio.to_thread(
-                        database.record_execution_trace,
-                        task_id=payload.task_id,
-                        handler_id=payload.handler_id,
-                        handler_version=payload.handler_version,
-                        stage="task.completed",
-                        status="COMPLETED",
-                        correlation_id=corr_id,
-                        occurred_at=done_time,
-                        metadata={"unit_count": getattr(summary, "tile_count", getattr(summary, "chunk_count", 0))},
-                    )
                     event_hub.publish(
                         "task.completed",
                         payload={
@@ -2404,7 +2304,6 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                     "target_role": target_role,
                 }
             )
-        t_persist0 = time.perf_counter()
         task_row, created = await asyncio.to_thread(
             database.create_task_with_units,
             task_id=task_id,
@@ -2417,45 +2316,13 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             max_attempts=payload.constraints.max_attempts,
             units=unit_rows,
             now=now,
+            trace_validation_ms=val_ms,
+            trace_submitted_at=submitted_at,
+            trace_correlation_id=corr_id,
         )
-        persist_ms = (time.perf_counter() - t_persist0) * 1000.0
         resolved_task_id = str(task_row["task_id"])
         units = await asyncio.to_thread(database.get_task_units, resolved_task_id)
         if created:
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=resolved_task_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="task.submitted",
-                status="CREATED",
-                correlation_id=corr_id,
-                occurred_at=submitted_at,
-            )
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=resolved_task_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="task.validated",
-                status="VALID",
-                duration_ms=val_ms,
-                correlation_id=corr_id,
-                occurred_at=now,
-                metadata={"total_units": len(units)},
-            )
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=resolved_task_id,
-                handler_id=payload.handler_id,
-                handler_version=payload.handler_version,
-                stage="task.persisted",
-                status="QUEUED",
-                duration_ms=persist_ms,
-                correlation_id=corr_id,
-                occurred_at=utc_now(),
-                metadata={"total_units": len(units), "created": True},
-            )
             event_hub.publish(
                 "task.created",
                 payload={
@@ -2538,20 +2405,15 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             "Task cancellation requires a loopback connection",
         )
         now = utc_now()
-        row, notify = await asyncio.to_thread(database.cancel_task, task_id, now)
+        row, notify = await asyncio.to_thread(
+            database.cancel_task,
+            task_id,
+            now,
+            trace_correlation_id=request_id(request),
+        )
         if row is None:
             raise api_error(404, "task_not_found", "Task not found")
         if row["status"] == "CANCELLED":
-            await asyncio.to_thread(
-                database.record_execution_trace,
-                task_id=task_id,
-                handler_id=str(row["handler_id"]),
-                handler_version=str(row["handler_version"]),
-                stage="task.cancelled",
-                status="CANCELLED",
-                correlation_id=request_id(request),
-                occurred_at=now,
-            )
             event_hub.publish(
                 "task.cancelled",
                 payload={"task_id": task_id},

@@ -363,6 +363,7 @@ class DashboardAppState:
         self._state_cache: tuple[float, dict[str, Any]] | None = None
         self._state_fetch_lock = threading.Lock()
         self._task_cache: dict[str, tuple[float, bool, dict[str, Any]]] = {}
+        self._trace_cache: dict[str, tuple[float, bool, int, dict[str, Any]]] = {}
         self._admin_backoff_until: float = 0.0
         self._admin_token_verified: bool | None = None
         self._admin_token_fail_times: list[float] = []
@@ -505,6 +506,7 @@ class DashboardAppState:
             self._admin_backoff_until = 0.0
             self._state_cache = None
             self._task_cache.clear()
+            self._trace_cache.clear()
         return {"configured": False, "verified": False}
 
     def _note_admin_429(self, resp_headers: dict[str, str] | None) -> int:
@@ -838,6 +840,13 @@ class DashboardAppState:
             return 400, {"error": "Invalid task_id"}
         if not self.config.admin_token:
             return 503, {"error": "No server-side admin token configured"}
+        now = time.monotonic()
+        with self._lock:
+            cached = self._trace_cache.get(task_id)
+            if cached is not None:
+                c_at, c_term, c_code, c_payload = cached
+                if c_term or (now - c_at) < _ACTIVE_TASK_CACHE_TTL_SECONDS:
+                    return c_code, c_payload
         if (rem := self._remaining_admin_backoff()) > 0:
             return 429, {
                 "error": f"Coordinator admin rate limit active; retry after {rem}s",
@@ -860,7 +869,18 @@ class DashboardAppState:
                 "error": f"Coordinator admin rate limit active; retry after {retry_after}s",
                 "retry_after_seconds": retry_after,
             }
-        return code, sanitize_output(resp)
+        clean = sanitize_output(resp)
+        if code == 200:
+            summary = clean.get("summary") if isinstance(clean.get("summary"), dict) else {}
+            is_terminal = bool(summary.get("cancelled")) or any(
+                isinstance(r, dict) and r.get("stage") in ("task.completed", "task.cancelled")
+                for r in (clean.get("traces") or [])
+            )
+            with self._lock:
+                if len(self._trace_cache) > 64:
+                    self._trace_cache.pop(next(iter(self._trace_cache)))
+                self._trace_cache[task_id] = (time.monotonic(), is_terminal, code, clean)
+        return code, clean
 
     def fetch_task_detail(self, task_id: str) -> tuple[int, dict[str, Any]]:
         if not _TASK_ID_RE.fullmatch(task_id):
@@ -1068,18 +1088,43 @@ def create_dashboard_server(
                 for k, v in extra.items():
                     self.send_header(k, v)
 
-        def _drain_body_bounded(self) -> None:
-            """Drain small unread POST bodies before sending 403/415 to avoid TCP RST (WinError 10053)."""
+        def _drain_body_bounded(self, *, max_seconds: float = 1.0) -> None:
+            """Drain small unread POST bodies under a strict overall deadline to avoid TCP RST."""
             if self.command != "POST":
+                return
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                self.close_connection = True
                 return
             raw_len = (self.headers.get("Content-Length") or "0").strip()
             try:
                 length = int(raw_len)
             except ValueError:
+                self.close_connection = True
                 return
-            if 0 < length <= _MAX_UPLOAD_REQUEST_BYTES:
+            if length <= 0 or length > _MAX_UPLOAD_REQUEST_BYTES:
+                if length > _MAX_UPLOAD_REQUEST_BYTES:
+                    self.close_connection = True
+                return
+            deadline = time.monotonic() + max_seconds
+            remaining = length
+            prev_timeout = self.connection.gettimeout()
+            try:
+                while remaining > 0:
+                    time_left = deadline - time.monotonic()
+                    if time_left <= 0.0:
+                        self.close_connection = True
+                        break
+                    self.connection.settimeout(min(time_left, 0.5))
+                    chunk = self.rfile.read(min(remaining, 8192))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                self.close_connection = True
+            finally:
                 try:
-                    self.rfile.read(length)
+                    self.connection.settimeout(prev_timeout)
                 except OSError:
                     pass
 
@@ -1123,6 +1168,8 @@ def create_dashboard_server(
             ).encode("utf-8")
             self.send_response(code)
             extra = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body))}
+            if self.close_connection:
+                extra["Connection"] = "close"
             if attachment_name:
                 extra["Content-Disposition"] = f'attachment; filename="{attachment_name}"'
             if retry_after is not None and retry_after > 0:
@@ -1132,12 +1179,17 @@ def create_dashboard_server(
             self.wfile.write(body)
 
         def _read_json_body(self) -> dict[str, Any]:
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                self.close_connection = True
+                raise ValueError("Transfer-Encoding is not supported; send Content-Length")
             raw_len = self.headers.get("Content-Length") or "0"
             try:
                 length = int(raw_len.strip())
             except ValueError as exc:
+                self.close_connection = True
                 raise ValueError("Invalid Content-Length") from exc
             if length < 0 or length > _MAX_UPLOAD_REQUEST_BYTES:
+                self.close_connection = True
                 raise ValueError(f"Request body exceeds limit ({_MAX_UPLOAD_REQUEST_BYTES} bytes)")
             if length == 0:
                 return {}
