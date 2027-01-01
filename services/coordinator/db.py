@@ -5,6 +5,8 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -92,6 +94,7 @@ class Database:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._trace_writes_since_prune = 0
         self.initialize()
 
     def _open_connection(
@@ -170,6 +173,37 @@ class Database:
                 self._migrate_v1_to_v2()
             if version < 3:
                 self._migrate_v2_to_v3()
+            self._ensure_execution_traces_table()
+
+    def _ensure_execution_traces_table(self) -> None:
+        """Create bounded observability table on both fresh and existing v3 databases."""
+        with self.immediate_transaction(foreign_keys=True) as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution_traces (
+                    trace_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    work_unit_id TEXT,
+                    attempt_id TEXT,
+                    node_id TEXT,
+                    handler_id TEXT,
+                    handler_version TEXT,
+                    stage TEXT NOT NULL,
+                    status TEXT,
+                    duration_ms REAL,
+                    correlation_id TEXT,
+                    occurred_at TEXT NOT NULL,
+                    metadata_json TEXT,
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_execution_traces_task ON execution_traces(task_id, trace_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_execution_traces_occurred ON execution_traces(occurred_at)"
+            )
 
     def _migrate_v0_to_v1(self) -> None:
         """Create/upgrade base schema to version 1 atomically without executescript()."""
@@ -1321,6 +1355,10 @@ class Database:
         max_attempts: int,
         units: list[dict[str, Any]],
         now: datetime,
+        trace_validation_ms: float | None = None,
+        trace_submitted_at: datetime | None = None,
+        trace_correlation_id: str | None = None,
+        emit_traces: bool = True,
     ) -> tuple[sqlite3.Row, bool]:
         """Atomically insert a task and its work units in QUEUED state.
 
@@ -1383,6 +1421,41 @@ class Database:
             )
             created_row = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             assert created_row is not None
+            if emit_traces:
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=task_id,
+                    handler_id=handler_id,
+                    handler_version=handler_version,
+                    stage="task.submitted",
+                    status="CREATED",
+                    correlation_id=trace_correlation_id,
+                    occurred_at=trace_submitted_at if trace_submitted_at is not None else now,
+                )
+                if trace_validation_ms is not None:
+                    self._insert_trace_in_tx(
+                        connection,
+                        task_id=task_id,
+                        handler_id=handler_id,
+                        handler_version=handler_version,
+                        stage="task.validated",
+                        status="VALID",
+                        duration_ms=trace_validation_ms,
+                        correlation_id=trace_correlation_id,
+                        occurred_at=now,
+                        metadata={"total_units": len(units)},
+                    )
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=task_id,
+                    handler_id=handler_id,
+                    handler_version=handler_version,
+                    stage="task.persisted",
+                    status="QUEUED",
+                    correlation_id=trace_correlation_id,
+                    occurred_at=now,
+                    metadata={"total_units": len(units), "created": True},
+                )
             return created_row, True
 
     def get_task(self, task_id: str) -> sqlite3.Row | None:
@@ -1552,6 +1625,17 @@ class Database:
                     WHERE work_unit_id = ?""",
                     (now_encoded, now_encoded, uid),
                 )
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=tid,
+                    work_unit_id=uid,
+                    attempt_id=str(aid) if aid is not None else None,
+                    node_id=str(node_id) if node_id is not None else None,
+                    stage="work.reclaimed",
+                    status="FAILED",
+                    occurred_at=now,
+                    metadata={"reason": "max_attempts_exceeded"},
+                )
             else:
                 requeued_units.append(uid)
                 connection.execute(
@@ -1562,6 +1646,17 @@ class Database:
                         updated_at = ?
                     WHERE work_unit_id = ?""",
                     (now_encoded, uid),
+                )
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=tid,
+                    work_unit_id=uid,
+                    attempt_id=str(aid) if aid is not None else None,
+                    node_id=str(node_id) if node_id is not None else None,
+                    stage="work.reclaimed",
+                    status="QUEUED",
+                    occurred_at=now,
+                    metadata={"reason": "lease_expired"},
                 )
             if node_id is not None:
                 self._refresh_node_execution_load_in_tx(connection, str(node_id))
@@ -1711,6 +1806,7 @@ class Database:
         worker_role_tag: str,
         attempt_id: str,
         now: datetime,
+        trace_correlation_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Atomically lease the next eligible QUEUED work unit for this worker."""
         if not supported_handlers or worker_role_tag not in ("windows", "android"):
@@ -1781,6 +1877,20 @@ class Database:
             )
             self._recompute_task_status_in_tx(connection, tid, now_encoded)
             self._refresh_node_execution_load_in_tx(connection, node_id)
+            self._insert_trace_in_tx(
+                connection,
+                task_id=tid,
+                work_unit_id=uid,
+                attempt_id=attempt_id,
+                node_id=node_id,
+                handler_id=str(chosen["handler_id"]),
+                handler_version=str(chosen["handler_version"]),
+                stage="work.assigned",
+                status="ASSIGNED",
+                correlation_id=trace_correlation_id,
+                occurred_at=now,
+                metadata={"attempt_number": attempt_number},
+            )
             return {
                 "task_id": tid,
                 "work_unit_id": uid,
@@ -1805,6 +1915,7 @@ class Database:
         node_id: str,
         progress_percent: int,
         now: datetime,
+        trace_correlation_id: str | None = None,
     ) -> dict[str, Any]:
         now_encoded = encode_time(now)
         with self.immediate_transaction() as connection:
@@ -1850,6 +1961,18 @@ class Database:
                 (clamped, lease_encoded, now_encoded, work_unit_id),
             )
             self._recompute_task_status_in_tx(connection, task_id, now_encoded)
+            self._insert_trace_in_tx(
+                connection,
+                task_id=task_id,
+                work_unit_id=work_unit_id,
+                attempt_id=attempt_id,
+                node_id=node_id,
+                stage="work.progress",
+                status="RUNNING",
+                correlation_id=trace_correlation_id,
+                occurred_at=now,
+                metadata={"progress_percent": clamped},
+            )
             return {
                 "accepted": True,
                 "status": "RUNNING",
@@ -1871,6 +1994,10 @@ class Database:
         error_message: str | None,
         duration_ms: int,
         now: datetime,
+        handler_id: str | None = None,
+        handler_version: str | None = None,
+        trace_validate_ms: float | None = None,
+        trace_correlation_id: str | None = None,
     ) -> dict[str, Any]:
         """Atomically accept/reject a work-unit result with strict stale/duplicate guards."""
         now_encoded = encode_time(now)
@@ -1981,6 +2108,53 @@ class Database:
                 and int(updated_task["completed_units"]) == int(updated_task["total_units"])
                 and updated_task["status"] not in ("COMPLETED", "FAILED", "CANCELLED", "EXPIRED")
             )
+            # Only record accepted result traces AFTER ownership, duplicate, and stale-attempt checks pass.
+            self._insert_trace_in_tx(
+                connection,
+                task_id=task_id,
+                work_unit_id=work_unit_id,
+                attempt_id=attempt_id,
+                node_id=node_id,
+                handler_id=handler_id,
+                handler_version=handler_version,
+                stage="work.result_received",
+                status="COMPLETED" if succeeded else "FAILED",
+                correlation_id=trace_correlation_id,
+                occurred_at=now,
+                metadata={"worker_duration_ms": duration_ms},
+            )
+            if succeeded and trace_validate_ms is not None:
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=task_id,
+                    work_unit_id=work_unit_id,
+                    attempt_id=attempt_id,
+                    node_id=node_id,
+                    handler_id=handler_id,
+                    handler_version=handler_version,
+                    stage="work.result_validated",
+                    status="VALID",
+                    duration_ms=trace_validate_ms,
+                    correlation_id=trace_correlation_id,
+                    occurred_at=now,
+                )
+            fail_meta: dict[str, Any] = {"worker_duration_ms": duration_ms}
+            if not succeeded and error_code:
+                fail_meta["error_code"] = error_code
+            self._insert_trace_in_tx(
+                connection,
+                task_id=task_id,
+                work_unit_id=work_unit_id,
+                attempt_id=attempt_id,
+                node_id=node_id,
+                handler_id=handler_id,
+                handler_version=handler_version,
+                stage="work.completed" if succeeded else "work.failed",
+                status=str(updated_unit["status"]) if updated_unit is not None else "FAILED",
+                correlation_id=trace_correlation_id,
+                occurred_at=now,
+                metadata=fail_meta,
+            )
             return {
                 "accepted": True,
                 "reason": message_reason,
@@ -1997,6 +2171,11 @@ class Database:
         result_sha256: str,
         summary_json: str,
         now: datetime,
+        handler_id: str | None = None,
+        handler_version: str | None = None,
+        trace_aggregation_ms: float | None = None,
+        trace_unit_count: int | None = None,
+        trace_correlation_id: str | None = None,
     ) -> bool:
         now_encoded = encode_time(now)
         with self.immediate_transaction() as connection:
@@ -2008,6 +2187,30 @@ class Database:
                 WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')""",
                 (result_sha256, summary_json, now_encoded, now_encoded, task_id),
             )
+            if cursor.rowcount == 1:
+                if trace_aggregation_ms is not None:
+                    self._insert_trace_in_tx(
+                        connection,
+                        task_id=task_id,
+                        handler_id=handler_id,
+                        handler_version=handler_version,
+                        stage="task.aggregation_completed",
+                        status="COMPLETED",
+                        duration_ms=trace_aggregation_ms,
+                        correlation_id=trace_correlation_id,
+                        occurred_at=now,
+                    )
+                self._insert_trace_in_tx(
+                    connection,
+                    task_id=task_id,
+                    handler_id=handler_id,
+                    handler_version=handler_version,
+                    stage="task.completed",
+                    status="COMPLETED",
+                    correlation_id=trace_correlation_id,
+                    occurred_at=now,
+                    metadata={"unit_count": trace_unit_count} if trace_unit_count is not None else None,
+                )
             return cursor.rowcount == 1
 
     def finalize_task_failed(
@@ -2029,7 +2232,13 @@ class Database:
             )
             return cursor.rowcount == 1
 
-    def cancel_task(self, task_id: str, now: datetime) -> tuple[sqlite3.Row | None, list[tuple[str, str]]]:
+    def cancel_task(
+        self,
+        task_id: str,
+        now: datetime,
+        *,
+        trace_correlation_id: str | None = None,
+    ) -> tuple[sqlite3.Row | None, list[tuple[str, str]]]:
         """Cancel a task and return ``(task_row, [(node_id, attempt_id), ...])`` to notify."""
         now_encoded = encode_time(now)
         with self.immediate_transaction() as connection:
@@ -2069,6 +2278,16 @@ class Database:
             )
             for node_id, _ in notify:
                 self._refresh_node_execution_load_in_tx(connection, node_id)
+            self._insert_trace_in_tx(
+                connection,
+                task_id=task_id,
+                handler_id=str(task["handler_id"]),
+                handler_version=str(task["handler_version"]),
+                stage="task.cancelled",
+                status="CANCELLED",
+                correlation_id=trace_correlation_id,
+                occurred_at=now,
+            )
             updated = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return updated, notify
 
@@ -2097,3 +2316,438 @@ class Database:
                 (worker_role_tag, *pair_params),
             ).fetchall()
             return any(not _is_expired_timestamp(r["deadline_at"], effective_now) for r in rows)
+
+    _TRACE_SAFE_METADATA_KEYS: frozenset[str] = frozenset(
+        {
+            "total_units",
+            "attempt_number",
+            "worker_duration_ms",
+            "progress_percent",
+            "error_code",
+            "target_role",
+            "created",
+            "accepted",
+            "reason",
+            "reclaimed_count",
+            "unit_count",
+        }
+    )
+    _TRACE_SLUG_KEYS: frozenset[str] = frozenset({"error_code", "reason", "target_role"})
+    _TRACE_SLUG_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,48}$")
+
+    def _sanitize_trace_metadata(
+        self,
+        metadata: dict[str, Any] | None,
+    ) -> str | None:
+        if not metadata:
+            return None
+        filtered: dict[str, Any] = {}
+        for k, v in metadata.items():
+            if k not in self._TRACE_SAFE_METADATA_KEYS:
+                continue
+            if k in self._TRACE_SLUG_KEYS:
+                if isinstance(v, str) and self._TRACE_SLUG_RE.match(v):
+                    filtered[k] = v
+                continue
+            if isinstance(v, bool):
+                filtered[k] = v
+            elif isinstance(v, int):
+                filtered[k] = v
+            elif isinstance(v, float):
+                if math.isfinite(v):
+                    filtered[k] = v
+            elif isinstance(v, str) and self._TRACE_SLUG_RE.match(v):
+                filtered[k] = v
+        if not filtered:
+            return None
+        return json.dumps(filtered, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+    def _insert_trace_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        task_id: str,
+        stage: str,
+        occurred_at: datetime | None = None,
+        work_unit_id: str | None = None,
+        attempt_id: str | None = None,
+        node_id: str | None = None,
+        handler_id: str | None = None,
+        handler_version: str | None = None,
+        status: str | None = None,
+        duration_ms: float | None = None,
+        correlation_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        max_rows: int = 10_000,
+    ) -> int | None:
+        """Insert a trace row inside the caller's open transaction using a SAVEPOINT.
+
+        Any trace error rolls back only the savepoint, never the enclosing task transaction.
+        """
+        encoded_meta = self._sanitize_trace_metadata(metadata)
+        rounded_dur: float | None = None
+        if duration_ms is not None and not isinstance(duration_ms, bool):
+            f_dur = float(duration_ms)
+            if math.isfinite(f_dur):
+                rounded_dur = round(max(0.0, f_dur), 3)
+        safe_stage = stage[:64] if self._TRACE_SLUG_RE.match(stage[:64]) else "unknown"
+        safe_status = status[:32] if (status is not None and self._TRACE_SLUG_RE.match(status[:32])) else None
+        safe_corr = correlation_id[:64] if (correlation_id is not None and self._TRACE_SLUG_RE.match(correlation_id[:64])) else None
+        when = encode_time(occurred_at if occurred_at is not None else utc_now())
+        bounded_max = max(100, min(int(max_rows), 50_000))
+        sp_name = "pc_trace_sp"
+        try:
+            connection.execute(f"SAVEPOINT {sp_name}")
+            cur = connection.execute(
+                """INSERT INTO execution_traces (
+                    task_id, work_unit_id, attempt_id, node_id,
+                    handler_id, handler_version, stage, status,
+                    duration_ms, correlation_id, occurred_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    work_unit_id,
+                    attempt_id,
+                    node_id,
+                    handler_id,
+                    handler_version,
+                    safe_stage,
+                    safe_status,
+                    rounded_dur,
+                    safe_corr,
+                    when,
+                    encoded_meta,
+                ),
+            )
+            row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+            self._trace_writes_since_prune += 1
+            # Prune strictly for small custom bounds (<10_000) or every 50 inserts at the default 10,000 soft bound.
+            should_prune = bounded_max < 10_000 or self._trace_writes_since_prune >= 50
+            if should_prune:
+                self._trace_writes_since_prune = 0
+                count_row = connection.execute("SELECT COUNT(*) AS cnt FROM execution_traces").fetchone()
+                total = int(count_row["cnt"]) if count_row is not None else 0
+                if total > bounded_max:
+                    excess = total - bounded_max
+                    cur_del = connection.execute(
+                        """DELETE FROM execution_traces WHERE trace_id IN (
+                            SELECT et.trace_id FROM execution_traces et
+                            LEFT JOIN tasks t ON t.task_id = et.task_id
+                            WHERE t.status IS NULL OR t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                            ORDER BY et.trace_id ASC LIMIT ?
+                        )""",
+                        (excess,),
+                    )
+                    removed = cur_del.rowcount if cur_del.rowcount and cur_del.rowcount > 0 else 0
+                    remaining_excess = excess - removed
+                    if remaining_excess > 0:
+                        connection.execute(
+                            """DELETE FROM execution_traces WHERE trace_id IN (
+                                SELECT trace_id FROM execution_traces ORDER BY trace_id ASC LIMIT ?
+                            )""",
+                            (remaining_excess,),
+                        )
+            connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+            return row_id
+        except sqlite3.Error as exc:
+            try:
+                connection.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except sqlite3.Error:
+                pass
+            logger.debug("Execution trace write skipped task_id=%s stage=%s: %s", task_id, safe_stage, type(exc).__name__)
+            return None
+
+    def record_execution_trace(
+        self,
+        *,
+        task_id: str,
+        stage: str,
+        occurred_at: datetime | None = None,
+        work_unit_id: str | None = None,
+        attempt_id: str | None = None,
+        node_id: str | None = None,
+        handler_id: str | None = None,
+        handler_version: str | None = None,
+        status: str | None = None,
+        duration_ms: float | None = None,
+        correlation_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        max_rows: int = 10_000,
+    ) -> int | None:
+        """Persist a bounded, privacy-safe execution lifecycle trace record (standalone tx)."""
+        try:
+            with self.connection() as connection:
+                return self._insert_trace_in_tx(
+                    connection,
+                    task_id=task_id,
+                    stage=stage,
+                    occurred_at=occurred_at,
+                    work_unit_id=work_unit_id,
+                    attempt_id=attempt_id,
+                    node_id=node_id,
+                    handler_id=handler_id,
+                    handler_version=handler_version,
+                    status=status,
+                    duration_ms=duration_ms,
+                    correlation_id=correlation_id,
+                    metadata=metadata,
+                    max_rows=max_rows,
+                )
+        except sqlite3.Error as exc:
+            logger.debug("Execution trace write skipped task_id=%s stage=%s: %s", task_id, stage, type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _row_to_trace_dict(r: sqlite3.Row) -> dict[str, Any]:
+        meta = json.loads(r["metadata_json"]) if r["metadata_json"] else None
+        return {
+            "trace_id": int(r["trace_id"]),
+            "task_id": str(r["task_id"]),
+            "work_unit_id": r["work_unit_id"],
+            "attempt_id": r["attempt_id"],
+            "node_id": r["node_id"],
+            "handler_id": r["handler_id"],
+            "handler_version": r["handler_version"],
+            "stage": str(r["stage"]),
+            "status": r["status"],
+            "duration_ms": float(r["duration_ms"]) if r["duration_ms"] is not None else None,
+            "correlation_id": r["correlation_id"],
+            "occurred_at": str(r["occurred_at"]),
+            "metadata": meta,
+        }
+
+    def get_task_traces(self, task_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 1000))
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT trace_id, task_id, work_unit_id, attempt_id, node_id,
+                          handler_id, handler_version, stage, status,
+                          duration_ms, correlation_id, occurred_at, metadata_json
+                   FROM execution_traces
+                   WHERE task_id = ?
+                   ORDER BY trace_id ASC
+                   LIMIT ?""",
+                (task_id, bounded),
+            ).fetchall()
+        return [self._row_to_trace_dict(r) for r in rows]
+
+    def build_task_trace_summary(self, task_id: str, *, limit: int = 200) -> dict[str, Any]:
+        """Compute accurate, retry-isolated stage latency summary independent of page limit.
+
+        Stage durations (`validation_ms`, `persist_ms`, `aggregation_ms`, `validate_ms`,
+        `commit_ms`) come from monotonic `perf_counter()` measurements where recorded.
+        Chronology deltas (`total_server_ms`, `queue_wait_ms`, `assign_to_result_ms`) are
+        UTC wall-clock timestamp differences and are documented as such.
+        Missing stages are represented as None (never fabricated as 0).
+        """
+        bounded = max(1, min(int(limit), 1000))
+        with self.connection() as connection:
+            total_trace_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS cnt FROM execution_traces WHERE task_id = ?", (task_id,)
+                ).fetchone()["cnt"]
+            )
+            page_rows = connection.execute(
+                """SELECT trace_id, task_id, work_unit_id, attempt_id, node_id,
+                          handler_id, handler_version, stage, status,
+                          duration_ms, correlation_id, occurred_at, metadata_json
+                   FROM execution_traces
+                   WHERE task_id = ?
+                   ORDER BY trace_id ASC
+                   LIMIT ?""",
+                (task_id, bounded),
+            ).fetchall()
+            # Compute summary over all lifecycle rows (excluding noisy intermediate work.progress)
+            # so truncation of the returned trace page never hides task completion or aggregation metrics.
+            summary_rows = connection.execute(
+                """SELECT trace_id, task_id, work_unit_id, attempt_id, node_id,
+                          handler_id, handler_version, stage, status,
+                          duration_ms, correlation_id, occurred_at, metadata_json
+                   FROM execution_traces
+                   WHERE task_id = ? AND stage != 'work.progress'
+                   ORDER BY trace_id ASC""",
+                (task_id,),
+            ).fetchall()
+        traces = [self._row_to_trace_dict(r) for r in page_rows]
+        lifecycle = [self._row_to_trace_dict(r) for r in summary_rows]
+
+        task_submitted_at: datetime | None = None
+        task_persisted_at: datetime | None = None
+        task_completed_at: datetime | None = None
+        validation_ms: float | None = None
+        persist_ms: float | None = None
+        aggregation_ms: float | None = None
+        reclaim_count = 0
+        cancelled = False
+
+        # Track attempts independently so retries NEVER contaminate assign_to_result_ms or exec totals.
+        attempt_map: dict[tuple[str, str], dict[str, Any]] = {}
+        unit_order: dict[str, list[tuple[str, str]]] = {}
+        unit_latest_status: dict[str, str | None] = {}
+        unit_latest_node: dict[str, str | None] = {}
+        all_attempt_ids: set[str] = set()
+        queue_waits: list[float] = []
+        completed_worker_execs: list[float] = []
+        failed_worker_execs: list[float] = []
+        validate_totals: list[float] = []
+        commit_totals: list[float] = []
+
+        for row in lifecycle:
+            stage = row["stage"]
+            ts = _parse_utc_timestamp(row["occurred_at"])
+            dur = row["duration_ms"]
+            meta = row["metadata"] or {}
+            uid = row["work_unit_id"]
+            aid = row["attempt_id"]
+            if aid:
+                all_attempt_ids.add(aid)
+
+            if stage == "task.submitted" and ts is not None and task_submitted_at is None:
+                task_submitted_at = ts
+            elif stage == "task.validated" and dur is not None:
+                validation_ms = dur
+            elif stage == "task.persisted":
+                if ts is not None and task_persisted_at is None:
+                    task_persisted_at = ts
+                if dur is not None:
+                    persist_ms = dur
+            elif stage == "task.aggregation_completed" and dur is not None:
+                aggregation_ms = dur
+            elif stage == "task.completed" and ts is not None:
+                task_completed_at = ts
+            elif stage == "task.cancelled":
+                cancelled = True
+                if ts is not None and task_completed_at is None:
+                    task_completed_at = ts
+            elif stage == "work.reclaimed":
+                reclaim_count += 1
+
+            if uid and aid:
+                key = (uid, aid)
+                if key not in attempt_map:
+                    attempt_map[key] = {
+                        "work_unit_id": uid,
+                        "attempt_id": aid,
+                        "node_id": None,
+                        "status": None,
+                        "queue_wait_ms": None,
+                        "assign_to_result_ms": None,
+                        "worker_duration_ms": None,
+                        "validate_ms": None,
+                        "commit_ms": None,
+                        "_assigned_at": None,
+                    }
+                    unit_order.setdefault(uid, []).append(key)
+                att = attempt_map[key]
+                if row["node_id"]:
+                    att["node_id"] = row["node_id"]
+                    unit_latest_node[uid] = row["node_id"]
+                if stage == "work.assigned":
+                    if att["_assigned_at"] is None and ts is not None:
+                        att["_assigned_at"] = ts
+                        if task_persisted_at is not None:
+                            qw = round(max(0.0, (ts - task_persisted_at).total_seconds() * 1000.0), 2)
+                            att["queue_wait_ms"] = qw
+                            # Record initial queue wait once per unit (first attempt).
+                            if len(unit_order[uid]) == 1:
+                                queue_waits.append(qw)
+                    att["status"] = "ASSIGNED"
+                    unit_latest_status[uid] = "ASSIGNED"
+                elif stage == "work.result_received":
+                    if ts is not None and att["_assigned_at"] is not None:
+                        att["assign_to_result_ms"] = round(
+                            max(0.0, (ts - att["_assigned_at"]).total_seconds() * 1000.0), 2
+                        )
+                elif stage == "work.result_validated" and dur is not None:
+                    att["validate_ms"] = round(dur, 2)
+                    validate_totals.append(dur)
+                elif stage in ("work.completed", "work.failed"):
+                    att["status"] = "COMPLETED" if stage == "work.completed" else "FAILED"
+                    unit_latest_status[uid] = att["status"]
+                    if dur is not None:
+                        att["commit_ms"] = round(dur, 2)
+                        commit_totals.append(dur)
+                    wd = meta.get("worker_duration_ms")
+                    if isinstance(wd, (int, float)) and not isinstance(wd, bool) and math.isfinite(float(wd)):
+                        att["worker_duration_ms"] = round(float(wd), 2)
+                        if stage == "work.completed":
+                            completed_worker_execs.append(float(wd))
+                        else:
+                            failed_worker_execs.append(float(wd))
+                elif stage == "work.reclaimed":
+                    att["status"] = row["status"] or "RECLAIMED"
+                    unit_latest_status[uid] = att["status"]
+
+        per_unit = []
+        for uid in sorted(unit_order):
+            keys = unit_order[uid]
+            # Prefer the completed attempt if present; otherwise use the most recent attempt.
+            chosen_key = next(
+                (k for k in reversed(keys) if attempt_map[k]["status"] == "COMPLETED"),
+                keys[-1],
+            )
+            chosen = attempt_map[chosen_key]
+            per_unit.append(
+                {
+                    "work_unit_id": uid,
+                    "node_id": chosen["node_id"] or unit_latest_node.get(uid),
+                    "attempt_id": chosen["attempt_id"],
+                    "attempt_count": len(keys),
+                    "status": chosen["status"] or unit_latest_status.get(uid),
+                    "queue_wait_ms": attempt_map[keys[0]]["queue_wait_ms"],
+                    "assign_to_result_ms": chosen["assign_to_result_ms"],
+                    "worker_duration_ms": chosen["worker_duration_ms"],
+                    "validate_ms": chosen["validate_ms"],
+                    "commit_ms": chosen["commit_ms"],
+                    "attempts": [
+                        {
+                            "attempt_id": attempt_map[k]["attempt_id"],
+                            "node_id": attempt_map[k]["node_id"],
+                            "status": attempt_map[k]["status"],
+                            "assign_to_result_ms": attempt_map[k]["assign_to_result_ms"],
+                            "worker_duration_ms": attempt_map[k]["worker_duration_ms"],
+                            "validate_ms": attempt_map[k]["validate_ms"],
+                            "commit_ms": attempt_map[k]["commit_ms"],
+                        }
+                        for k in keys
+                    ],
+                }
+            )
+
+        total_server_ms = None
+        if task_submitted_at is not None and task_completed_at is not None:
+            total_server_ms = round(max(0.0, (task_completed_at - task_submitted_at).total_seconds() * 1000.0), 2)
+
+        return {
+            "task_id": task_id,
+            "trace_count": len(traces),
+            "total_trace_count": total_trace_count,
+            "truncated": total_trace_count > len(traces),
+            "timing_semantics": {
+                "monotonic_ms_fields": ["validation_ms", "persist_ms", "aggregation_ms", "validate_ms", "commit_ms"],
+                "utc_wall_delta_ms_fields": ["total_server_ms", "queue_wait_ms", "assign_to_result_ms"],
+            },
+            "summary": {
+                "total_server_ms": total_server_ms,
+                "validation_ms": round(validation_ms, 2) if validation_ms is not None else None,
+                "persist_ms": round(persist_ms, 2) if persist_ms is not None else None,
+                "aggregation_ms": round(aggregation_ms, 2) if aggregation_ms is not None else None,
+                "queue_to_claim_avg_ms": round(sum(queue_waits) / len(queue_waits), 2) if queue_waits else None,
+                "queue_to_claim_max_ms": round(max(queue_waits), 2) if queue_waits else None,
+                "worker_exec_total_ms": round(sum(completed_worker_execs), 2) if completed_worker_execs else None,
+                "worker_exec_avg_ms": (
+                    round(sum(completed_worker_execs) / len(completed_worker_execs), 2)
+                    if completed_worker_execs
+                    else None
+                ),
+                "failed_worker_exec_total_ms": round(sum(failed_worker_execs), 2) if failed_worker_execs else None,
+                "result_validate_total_ms": round(sum(validate_totals), 2) if validate_totals else None,
+                "result_commit_total_ms": round(sum(commit_totals), 2) if commit_totals else None,
+                "attempt_count": len(all_attempt_ids),
+                "reclaim_count": reclaim_count,
+                "cancelled": cancelled,
+            },
+            "per_unit": per_unit,
+            "traces": traces,
+        }

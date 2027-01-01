@@ -44,8 +44,16 @@ def _req(url: str, method: str = "GET", body: dict | None = None, headers: dict 
         return exc.code, (json.loads(data) if data else {})
 
 
+def _pick_free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def _wait_health(port: int) -> None:
-    for _ in range(80):
+    for _ in range(160):
         try:
             code, _ = _req(f"http://127.0.0.1:{port}/health")
             if code == 200:
@@ -153,13 +161,16 @@ def test_dashboard_without_coordinator_shows_unavailable_and_no_mock_data() -> N
 
 def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation(tmp_path: Path) -> None:
     admin_token = "dash-e2e-admin-token-0123456789abcdef"
+    w_port = _pick_free_port()
+    a_port = _pick_free_port()
+    d_port = _pick_free_port()
     cfg = CoordinatorConfig(
         database_path=tmp_path / "dash_e2e.sqlite3",
         admin_token=admin_token,
         host="127.0.0.1",
-        port=18610,
+        port=w_port,
         admin_host="127.0.0.1",
-        admin_port=18611,
+        admin_port=a_port,
         usb_auto_monitor=False,
         general_rate_limit=2000,
         admin_auth_rate_limit=1000,
@@ -167,8 +178,8 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
     rt = build_runtime(cfg)
     w_app = create_worker_app(rt, manage_shutdown=False)
     a_app = create_admin_app(rt, manage_shutdown=False)
-    w_srv = uvicorn.Server(uvicorn.Config(w_app, host="127.0.0.1", port=18610, log_level="error", server_header=False))
-    a_srv = uvicorn.Server(uvicorn.Config(a_app, host="127.0.0.1", port=18611, log_level="error", server_header=False))
+    w_srv = uvicorn.Server(uvicorn.Config(w_app, host="127.0.0.1", port=w_port, log_level="error", server_header=False))
+    a_srv = uvicorn.Server(uvicorn.Config(a_app, host="127.0.0.1", port=a_port, log_level="error", server_header=False))
     wt = threading.Thread(target=w_srv.run, daemon=True)
     at = threading.Thread(target=a_srv.run, daemon=True)
     wt.start()
@@ -176,9 +187,9 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
 
     d_cfg = DashboardConfig(
         host="127.0.0.1",
-        port=18691,
-        coordinator_worker_port=18610,
-        coordinator_admin_port=18611,
+        port=d_port,
+        coordinator_worker_port=w_port,
+        coordinator_admin_port=a_port,
         admin_token=admin_token,
     )
     d_srv, d_state = create_dashboard_server(d_cfg)
@@ -186,11 +197,11 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
     dt.start()
 
     try:
-        _wait_health(18610)
-        _wait_health(18611)
-        _wait_health(18691)
+        _wait_health(w_port)
+        _wait_health(a_port)
+        _wait_health(d_port)
 
-        base = "http://127.0.0.1:18691"
+        base = f"http://127.0.0.1:{d_port}"
         # 1. Load real Iris CSV dataset via dashboard API.
         c, sel = _req(f"{base}/api/dashboard/datasets/select", "POST", {"dataset_name": "iris.csv"})
         assert c == 200 and sel["active"]["size_bytes"] == 4551
@@ -245,25 +256,25 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
         # 6. Automated test fixture Android peer (NOT physical device) verifies distributed mode check.
         # Pair fixture Android node and confirm state sees android_worker.node.
         _, pr = _req(
-            "http://127.0.0.1:18610/api/v1/pair/request",
+            f"http://127.0.0.1:{w_port}/api/v1/pair/request",
             "POST",
             {"node": {"node_id": "android-fixture-test", "display_name": "Fixture", "role": "worker", "agent_version": "0.1.0", "protocol_version": "1.0.0"}},
         )
         _req(
-            "http://127.0.0.1:18611/api/v1/pair/confirm",
+            f"http://127.0.0.1:{a_port}/api/v1/pair/confirm",
             "POST",
             {"request_id": pr["request_id"], "node_id": "android-fixture-test", "approve": True, "verification_code": pr["verification_code"]},
             {"X-Coordinator-Token": admin_token},
         )
         _, cl = _req(
-            "http://127.0.0.1:18610/api/v1/pair/claim",
+            f"http://127.0.0.1:{w_port}/api/v1/pair/claim",
             "POST",
             {"request_id": pr["request_id"], "node_id": "android-fixture-test", "claim_token": pr["claim_token"]},
         )
         and_tok = cl["access_token"]
         # Submit an android-only task directly via coordinator and execute with TextWordCountHandler (fixture test).
         c_and_task, and_task = _req(
-            "http://127.0.0.1:18611/api/v1/tasks",
+            f"http://127.0.0.1:{a_port}/api/v1/tasks",
             "POST",
             {
                 "handler_id": TEXT_WORDCOUNT_HANDLER_ID,
@@ -291,7 +302,7 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
         handler = TextWordCountHandler()
         while True:
             _, claim = _req(
-                "http://127.0.0.1:18610/api/v1/work/claim",
+                f"http://127.0.0.1:{w_port}/api/v1/work/claim",
                 "POST",
                 {
                     "supported_handlers": [{"handler_id": TEXT_WORDCOUNT_HANDLER_ID, "handler_version": TEXT_WORDCOUNT_HANDLER_VERSION}],
@@ -304,7 +315,7 @@ def test_dashboard_end_to_end_real_windows_fixture_android_cancel_and_validation
                 break
             out, sha = handler.execute_unit(a["payload"])
             _req(
-                "http://127.0.0.1:18610/api/v1/work/result",
+                f"http://127.0.0.1:{w_port}/api/v1/work/result",
                 "POST",
                 {
                     "task_id": a["task_id"],
@@ -445,3 +456,316 @@ def test_dashboard_survives_handler_exception_and_js_polling_guards() -> None:
         server.shutdown()
         server.server_close()
         t.join(timeout=5)
+
+
+def test_dashboard_admin_token_can_be_set_and_cleared_in_page_without_leaking(tmp_path: Path) -> None:
+    valid_token = "in-page-valid-admin-token-0123456789"
+    bad_token = "in-page-wrong-admin-token-0123456789"
+
+    # Spin up an isolated temp coordinator with valid_token.
+    coord_w = _pick_free_port()
+    coord_a = _pick_free_port()
+    dash_p = _pick_free_port()
+    coord_cfg = CoordinatorConfig(
+        database_path=tmp_path / "coord.sqlite3",
+        admin_token=valid_token,
+        host="127.0.0.1",
+        port=coord_w,
+        admin_host="127.0.0.1",
+        admin_port=coord_a,
+        usb_auto_monitor=False,
+    )
+    runtime = build_runtime(coord_cfg)
+    w_server = uvicorn.Server(uvicorn.Config(create_worker_app(runtime, manage_shutdown=False), host="127.0.0.1", port=coord_w, log_level="error"))
+    a_server = uvicorn.Server(uvicorn.Config(create_admin_app(runtime, manage_shutdown=False), host="127.0.0.1", port=coord_a, log_level="error"))
+    wt = threading.Thread(target=w_server.run, daemon=True)
+    at = threading.Thread(target=a_server.run, daemon=True)
+    wt.start()
+    at.start()
+
+    dash_cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=dash_p,
+        coordinator_worker_port=coord_w,
+        coordinator_admin_port=coord_a,
+        admin_token=None,  # Start with NO CLI token!
+    )
+    server, _state = create_dashboard_server(dash_cfg)
+    dt = threading.Thread(target=server.serve_forever, daemon=True)
+    dt.start()
+    try:
+        _wait_health(coord_w)
+        _wait_health(coord_a)
+        _wait_health(dash_p)
+
+        # 1. Initially unconfigured; HTML has password input and no localStorage usage.
+        with urllib.request.urlopen(f"http://127.0.0.1:{dash_p}/", timeout=5) as r:
+            html_text = r.read().decode("utf-8")
+        assert 'id="admin-token-input"' in html_text
+        assert 'type="password"' in html_text
+        assert "localStorage" not in html_text
+        assert "sessionStorage" not in html_text
+
+        s_code, st0 = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/state")
+        assert s_code == 200
+        assert st0["coordinator"]["admin_token_configured"] is False
+        assert st0["coordinator"]["admin_listener_ok"] is False
+
+        # 2. Invalid format (empty / too short / control char) rejected with 400.
+        for invalid in ("", "   ", "short", "bad\ntoken-0123456789"):
+            c, _ = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/admin-token", method="POST", body={"token": invalid})
+            assert c == 400
+
+        # 3. Wrong token rejected with 401 and never echoed back.
+        c_bad, r_bad = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/admin-token", method="POST", body={"token": bad_token})
+        assert c_bad == 401
+        assert r_bad["configured"] is False
+        assert r_bad["verified"] is False
+        assert bad_token not in json.dumps(r_bad)
+
+        # 4. Valid token accepted, verified, never echoed in POST or GET state/HTML.
+        c_ok, r_ok = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/admin-token", method="POST", body={"token": valid_token})
+        assert c_ok == 200
+        assert r_ok["configured"] is True
+        assert r_ok["verified"] is True
+        assert valid_token not in json.dumps(r_ok)
+
+        s_code2, st1 = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/state")
+        assert s_code2 == 200
+        assert st1["coordinator"]["admin_token_configured"] is True
+        assert st1["coordinator"]["admin_listener_ok"] is True
+        assert valid_token not in json.dumps(st1)
+
+        # 5. A wrong token submitted later does NOT overwrite the working token.
+        c_bad2, r_bad2 = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/admin-token", method="POST", body={"token": bad_token})
+        assert c_bad2 == 401
+        assert r_bad2["configured"] is True
+        assert r_bad2["verified"] is False
+
+        # 6. Clear removes token from server memory.
+        c_clr, r_clr = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/admin-token/clear", method="POST", body={})
+        assert c_clr == 200
+        assert r_clr["configured"] is False
+        s_code3, st2 = _req(f"http://127.0.0.1:{dash_p}/api/dashboard/state")
+        assert s_code3 == 200
+        assert st2["coordinator"]["admin_token_configured"] is False
+        assert st2["coordinator"]["admin_listener_ok"] is False
+    finally:
+        _state.shutdown()
+        server.shutdown()
+        server.server_close()
+        w_server.should_exit = True
+        a_server.should_exit = True
+        wt.join(timeout=5)
+        at.join(timeout=5)
+        dt.join(timeout=5)
+
+
+def test_dashboard_admin_token_preservation_csrf_content_type_and_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import tools.dashboard.server as dash_srv
+
+    existing_token = "existing-valid-admin-token-0123456789"
+    new_candidate = "unreachable-candidate-token-0123456789"
+    replacement_token = "replacement-valid-token-0123456789"
+
+    dash_cfg = DashboardConfig(
+        host="127.0.0.1",
+        port=18839,
+        coordinator_worker_port=18830,
+        coordinator_admin_port=18831,
+        admin_token=None,
+    )
+    server, state = create_dashboard_server(dash_cfg)
+    dt = threading.Thread(target=server.serve_forever, daemon=True)
+    dt.start()
+
+    def _raw_post(path: str, body_bytes: bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        conn = http.client.HTTPConnection("127.0.0.1", 18839, timeout=5)
+        try:
+            conn.request("POST", path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, (json.loads(raw) if raw else {}), hdrs
+        finally:
+            conn.close()
+
+    try:
+        _wait_health(18839)
+
+        # 1. Missing Content-Type & wrong Content-Type rejected with 415 on set and clear.
+        for path in ("/api/dashboard/admin-token", "/api/dashboard/admin-token/clear"):
+            code_miss, _, _ = _raw_post(path, b"{}", {"Host": "127.0.0.1:18839"})
+            assert code_miss == 415
+            code_wrong, _, _ = _raw_post(
+                path, b"token=abc", {"Host": "127.0.0.1:18839", "Content-Type": "text/plain"}
+            )
+            assert code_wrong == 415
+
+        # 2. Malformed JSON rejected with 400.
+        code_bad_json, _, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            b"{not-json",
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert code_bad_json == 400
+
+        # 3. Host, Origin, Origin: null, and Sec-Fetch-Site checks (repeated to guard against WinError 10053 RST).
+        for _ in range(5):
+            for hdrs in (
+                {"Host": "evil.example:18839", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Origin": "https://evil.example", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Origin": "null", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": "same-site", "Content-Type": "application/json"},
+            ):
+                c, _, _ = _raw_post("/api/dashboard/admin-token/clear", b"{}", hdrs)
+                assert c == 403
+
+        # same-origin & none allowed on clear.
+        for sfs in ("same-origin", "none"):
+            c, _, _ = _raw_post(
+                "/api/dashboard/admin-token/clear",
+                b"{}",
+                {"Host": "127.0.0.1:18839", "Sec-Fetch-Site": sfs, "Content-Type": "application/json; charset=utf-8"},
+            )
+            assert c == 200
+
+        # 4. No configured token + unreachable listener stores candidate unverified (200).
+        def _unreachable(*_args: Any, **_kwargs: Any) -> Any:
+            raise ConnectionRefusedError("listener down")
+
+        monkeypatch.setattr(dash_srv, "_http_call", _unreachable)
+        c0, r0, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": existing_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert c0 == 200
+        assert r0["configured"] is True
+        assert r0["verified"] is False
+        assert state.config.admin_token == existing_token
+        assert state._admin_token_verified is False
+        assert existing_token not in json.dumps(r0)
+        s0, st_unv = _req("http://127.0.0.1:18839/api/dashboard/state")
+        assert s0 == 200
+        assert st_unv["coordinator"]["admin_token_configured"] is True
+        assert st_unv["coordinator"]["admin_token_verified"] is False
+
+        # 5. Existing token + unreachable listener MUST preserve existing token (503).
+        c1, r1, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": new_candidate}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert c1 == 503
+        assert r1["configured"] is True
+        assert r1["verified"] is False
+        assert r1["preserved_existing"] is True
+        assert state.config.admin_token == existing_token
+        assert new_candidate not in json.dumps(r1)
+        assert existing_token not in json.dumps(r1)
+
+        # 6. Existing token + valid replacement succeeds and updates in-memory token.
+        monkeypatch.setattr(
+            dash_srv,
+            "_http_call",
+            lambda *_a, **_kw: (200, {"coordinator_id": "windows-coordinator", "instance_id": "inst-1"}, {}),
+        )
+        c2, r2, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": replacement_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json; charset=utf-8"},
+        )
+        assert c2 == 200
+        assert r2["configured"] is True
+        assert r2["verified"] is True
+        assert state.config.admin_token == replacement_token
+        assert state._admin_token_verified is True
+        assert replacement_token not in json.dumps(r2)
+
+        # 7. Repeated invalid token submissions trigger local 429 throttle with Retry-After.
+        monkeypatch.setattr(dash_srv, "_http_call", lambda *_a, **_kw: (401, {}, {}))
+        for _ in range(5):
+            ci, ri, _ = _raw_post(
+                "/api/dashboard/admin-token",
+                json.dumps({"token": "wrong-candidate-token-0123456789"}).encode("utf-8"),
+                {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+            )
+            assert ci == 401
+            assert state.config.admin_token == replacement_token
+            assert "wrong-candidate-token-0123456789" not in json.dumps(ri)
+        cth, rth, hth = _raw_post(
+            "/api/dashboard/admin-token",
+            json.dumps({"token": replacement_token}).encode("utf-8"),
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json"},
+        )
+        assert cth == 429
+        assert rth["retry_after_seconds"] >= 1
+        assert int(hth["retry-after"]) >= 1
+
+        # 8. Finding #7: Chunked Transfer-Encoding, negative Content-Length, and oversized Content-Length rejected cleanly.
+        conn_ch = http.client.HTTPConnection("127.0.0.1", 18839, timeout=5)
+        try:
+            payload = b'{"token":"abcdef0123456789"}'
+            chunked = f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n"
+            conn_ch.request(
+                "POST",
+                "/api/dashboard/admin-token",
+                body=chunked,
+                headers={"Host": "127.0.0.1:18839", "Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            )
+            rch = conn_ch.getresponse()
+            bch = rch.read().decode("utf-8")
+            assert rch.status == 400
+            assert "Transfer-Encoding" in bch
+        finally:
+            conn_ch.close()
+
+        c_neg, _, _ = _raw_post(
+            "/api/dashboard/admin-token",
+            b"",
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json", "Content-Length": "-5"},
+        )
+        assert c_neg == 400
+
+        c_big, _, h_big = _raw_post(
+            "/api/dashboard/admin-token",
+            b"",
+            {"Host": "127.0.0.1:18839", "Content-Type": "application/json", "Content-Length": "9999999"},
+        )
+        assert c_big == 400
+        assert h_big.get("connection") == "close"
+
+        # 9. Finding #8: Terminal task trace response is cached in DashboardAppState.
+        trace_calls = {"n": 0}
+
+        def _fake_trace(*_args: Any, **_kwargs: Any) -> Any:
+            trace_calls["n"] += 1
+            return (
+                200,
+                {
+                    "task_id": "task-cached-1",
+                    "trace_count": 1,
+                    "total_trace_count": 1,
+                    "truncated": False,
+                    "summary": {"cancelled": False},
+                    "per_unit": [],
+                    "traces": [{"stage": "task.completed"}],
+                },
+                {},
+            )
+
+        monkeypatch.setattr(dash_srv, "_http_call", _fake_trace)
+        state._admin_backoff_until = 0.0
+        state.config.admin_token = replacement_token
+        t1_c, _ = state.fetch_task_trace("task-cached-1")
+        t2_c, _ = state.fetch_task_trace("task-cached-1")
+        assert t1_c == 200 and t2_c == 200
+        assert trace_calls["n"] == 1
+    finally:
+        state.shutdown()
+        server.shutdown()
+        server.server_close()
+        dt.join(timeout=5)

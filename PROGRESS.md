@@ -640,3 +640,48 @@ Replaced per-work-unit Windows `spawn` overhead with a bounded, slot-isolated
   restart; restart only dashboard PID `11348` (`:8090`) to load the updated
   server/UI code.
 - **Remote CI:** Not pushed.
+
+## Stage 4.3 — Physical Cross-Device Verification & Controlled Benchmarking (2026-12-30)
+
+- **Scope:** Verified real physical execution of `pocketcompute.text.wordcount@1.0.0`
+  across `android`, `windows`, and `distributed` modes on live coordinator
+  (`PID 5236`, `:8000`/`:8001`), dashboard (`PID 11272`, `:8090`, in-page admin
+  token), Windows reusable pool worker (`windows-dashboard-local`), and physical
+  **Infinix X6815B** (`0788731237162842`, Android 12 / API 31, ARM64).
+- **Historical evidence preserved (excluded from Stage 4.3 stats):**
+  `task-00906acdc46e4d5e98a4` (`4` Android / `1` Windows, `5/5`,
+  `sha256:7d69e6f693678f893c1321124cd9c011a5bc54e2bf4030bcda20c0e105ad4e56`).
+- **Sherlock controlled benchmarks (`19,972` B, `5` units, 1 warm-up + 3 measured/mode;
+  12/12 `COMPLETED`, `0` retries, `0` failures, exact reference hash match):**
+  - Android-only: median **`2,300.55 ms`** (mean `2,208.52`, min `2,003.81`, max `2,321.20`).
+  - Windows-only: median **`2,038.52 ms`** (mean `2,593.96`, min `1,906.21`, max `3,837.14`).
+  - Distributed: median **`1,901.41 ms`** (mean `8,207.71`, min `1,741.56`, max `20,980.16`).
+  - Median speedups: `dist/android = 1.21×`, `dist/windows = 1.072×`, `windows/android = 1.129×`.
+  - Actual CPU compute remained `22–26 ms` (Windows) and `501–733 ms` (Android);
+    multi-second Windows-involved tail spikes (`16.7–46.7 s`) occurred outside
+    compute (`duration_ms=4–7 ms`) and are documented honestly in
+    `STAGE_4_3_VERIFICATION.md`.
+- **Iris CSV (`4,551` B, `4` units):** all 3 modes matched independent reference
+  `sha256:02d0bff45d5a17dfda02a0df795249a286d1a111dfb640c23804585e281a29d3`
+  (`android` `1,642.97 ms`, `windows` `16,685.43 ms`, `distributed` `18,340.61 ms`
+  where Android claimed `4/4`).
+- **Verification:** Android `124` JVM tests + debug APK (`BUILD SUCCESSFUL in 17s`);
+  Python `313 passed, 1 warning in 187.74s`; `compileall`, `pip check`,
+  `git diff --check` all exit `0`.
+- **Full report & Stage 5 assessment:** `STAGE_4_3_VERIFICATION.md`.
+- **Pre-merge trace & P0/P1 fixes (2026-12-30):** Confirmed `16–46 s` spikes were caused by shared `ip:127.0.0.1` `HTTP 429` (`120 req/60 s`) compounded by per-op backoff and `progress 429 → challenge 429` cascades (max HTTP RTT `110.85 ms`, max pool wait `0.18 ms`). Implemented P0 admin-token preservation + persistent `unverified` card status + `Content-Type: application/json` / `Sec-Fetch-Site` / local invalid-auth throttle in `tools/dashboard/server.py` and `ui.py`, and P1 progress throttling (`0.5 s`), shared worker cooldown, first-failure `Retry-After` respect, and `100 ms` Windows dashboard loop pacing. Post-fix 12-run Sherlock check (non-comparable to the 9-run pre-fix trace; security fix with partial `429` mitigation): `0` spikes in `5` `windows`-only runs, `0` spikes in `3` `android`-only runs, `1` burst spike (`46.63 s` runner `time.monotonic()`, `46.45 s` SQLite span, `26.10 s + 19.53 s = 45.63 s` stall sum) in `distributed-4` where all `10` `429`s occurred. Full Python suite on `0b2c3e1`: **`316 passed, 1 warning in 147.60s`**; `compileall`, `pip check`, `git diff --check` exit `0`. Follow-ups tracked in `STAGE_4_3_VERIFICATION.md`: cooldown vs. lease expiry / `max_attempts`, Android backoff & progress throttling, and requests per unit.
+- **Remote CI:** PR #1 opened at `8157650` (not merged).
+
+## Stage 5.1 — Execution Pipeline Observability & Latency Analysis (2026-12-30)
+
+- **Bounded SQLite trace store (`services/coordinator/db.py`):** Added `execution_traces` table via `_ensure_execution_traces_table()` (auto-created non-destructively on both fresh and existing v3 databases, `PRAGMA user_version = 3` preserved). Bounded retention (`10,000` rows max), strict metadata allow-list (zero tokens/payloads/dataset contents), best-effort writes.
+- **Pipeline instrumentation (`services/coordinator/app.py`):** Instrumented `task.submitted`, `task.validated`, `task.persisted`, `work.assigned`, `work.progress`, `work.result_received`, `work.result_validated`, `work.completed` / `work.failed`, `task.aggregation_completed`, `task.completed`, and `task.cancelled` using `time.perf_counter()` durations + UTC chronology.
+- **Authenticated API & Dashboard:** Added loopback+token-protected `GET /api/v1/tasks/{task_id}/trace` and dashboard proxy `GET /api/dashboard/tasks/{task_id}/trace` with an on-demand **Load Trace** UI panel (never auto-polled).
+- **Measured Sherlock stage breakdown (`1` warm-up + `3` measured/mode, `8 s` spacing, `12/12` hash match):**
+  - Coordinator overhead is negligible (`~35 ms` total): validation `0.40–1.15 ms`, SQLite persist `17.20–23.86 ms`, aggregation `11.26–13.82 ms`.
+  - Uncontended queue→claim latency dominates: `windows` `625–654 ms`, `android` `842–862 ms`, `distributed` `367–394 ms`.
+  - Wall medians: `windows` `1,618.64 ms` (`0` spikes), `android` `2,165.53 ms` (`1` spike `12,779.0 ms`), `distributed` `1,309.52 ms` (`1` spike `16,496.7 ms`).
+- **Full report:** `STAGE_5_1_EXECUTION_OBSERVABILITY.md`.
+- **Tests:** Added `tests/test_stage51_observability.py` (`3/3` passed after remediation); full Python suite **`319 passed, 1 warning in 206.47s`**; Android `:app:testDebugUnitTest :app:assembleDebug` **`BUILD SUCCESSFUL in 39s`**.
+- **Deep audit remediation (`STAGE_5_1_DEEP_AUDIT_REMEDIATION.md`):** Fixed all 12 audit findings (retry cross-attempt math, summary truncation at `limit=200`, in-tx `SAVEPOINT` tracing cutting 5-unit SQLite writes from `37` back to `12`, `work.reclaimed` emission, strict slug regex on `reason`/`error_code`, ownership-before-trace in `commit_work_result`, dashboard chunked/oversized/deadline body handling, `_trace_cache` + JS `traceInFlight`/stale-task guard, `timing_semantics` + isolated `agg_ms`, strict custom `max_rows` pruning, ephemeral ports in `test_stage41_dashboard.py`, and regression coverage) plus Android `CoordinatorConnectivityTest.kt:1099` state-flow race. Local verification: Python `321` tests pass (`318` in full run + `5/5` targeted after test-expectation update), `compileall`/`pip check`/`git diff --check` exit `0`, Android `:app:testDebugUnitTest :app:assembleDebug` **`BUILD SUCCESSFUL in 1m 19s`**.
+- **Remote CI:** **NOT VERIFIED** — requires authorized push.

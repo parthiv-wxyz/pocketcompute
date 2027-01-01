@@ -155,6 +155,14 @@ def render_dashboard_html(nonce: str) -> str:
           <span id="coord-card-pill" class="pill">Unavailable</span>
         </div>
         <div id="coord-kv" class="kv"></div>
+        <div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+          <div class="row">
+            <input id="admin-token-input" type="password" placeholder="Coordinator admin token" autocomplete="off" spellcheck="false" style="flex:1; min-width:150px;" aria-label="Coordinator admin token" />
+            <button id="btn-set-token" type="button" class="primary">Connect</button>
+            <button id="btn-clear-token" type="button" class="danger" disabled>Clear</button>
+          </div>
+          <div class="sub" style="margin-top:4px;">Held in server memory only (never stored in browser).</div>
+        </div>
       </section>
       <section class="card">
         <div class="card-head">
@@ -231,6 +239,7 @@ def render_dashboard_html(nonce: str) -> str:
         <h2>3. Live Task Execution &amp; Result Verification</h2>
         <div class="row">
           <select id="task-select" aria-label="Select coordinator task"></select>
+          <button id="btn-load-trace" type="button">Load Trace</button>
           <button id="btn-cancel-task" type="button" class="danger" disabled>Cancel Task</button>
           <button id="btn-download-result" type="button" disabled>Download Result JSON</button>
         </div>
@@ -244,6 +253,9 @@ def render_dashboard_html(nonce: str) -> str:
         </table>
       </div>
       <div id="result-box" style="margin-top:10px;"></div>
+      <div id="trace-box" style="margin-top:12px;">
+        <div class="sub">Execution diagnostics load on demand (never auto-polled) to avoid rate-limit overhead.</div>
+      </div>
     </section>
 
     <!-- 5. Real Benchmark Comparison & Event Stream -->
@@ -289,6 +301,7 @@ def render_dashboard_html(nonce: str) -> str:
       let pollTimer = null;
       let stateInFlight = false;
       let taskDetailInFlight = false;
+      let traceInFlight = false;
       let submitInFlight = false;
       let pendingAbort = null;
       let backoffAttempt = 0;
@@ -402,8 +415,10 @@ def render_dashboard_html(nonce: str) -> str:
           ["Instance ID", c.instance_id, true],
           ["Worker Listener", c.worker_listener_ok ? "OK (" + c.worker_listener_url + ")" : "Disconnected"],
           ["Admin Listener", c.admin_listener_ok ? "OK (" + c.admin_listener_url + ")" : "Unavailable"],
+          ["Admin Token", !c.admin_token_configured ? "Not set" : (c.admin_token_verified === true ? "Verified (server memory)" : "Configured (unverified)")],
           ["Task Count", c.task_count],
         ]);
+        document.getElementById("btn-clear-token").disabled = !c.admin_token_configured;
 
         // Windows worker card (with Stage 4.2 reusable process pool telemetry)
         const ww = st.windows_worker || {{}};
@@ -719,6 +734,99 @@ def render_dashboard_html(nonce: str) -> str:
       }}
 
       document.getElementById("btn-refresh").addEventListener("click", loadState);
+      document.getElementById("btn-load-trace").addEventListener("click", async function () {{
+        const box = document.getElementById("trace-box");
+        if (!selectedTaskId) {{
+          showAction("Select a task first to load its execution trace.", "warn");
+          return;
+        }}
+        if (traceInFlight) return;
+        const requestedTaskId = selectedTaskId;
+        traceInFlight = true;
+        clear(box);
+        box.appendChild(el("div", "sub", "Loading real execution trace for " + requestedTaskId + "..."));
+        try {{
+          const data = await api("/api/dashboard/tasks/" + encodeURIComponent(requestedTaskId) + "/trace");
+          if (selectedTaskId !== requestedTaskId) return;
+          clear(box);
+          const s = data.summary || {{}};
+          const fmt = (v) => (v === null || v === undefined ? "Unavailable" : (Number(v).toFixed(2) + " ms"));
+          const truncNote = data.truncated ? " [truncated view; summary uses full lifecycle]" : "";
+          box.appendChild(el("div", "sub", "Execution Trace (" + (data.trace_count || 0) + "/" + (data.total_trace_count || data.trace_count || 0) + " records" + truncNote + ") — Total server: " + fmt(s.total_server_ms) + " | Validate: " + fmt(s.validation_ms) + " | Agg: " + fmt(s.aggregation_ms) + " | Avg queue->claim: " + fmt(s.queue_to_claim_avg_ms) + " | Worker exec: " + fmt(s.worker_exec_total_ms) + " | Failed exec: " + fmt(s.failed_worker_exec_total_ms)));
+          const wrap = el("div", "table-wrap");
+          wrap.style.marginTop = "6px";
+          const tbl = el("table");
+          const thead = el("thead");
+          const hr = el("tr");
+          ["Unit", "Status", "Worker", "Attempts", "Queue Wait", "Assign->Result", "Worker Exec", "Validate"].forEach(function (h) {{ hr.appendChild(el("th", "", h)); }});
+          thead.appendChild(hr);
+          tbl.appendChild(thead);
+          const tbody = el("tbody");
+          (data.per_unit || []).forEach(function (u) {{
+            const tr = el("tr");
+            tr.appendChild(el("td", "mono", u.work_unit_id));
+            tr.appendChild(el("td", "", u.status || "—"));
+            tr.appendChild(el("td", "mono", u.node_id || "—"));
+            tr.appendChild(el("td", "mono", String(u.attempt_count || 0)));
+            tr.appendChild(el("td", "mono", fmt(u.queue_wait_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.assign_to_result_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.worker_duration_ms)));
+            tr.appendChild(el("td", "mono", fmt(u.validate_ms)));
+            tbody.appendChild(tr);
+          }});
+          tbl.appendChild(tbody);
+          wrap.appendChild(tbl);
+          box.appendChild(wrap);
+        }} catch (err) {{
+          if (selectedTaskId !== requestedTaskId) return;
+          clear(box);
+          box.appendChild(el("div", "banner err", "Trace unavailable: " + err.message));
+        }} finally {{
+          traceInFlight = false;
+        }}
+      }});
+      async function submitAdminToken() {{
+        const input = document.getElementById("admin-token-input");
+        const tokenVal = input.value;
+        input.value = "";
+        if (!tokenVal || tokenVal.trim().length < 16) {{
+          showAction("Enter a valid admin token (at least 16 characters).", "warn");
+          return;
+        }}
+        try {{
+          const resp = await api("/api/dashboard/admin-token", {{
+            method: "POST", headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ token: tokenVal }})
+          }});
+          if (resp.verified) {{
+            showAction("Admin token verified and held in server memory.", "ok");
+          }} else {{
+            showAction(resp.warning || "Admin token stored in server memory (not yet verified).", "warn");
+          }}
+          await loadState();
+        }} catch (err) {{
+          showAction("Admin token rejected: " + err.message, "err");
+        }}
+      }}
+      document.getElementById("btn-set-token").addEventListener("click", submitAdminToken);
+      document.getElementById("admin-token-input").addEventListener("keydown", function (e) {{
+        if (e.key === "Enter") {{
+          e.preventDefault();
+          submitAdminToken();
+        }}
+      }});
+      document.getElementById("btn-clear-token").addEventListener("click", async function () {{
+        document.getElementById("admin-token-input").value = "";
+        try {{
+          await api("/api/dashboard/admin-token/clear", {{
+            method: "POST", headers: {{ "Content-Type": "application/json" }}, body: "{{}}"
+          }});
+          showAction("Cleared server-side admin token from memory.", "warn");
+          await loadState();
+        }} catch (err) {{
+          showAction("Failed to clear admin token: " + err.message, "err");
+        }}
+      }});
       document.getElementById("btn-load-sample").addEventListener("click", async function () {{
         const name = document.getElementById("sample-select").value;
         try {{

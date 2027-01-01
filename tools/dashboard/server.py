@@ -5,15 +5,15 @@ read from real sources (the PocketCompute coordinator listeners, real dataset
 files, and actual worker executions). No fictional data or simulated DEMO mode
 exists.
 
-Admin credentials are read ONLY server-side from ``--admin-token-file`` or
-``POCKETCOMPUTE_ADMIN_TOKEN`` and are never exposed to browser HTML, JS,
-cookies, localStorage, or JSON responses.
+Admin credentials stay strictly server-side in memory (entered via the
+dashboard Coordinator card, or optionally preloaded from ``--admin-token-file``
+or ``POCKETCOMPUTE_ADMIN_TOKEN``) and are never exposed to browser HTML, JS,
+cookies, localStorage, sessionStorage, or JSON responses.
 
 Usage:
   .\\.venv\\Scripts\\python.exe -m tools.dashboard.server \\
       --worker-port 8000 \\
-      --admin-port 8001 \\
-      --admin-token-file <path-to-token-file>
+      --admin-port 8001
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ _TERMINAL_TASK_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "EXPIRED"
 _STATE_CACHE_TTL_SECONDS = 4.0
 _ACTIVE_TASK_CACHE_TTL_SECONDS = 2.0
 _SUBMIT_DEDUPE_WINDOW_SECONDS = 5.0
+_ADMIN_TOKEN_FAIL_WINDOW_SECONDS = 60.0
+_ADMIN_TOKEN_MAX_FAILS_PER_WINDOW = 5
 _FORBIDDEN_RESPONSE_KEYS = frozenset(
     {
         "token",
@@ -259,7 +261,7 @@ class LocalWindowsWorkerController:
                     node_id=node_id,
                     access_token=access_token,
                     pinned_fingerprint_sha256=fp,
-                    poll_interval_seconds=0.5,
+                    poll_interval_seconds=2.0,
                 )
             )
             self._worker = worker
@@ -284,10 +286,11 @@ class LocalWindowsWorkerController:
                 now_mono = time.monotonic()
                 if now_mono - last_hb_mono >= 15.0:
                     try:
-                        worker.send_heartbeat("available")
-                        with self._lock:
-                            self._last_heartbeat = _utc_iso()
-                        last_hb_mono = now_mono
+                        hb_ok = worker.send_heartbeat("available")
+                        if hb_ok:
+                            with self._lock:
+                                self._last_heartbeat = _utc_iso()
+                            last_hb_mono = now_mono
                     except Exception as exc:
                         with self._lock:
                             self._last_error = f"Heartbeat error: {type(exc).__name__}"
@@ -298,13 +301,15 @@ class LocalWindowsWorkerController:
                             self._processed_units += 1
                             self._last_error = None
                             self._last_heartbeat = _utc_iso()
+                        # Pace back-to-back unit claims slightly so fast Windows units don't burst the shared limiter.
+                        worker.stop_event.wait(max(0.1, worker.pending_backoff_seconds()))
                         continue
                 except Exception as exc:
                     with self._lock:
                         self._last_error = str(exc)[:180]
-                    worker.stop_event.wait(1.5)
+                    worker.stop_event.wait(max(1.5, worker.recommended_wait_seconds()))
                     continue
-                worker.stop_event.wait(0.5)
+                worker.stop_event.wait(worker.recommended_wait_seconds())
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)[:180]
@@ -358,7 +363,10 @@ class DashboardAppState:
         self._state_cache: tuple[float, dict[str, Any]] | None = None
         self._state_fetch_lock = threading.Lock()
         self._task_cache: dict[str, tuple[float, bool, dict[str, Any]]] = {}
+        self._trace_cache: dict[str, tuple[float, bool, int, dict[str, Any]]] = {}
         self._admin_backoff_until: float = 0.0
+        self._admin_token_verified: bool | None = None
+        self._admin_token_fail_times: list[float] = []
         self._recent_submissions: dict[str, tuple[float, int, dict[str, Any]]] = {}
         if config.benchmark_file is not None and config.benchmark_file.is_file():
             try:
@@ -375,9 +383,131 @@ class DashboardAppState:
         self.datasets.cleanup()
 
     def _admin_headers(self) -> dict[str, str]:
-        if not self.config.admin_token:
+        with self._lock:
+            tok = self.config.admin_token
+        if not tok:
             raise RuntimeError("No server-side admin token configured")
-        return {"X-Coordinator-Token": self.config.admin_token}
+        return {"X-Coordinator-Token": tok}
+
+    def _remaining_admin_token_throttle(self) -> int:
+        now = time.monotonic()
+        cutoff = now - _ADMIN_TOKEN_FAIL_WINDOW_SECONDS
+        with self._lock:
+            self._admin_token_fail_times = [t for t in self._admin_token_fail_times if t > cutoff]
+            if len(self._admin_token_fail_times) < _ADMIN_TOKEN_MAX_FAILS_PER_WINDOW:
+                return 0
+            oldest = self._admin_token_fail_times[0]
+            rem = (oldest + _ADMIN_TOKEN_FAIL_WINDOW_SECONDS) - now
+        return max(1, int(math.ceil(rem)))
+
+    def _record_admin_token_failure(self) -> None:
+        now = time.monotonic()
+        cutoff = now - _ADMIN_TOKEN_FAIL_WINDOW_SECONDS
+        with self._lock:
+            self._admin_token_fail_times = [t for t in self._admin_token_fail_times if t > cutoff]
+            self._admin_token_fail_times.append(now)
+
+    def _clear_admin_token_failures(self) -> None:
+        with self._lock:
+            self._admin_token_fail_times.clear()
+
+    def set_admin_token(self, raw_token: Any) -> tuple[int, dict[str, Any]]:
+        """Validate and store the coordinator admin token in server memory only."""
+        if (throttle_rem := self._remaining_admin_token_throttle()) > 0:
+            return 429, {
+                "error": f"Too many invalid admin token attempts; retry after {throttle_rem}s",
+                "retry_after_seconds": throttle_rem,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        if not isinstance(raw_token, str):
+            return 400, {"error": "Admin token must be a string"}
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
+            return 400, {"error": "Admin token contains invalid control characters"}
+        candidate = raw_token.strip()
+        if len(candidate) < 16 or len(candidate) > 512:
+            return 400, {"error": "Admin token must be between 16 and 512 characters"}
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {rem}s",
+                "retry_after_seconds": rem,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        try:
+            s_snap, snap, hdr_snap = _http_call(
+                self.config.coordinator_host,
+                self.config.coordinator_admin_port,
+                "GET",
+                "/api/v1/admin/snapshot",
+                headers={"X-Coordinator-Token": candidate},
+                timeout=3.0,
+            )
+        except Exception as exc:
+            with self._lock:
+                has_existing = bool(self.config.admin_token)
+                if not has_existing:
+                    self.config.admin_token = candidate
+                    self._admin_token_verified = False
+                    self._state_cache = None
+                    self._task_cache.clear()
+            if has_existing:
+                return 503, {
+                    "error": f"Admin listener unreachable ({type(exc).__name__}); existing admin token preserved.",
+                    "configured": True,
+                    "verified": False,
+                    "preserved_existing": True,
+                }
+            return 200, {
+                "configured": True,
+                "verified": False,
+                "warning": f"Admin listener unreachable ({type(exc).__name__}); token kept in memory for retry.",
+            }
+        if s_snap == 200:
+            with self._lock:
+                self.config.admin_token = candidate
+                self._admin_token_verified = True
+                self._admin_backoff_until = 0.0
+                self._state_cache = None
+                self._task_cache.clear()
+            self._clear_admin_token_failures()
+            return 200, {
+                "configured": True,
+                "verified": True,
+                "coordinator_id": snap.get("coordinator_id"),
+                "instance_id": snap.get("instance_id"),
+            }
+        if s_snap == 429:
+            retry_after = self._note_admin_429(hdr_snap)
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {retry_after}s",
+                "retry_after_seconds": retry_after,
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        if s_snap in (401, 403):
+            self._record_admin_token_failure()
+            return 401, {
+                "error": "Admin token rejected by coordinator",
+                "configured": bool(self.config.admin_token),
+                "verified": False,
+            }
+        return s_snap, {
+            "error": f"Admin listener returned HTTP {s_snap}",
+            "configured": bool(self.config.admin_token),
+            "verified": False,
+        }
+
+    def clear_admin_token(self) -> dict[str, Any]:
+        """Remove any in-memory admin token and invalidate cached coordinator state."""
+        with self._lock:
+            self.config.admin_token = None
+            self._admin_token_verified = None
+            self._admin_backoff_until = 0.0
+            self._state_cache = None
+            self._task_cache.clear()
+            self._trace_cache.clear()
+        return {"configured": False, "verified": False}
 
     def _note_admin_429(self, resp_headers: dict[str, str] | None) -> int:
         retry_after = _parse_retry_after(resp_headers, default_seconds=5)
@@ -440,7 +570,7 @@ class DashboardAppState:
             pass
 
         if not self.config.admin_token:
-            unavailable_reason = "No server-side admin token configured (pass --admin-token-file or POCKETCOMPUTE_ADMIN_TOKEN)."
+            unavailable_reason = "No server-side admin token configured — enter it in the Coordinator card below (or pass --admin-token-file / POCKETCOMPUTE_ADMIN_TOKEN)."
         elif (rem := self._remaining_admin_backoff()) > 0:
             admin_retry_after = rem
             unavailable_reason = f"Coordinator admin rate limit active; retrying in {rem}s"
@@ -456,6 +586,8 @@ class DashboardAppState:
                 )
                 if s_snap == 200:
                     admin_listener_ok = True
+                    with self._lock:
+                        self._admin_token_verified = True
                     coordinator_id = snap.get("coordinator_id") or coordinator_id
                     instance_id = snap.get("instance_id")
                     nodes = snap.get("nodes", [])
@@ -463,6 +595,9 @@ class DashboardAppState:
                     admin_retry_after = self._note_admin_429(hdr_snap)
                     unavailable_reason = f"Admin listener returned HTTP 429; retry after {admin_retry_after}s"
                 else:
+                    if s_snap in (401, 403):
+                        with self._lock:
+                            self._admin_token_verified = False
                     unavailable_reason = f"Admin listener returned HTTP {s_snap}"
             except Exception as exc:
                 unavailable_reason = f"Admin listener unreachable: {type(exc).__name__}"
@@ -525,6 +660,11 @@ class DashboardAppState:
                 "worker_listener_ok": worker_listener_ok,
                 "admin_listener_ok": admin_listener_ok,
                 "admin_token_configured": bool(self.config.admin_token),
+                "admin_token_verified": (
+                    self._admin_token_verified
+                    if self.config.admin_token
+                    else None
+                ),
                 "coordinator_id": coordinator_id,
                 "instance_id": instance_id,
                 "task_count": len(tasks) if admin_listener_ok else None,
@@ -694,6 +834,53 @@ class DashboardAppState:
                 del self._recent_submissions[k]
             self._state_cache = None
         return status_code, result_payload
+
+    def fetch_task_trace(self, task_id: str) -> tuple[int, dict[str, Any]]:
+        if not _TASK_ID_RE.match(task_id):
+            return 400, {"error": "Invalid task_id"}
+        if not self.config.admin_token:
+            return 503, {"error": "No server-side admin token configured"}
+        now = time.monotonic()
+        with self._lock:
+            cached = self._trace_cache.get(task_id)
+            if cached is not None:
+                c_at, c_term, c_code, c_payload = cached
+                if c_term or (now - c_at) < _ACTIVE_TASK_CACHE_TTL_SECONDS:
+                    return c_code, c_payload
+        if (rem := self._remaining_admin_backoff()) > 0:
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {rem}s",
+                "retry_after_seconds": rem,
+            }
+        try:
+            code, resp, hdr = _http_call(
+                self.config.coordinator_host,
+                self.config.coordinator_admin_port,
+                "GET",
+                f"/api/v1/tasks/{task_id}/trace?limit=200",
+                headers=self._admin_headers(),
+                timeout=5.0,
+            )
+        except Exception as exc:
+            return 503, {"error": f"Coordinator admin listener unreachable: {type(exc).__name__}"}
+        if code == 429:
+            retry_after = self._note_admin_429(hdr)
+            return 429, {
+                "error": f"Coordinator admin rate limit active; retry after {retry_after}s",
+                "retry_after_seconds": retry_after,
+            }
+        clean = sanitize_output(resp)
+        if code == 200:
+            summary = clean.get("summary") if isinstance(clean.get("summary"), dict) else {}
+            is_terminal = bool(summary.get("cancelled")) or any(
+                isinstance(r, dict) and r.get("stage") in ("task.completed", "task.cancelled")
+                for r in (clean.get("traces") or [])
+            )
+            with self._lock:
+                if len(self._trace_cache) > 64:
+                    self._trace_cache.pop(next(iter(self._trace_cache)))
+                self._trace_cache[task_id] = (time.monotonic(), is_terminal, code, clean)
+        return code, clean
 
     def fetch_task_detail(self, task_id: str) -> tuple[int, dict[str, Any]]:
         if not _TASK_ID_RE.fullmatch(task_id):
@@ -901,16 +1088,70 @@ def create_dashboard_server(
                 for k, v in extra.items():
                     self.send_header(k, v)
 
+        def _drain_body_bounded(self, *, max_seconds: float = 1.0) -> None:
+            """Drain small unread POST bodies under a strict overall deadline to avoid TCP RST."""
+            if self.command != "POST":
+                return
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                self.close_connection = True
+                return
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                return
+            if length <= 0 or length > _MAX_UPLOAD_REQUEST_BYTES:
+                if length > _MAX_UPLOAD_REQUEST_BYTES:
+                    self.close_connection = True
+                return
+            deadline = time.monotonic() + max_seconds
+            remaining = length
+            prev_timeout = self.connection.gettimeout()
+            try:
+                while remaining > 0:
+                    time_left = deadline - time.monotonic()
+                    if time_left <= 0.0:
+                        self.close_connection = True
+                        break
+                    self.connection.settimeout(min(time_left, 0.5))
+                    chunk = self.rfile.read(min(remaining, 8192))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
         def _check_boundary(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if host not in allowed_hosts:
+                self._drain_body_bounded()
                 self._send_json(403, {"error": "invalid_host"})
                 return False
             origin = (self.headers.get("Origin") or "").strip().lower()
             if origin and origin not in allowed_origins:
+                self._drain_body_bounded()
                 self._send_json(403, {"error": "invalid_origin"})
                 return False
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in {"same-origin", "none"}:
+                self._drain_body_bounded()
+                self._send_json(403, {"error": "invalid_fetch_site"})
+                return False
             return True
+
+        def _is_json_content_type(self) -> bool:
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            if not raw_ct:
+                return False
+            media_type = raw_ct.split(";", 1)[0].strip().lower()
+            return media_type == "application/json"
 
         def _send_json(
             self,
@@ -927,6 +1168,8 @@ def create_dashboard_server(
             ).encode("utf-8")
             self.send_response(code)
             extra = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body))}
+            if self.close_connection:
+                extra["Connection"] = "close"
             if attachment_name:
                 extra["Content-Disposition"] = f'attachment; filename="{attachment_name}"'
             if retry_after is not None and retry_after > 0:
@@ -936,12 +1179,17 @@ def create_dashboard_server(
             self.wfile.write(body)
 
         def _read_json_body(self) -> dict[str, Any]:
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                self.close_connection = True
+                raise ValueError("Transfer-Encoding is not supported; send Content-Length")
             raw_len = self.headers.get("Content-Length") or "0"
             try:
                 length = int(raw_len.strip())
             except ValueError as exc:
+                self.close_connection = True
                 raise ValueError("Invalid Content-Length") from exc
             if length < 0 or length > _MAX_UPLOAD_REQUEST_BYTES:
+                self.close_connection = True
                 raise ValueError(f"Request body exceeds limit ({_MAX_UPLOAD_REQUEST_BYTES} bytes)")
             if length == 0:
                 return {}
@@ -1000,6 +1248,11 @@ def create_dashboard_server(
                 safe_file = f"{re.sub(r'[^A-Za-z0-9._-]', '_', tid)}_result.json"
                 self._send_json(200, detail, attachment_name=safe_file)
                 return
+            if path.startswith("/api/dashboard/tasks/") and path.endswith("/trace"):
+                tid = path[len("/api/dashboard/tasks/") : -len("/trace")]
+                code, trace_data = state.fetch_task_trace(tid)
+                self._send_json(code, trace_data, retry_after=trace_data.get("retry_after_seconds"))
+                return
             if path.startswith("/api/dashboard/tasks/"):
                 tid = path[len("/api/dashboard/tasks/") :]
                 code, detail = state.fetch_task_detail(tid)
@@ -1030,12 +1283,32 @@ def create_dashboard_server(
             if not self._check_boundary():
                 return
             path = urlparse(self.path).path
+            if path in ("/api/dashboard/admin-token", "/api/dashboard/admin-token/clear"):
+                if not self._is_json_content_type():
+                    self._drain_body_bounded()
+                    self._send_json(415, {"error": "Content-Type must be application/json"})
+                    return
+            else:
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                if raw_len not in ("", "0") and (self.headers.get("Content-Type") or "").strip():
+                    if not self._is_json_content_type():
+                        self._drain_body_bounded()
+                        self._send_json(415, {"error": "Content-Type must be application/json"})
+                        return
             try:
                 body = self._read_json_body()
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/dashboard/admin-token":
+                code, resp = state.set_admin_token(body.get("token"))
+                self._send_json(code, resp, retry_after=resp.get("retry_after_seconds"))
+                return
+            if path == "/api/dashboard/admin-token/clear":
+                resp = state.clear_admin_token()
+                self._send_json(200, resp)
+                return
             if path == "/api/dashboard/datasets/select":
                 try:
                     loaded = state.datasets.select_sample(str(body.get("dataset_name", "")))

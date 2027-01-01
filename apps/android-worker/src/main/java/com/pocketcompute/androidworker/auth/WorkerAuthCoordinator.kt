@@ -17,13 +17,14 @@ data class AuthSyncOutcome(
     val tokenRotated: Boolean = false,
     val sessionExpiresAt: String? = null,
     val transientRenewalFailure: Boolean = false,
+    val retryAfterSeconds: Long? = null,
 )
 
 sealed class CoordinatorVerifyResult {
     data object Ok : CoordinatorVerifyResult()
     data class IdentityMismatch(val message: String) : CoordinatorVerifyResult()
     data class TrustRequired(val message: String) : CoordinatorVerifyResult()
-    data class TransientError(val message: String) : CoordinatorVerifyResult()
+    data class TransientError(val message: String, val retryAfterSeconds: Long? = null) : CoordinatorVerifyResult()
 }
 
 class WorkerAuthCoordinator(
@@ -39,6 +40,7 @@ class WorkerAuthCoordinator(
     private val challengeNonceGenerator: () -> String = ::generateChallengeNonce,
     private val idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() },
     private val requireCoordinatorIdentityVerification: Boolean = true,
+    internal val backoffController: OperationBackoffController = OperationBackoffController(),
 ) {
     private val mutex = Mutex()
     private val _state = MutableStateFlow(WorkerAuthState.UNPAIRED)
@@ -273,7 +275,7 @@ class WorkerAuthCoordinator(
             }
             is ChallengeCheckResult.Failed -> {
                 if (check.transient) {
-                    CoordinatorVerifyResult.TransientError(check.message)
+                    CoordinatorVerifyResult.TransientError(check.message, retryAfterSeconds = check.retryAfterSeconds)
                 } else {
                     if (shouldApply()) {
                         _coordinatorIdentityMismatch.value = true
@@ -322,6 +324,7 @@ class WorkerAuthCoordinator(
                         state = _state.value,
                         sessionExpiresAt = creds.sessionExpiresAt,
                         transientRenewalFailure = challenge.transient,
+                        retryAfterSeconds = challenge.retryAfterSeconds,
                     )
                 }
             }
@@ -359,6 +362,7 @@ class WorkerAuthCoordinator(
                     activeAccessToken = accessToken,
                     sessionExpiresAt = creds.sessionExpiresAt,
                     transientRenewalFailure = true,
+                    retryAfterSeconds = renewOutcome.retryAfterSeconds,
                 )
             }
         }
@@ -391,6 +395,7 @@ class WorkerAuthCoordinator(
         _coordinatorTrustRequired.value = false
         _coordinatorIdentityMismatch.value = false
         _pendingCoordinatorFingerprint.value = null
+        backoffController.resetAll()
         _state.value = WorkerAuthState.UNPAIRED
         _message.value = "Local pairing cleared"
     }
@@ -452,6 +457,7 @@ class WorkerAuthCoordinator(
                     state = _state.value,
                     sessionExpiresAt = creds.sessionExpiresAt,
                     transientRenewalFailure = check.transient,
+                    retryAfterSeconds = check.retryAfterSeconds,
                 )
             }
         }
@@ -484,6 +490,7 @@ class WorkerAuthCoordinator(
                         state = _state.value,
                         sessionExpiresAt = creds.sessionExpiresAt,
                         transientRenewalFailure = check.transient,
+                        retryAfterSeconds = check.retryAfterSeconds,
                     )
                 }
             }
@@ -497,14 +504,29 @@ class WorkerAuthCoordinator(
 
         val verifyResult = client.verifySession(initialToken)
         val status = when (verifyResult) {
-            is AuthApiResult.Success -> verifyResult.value
+            is AuthApiResult.Success -> {
+                backoffController.recordSuccess(AuthBackoffOps.SESSION_ME)
+                verifyResult.value
+            }
             is AuthApiResult.Failure -> {
+                val transient = isTransientHttpStatus(verifyResult.error.statusCode)
+                if (transient) {
+                    backoffController.recordTransientFailure(
+                        AuthBackoffOps.SESSION_ME,
+                        retryAfterSeconds = verifyResult.error.retryAfterSeconds,
+                    )
+                }
                 val state = handleSessionFailureLocked(
                     error = verifyResult.error,
                     secrets = listOf(initialToken, creds.claimToken),
                     shouldApply = shouldApply,
                 )
-                return AuthSyncOutcome(state = state, sessionExpiresAt = _sessionExpiresAt.value)
+                return AuthSyncOutcome(
+                    state = state,
+                    sessionExpiresAt = _sessionExpiresAt.value,
+                    transientRenewalFailure = transient,
+                    retryAfterSeconds = verifyResult.error.retryAfterSeconds,
+                )
             }
         }
 
@@ -552,6 +574,7 @@ class WorkerAuthCoordinator(
                         activeAccessToken = activeToken,
                         sessionExpiresAt = activeExpiresAt,
                         transientRenewalFailure = true,
+                        retryAfterSeconds = renewOutcome.retryAfterSeconds,
                     )
                 }
             }
@@ -587,9 +610,20 @@ class WorkerAuthCoordinator(
         }
 
         val heartbeatResult = client.sendHeartbeat(creds.nodeId, activeToken, "available")
-        if (heartbeatResult is AuthApiResult.Failure && isTerminalAuthFailure(heartbeatResult.error.code)) {
-            val state = handleSessionFailureLocked(heartbeatResult.error, listOf(activeToken, creds.claimToken), shouldApply)
-            return AuthSyncOutcome(state = state)
+        when (heartbeatResult) {
+            is AuthApiResult.Success -> backoffController.recordSuccess(AuthBackoffOps.HEARTBEAT)
+            is AuthApiResult.Failure -> {
+                if (isTerminalAuthFailure(heartbeatResult.error.code)) {
+                    val state = handleSessionFailureLocked(heartbeatResult.error, listOf(activeToken, creds.claimToken), shouldApply)
+                    return AuthSyncOutcome(state = state)
+                }
+                if (isTransientHttpStatus(heartbeatResult.error.statusCode)) {
+                    backoffController.recordTransientFailure(
+                        AuthBackoffOps.HEARTBEAT,
+                        retryAfterSeconds = heartbeatResult.error.retryAfterSeconds,
+                    )
+                }
+            }
         }
 
         return AuthSyncOutcome(
@@ -834,6 +868,7 @@ class WorkerAuthCoordinator(
     private data class RenewalOutcome(
         val grant: SessionGrant? = null,
         val terminalFailure: Boolean = false,
+        val retryAfterSeconds: Long? = null,
     )
 
     private suspend fun performRenewalLocked(
@@ -861,6 +896,7 @@ class WorkerAuthCoordinator(
         val renewResult = client.renewSession(accessToken, idempotencyKey = renewalKey)
         return when (renewResult) {
             is AuthApiResult.Success -> {
+                backoffController.recordSuccess(AuthBackoffOps.RENEW)
                 val grant = renewResult.value
                 if (grant.nodeId != creds.nodeId) {
                     clearSessionLocked("Session identity mismatch; pair again")
@@ -898,11 +934,21 @@ class WorkerAuthCoordinator(
                     handleSessionFailureLocked(error, listOf(accessToken, creds.claimToken), shouldApply)
                     RenewalOutcome(terminalFailure = true)
                 } else {
+                    if (isTransientHttpStatus(error.statusCode)) {
+                        backoffController.recordTransientFailure(
+                            AuthBackoffOps.RENEW,
+                            retryAfterSeconds = error.retryAfterSeconds,
+                        )
+                    }
                     if (shouldApply()) {
                         _message.value = sanitizeAuthMessage(error.message, listOf(accessToken, creds.claimToken))
                     }
                     // Preserve pendingRenewalKey + pendingRenewalTokenHash for idempotent retry.
-                    RenewalOutcome(grant = null, terminalFailure = false)
+                    RenewalOutcome(
+                        grant = null,
+                        terminalFailure = false,
+                        retryAfterSeconds = error.retryAfterSeconds,
+                    )
                 }
             }
         }
@@ -910,7 +956,11 @@ class WorkerAuthCoordinator(
 
     private sealed class ChallengeCheckResult {
         data class Verified(val pin: CoordinatorPin) : ChallengeCheckResult()
-        data class Failed(val message: String, val transient: Boolean) : ChallengeCheckResult()
+        data class Failed(
+            val message: String,
+            val transient: Boolean,
+            val retryAfterSeconds: Long? = null,
+        ) : ChallengeCheckResult()
     }
 
     private suspend fun verifyCoordinatorChallengeLocked(
@@ -929,12 +979,20 @@ class WorkerAuthCoordinator(
                         transient = false,
                     )
                 } else {
+                    val transient = isTransientHttpStatus(err.statusCode)
+                    if (transient) {
+                        backoffController.recordTransientFailure(
+                            AuthBackoffOps.CHALLENGE,
+                            retryAfterSeconds = err.retryAfterSeconds,
+                        )
+                    }
                     ChallengeCheckResult.Failed(
                         message = sanitizeAuthMessage(
                             err.message.ifBlank { "Unable to verify coordinator identity" },
                             secrets,
                         ),
-                        transient = err.statusCode == 0 || err.statusCode >= 500,
+                        transient = transient,
+                        retryAfterSeconds = err.retryAfterSeconds,
                     )
                 }
             }
@@ -949,6 +1007,7 @@ class WorkerAuthCoordinator(
             )
         ) {
             is IdentityVerificationResult.Verified -> {
+                backoffController.recordSuccess(AuthBackoffOps.CHALLENGE)
                 _coordinatorIdentityMismatch.value = false
                 ChallengeCheckResult.Verified(verification.pin)
             }
@@ -988,12 +1047,18 @@ class WorkerAuthCoordinator(
         val result = client.uploadProfile(nodeId, accessToken, profileJson)
         when (result) {
             is AuthApiResult.Success -> {
+                backoffController.recordSuccess(AuthBackoffOps.PROFILE)
                 profileUploadedForSessionId = sessionId
                 lastUploadedProfileDigest = digest
             }
             is AuthApiResult.Failure -> {
                 if (isTerminalAuthFailure(result.error.code)) {
                     handleSessionFailureLocked(result.error, listOf(accessToken, claimToken), shouldApply)
+                } else if (isTransientHttpStatus(result.error.statusCode)) {
+                    backoffController.recordTransientFailure(
+                        AuthBackoffOps.PROFILE,
+                        retryAfterSeconds = result.error.retryAfterSeconds,
+                    )
                 }
             }
         }

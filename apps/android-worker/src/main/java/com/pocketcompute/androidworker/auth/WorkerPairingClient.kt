@@ -28,12 +28,15 @@ fun interface AuthorizedHttpTransport {
 data class AuthHttpResponse(
     val statusCode: Int,
     val body: String,
+    val retryAfterSeconds: Long? = null,
+    val dateHeader: String? = null,
 )
 
 data class AuthApiError(
     val statusCode: Int,
     val code: String,
     val message: String,
+    val retryAfterSeconds: Long? = null,
 )
 
 sealed class AuthApiResult<out T> {
@@ -387,7 +390,10 @@ class WorkerPairingClient(
         }
 
         if (response.statusCode !in 200..299) {
-            return AuthApiResult.Failure(parseErrorEnvelope(response.statusCode, response.body, secrets))
+            val safeRetryAfter = response.retryAfterSeconds?.coerceIn(0L, MAX_RETRY_AFTER_SECONDS)
+            return AuthApiResult.Failure(
+                parseErrorEnvelope(response.statusCode, response.body, secrets, safeRetryAfter),
+            )
         }
 
         val json = try {
@@ -419,6 +425,7 @@ class WorkerPairingClient(
         statusCode: Int,
         body: String,
         secrets: List<String>,
+        retryAfterSeconds: Long? = null,
     ): AuthApiError {
         if (body.isNotBlank()) {
             try {
@@ -433,7 +440,12 @@ class WorkerPairingClient(
                             if (!message.isNullOrBlank()) message else "Coordinator returned HTTP $statusCode",
                             secrets,
                         )
-                        return AuthApiError(statusCode = statusCode, code = safeCode, message = safeMessage)
+                        return AuthApiError(
+                            statusCode = statusCode,
+                            code = safeCode,
+                            message = safeMessage,
+                            retryAfterSeconds = retryAfterSeconds,
+                        )
                     }
                 }
             } catch (_: JSONException) {
@@ -444,6 +456,7 @@ class WorkerPairingClient(
             statusCode = statusCode,
             code = "http_error",
             message = "Coordinator returned HTTP $statusCode",
+            retryAfterSeconds = retryAfterSeconds,
         )
     }
 

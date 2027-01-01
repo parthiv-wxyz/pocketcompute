@@ -11,6 +11,7 @@ import math
 import re
 import secrets
 import sqlite3
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -1323,6 +1324,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             worker_role_tag=payload.worker_role_tag,
             attempt_id=attempt_id,
             now=now,
+            trace_correlation_id=request_id(request),
         )
         if claimed is None:
             return WorkClaimResponse(assignment=None)
@@ -1366,13 +1368,15 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         _enforce_rate_limit(runtime.general_limiter, request, node_id=node_id)
         if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        now_prog = utc_now()
         res = database.record_work_progress(
             task_id=payload.task_id,
             work_unit_id=payload.work_unit_id,
             attempt_id=payload.attempt_id,
             node_id=node_id,
             progress_percent=payload.progress_percent,
-            now=utc_now(),
+            now=now_prog,
+            trace_correlation_id=request_id(request),
         )
         return WorkProgressResponse(
             accepted=bool(res["accepted"]),
@@ -1397,6 +1401,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             raise api_error(400, "unknown_handler", str(exc)) from exc
 
         now = utc_now()
+        corr_id = request_id(request)
         task_row = await asyncio.to_thread(database.get_task, payload.task_id)
         if task_row is None:
             raise api_error(404, "task_not_found", "Task not found")
@@ -1414,12 +1419,14 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             if payload.output is None:
                 raise api_error(422, "missing_output", "Completed work result must include output")
             unit_payload = json.loads(unit_row["payload_json"])
+            t_val0 = time.perf_counter()
             try:
                 verified_output, verified_sha = handler.validate_result(
                     unit_payload, payload.output, payload.output_sha256
                 )
             except HandlerValidationError as exc:
                 raise api_error(422, "invalid_result", str(exc)) from exc
+            val_ms = (time.perf_counter() - t_val0) * 1000.0
             verified_json = canonical_json(verified_output)
             commit = await asyncio.to_thread(
                 database.commit_work_result,
@@ -1434,6 +1441,10 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 error_message=None,
                 duration_ms=payload.duration_ms,
                 now=now,
+                handler_id=payload.handler_id,
+                handler_version=payload.handler_version,
+                trace_validate_ms=val_ms,
+                trace_correlation_id=corr_id,
             )
         else:
             err_code = payload.error.code if payload.error is not None else "execution_failed"
@@ -1451,6 +1462,9 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 error_message=err_msg,
                 duration_ms=payload.duration_ms,
                 now=now,
+                handler_id=payload.handler_id,
+                handler_version=payload.handler_version,
+                trace_correlation_id=corr_id,
             )
 
         if not commit["accepted"]:
@@ -1491,6 +1505,7 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             )
 
         if commit["all_units_completed"]:
+            agg_ms: float | None = None
             try:
                 fresh_units = await asyncio.to_thread(database.get_task_units, payload.task_id)
                 verified_inputs = [
@@ -1498,11 +1513,26 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                     for u in fresh_units
                 ]
                 task_params = json.loads(task_row["parameters_json"])
+                # Measure handler.aggregate() strictly (excludes SQLite read and JSON decode).
+                t_agg0 = time.perf_counter()
                 summary, _ = await asyncio.to_thread(
                     handler.aggregate, payload.task_id, task_params, verified_inputs
                 )
+                agg_ms = (time.perf_counter() - t_agg0) * 1000.0
             except (HandlerValidationError, ValidationError, TypeError, ValueError, KeyError) as exc:
                 err_time = utc_now()
+                await asyncio.to_thread(
+                    database.record_execution_trace,
+                    task_id=payload.task_id,
+                    handler_id=payload.handler_id,
+                    handler_version=payload.handler_version,
+                    stage="task.aggregation_completed",
+                    status="FAILED",
+                    duration_ms=agg_ms,
+                    correlation_id=corr_id,
+                    occurred_at=err_time,
+                    metadata={"error_code": "aggregation_failed"},
+                )
                 await asyncio.to_thread(
                     database.finalize_task_failed,
                     task_id=payload.task_id,
@@ -1520,12 +1550,18 @@ def _register_worker_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
                 )
             else:
                 done_time = utc_now()
+                unit_count = getattr(summary, "tile_count", getattr(summary, "chunk_count", 0))
                 finalized = await asyncio.to_thread(
                     database.finalize_task_completed,
                     task_id=payload.task_id,
                     result_sha256=summary.result_sha256,
                     summary_json=summary.model_dump_json(),
                     now=done_time,
+                    handler_id=payload.handler_id,
+                    handler_version=payload.handler_version,
+                    trace_aggregation_ms=agg_ms,
+                    trace_unit_count=unit_count,
+                    trace_correlation_id=corr_id,
                 )
                 if finalized:
                     final_task_status = "COMPLETED"
@@ -2235,6 +2271,9 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
         )
         if not protocol_major_compatible(payload.protocol_version, runtime_config.protocol_version):
             raise api_error(409, "protocol_version_mismatch", "Incompatible protocol major version")
+        t_val0 = time.perf_counter()
+        submitted_at = utc_now()
+        corr_id = request_id(request)
         try:
             handler = runtime.handler_registry.get(payload.handler_id, payload.handler_version)
         except UnknownHandlerError as exc:
@@ -2243,6 +2282,7 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             partitioned = handler.partition(payload.parameters)
         except HandlerValidationError as exc:
             raise api_error(422, "invalid_parameters", str(exc)) from exc
+        val_ms = (time.perf_counter() - t_val0) * 1000.0
         if payload.unit_target_roles is not None and len(payload.unit_target_roles) != len(partitioned):
             raise api_error(
                 422,
@@ -2276,6 +2316,9 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             max_attempts=payload.constraints.max_attempts,
             units=unit_rows,
             now=now,
+            trace_validation_ms=val_ms,
+            trace_submitted_at=submitted_at,
+            trace_correlation_id=corr_id,
         )
         resolved_task_id = str(task_row["task_id"])
         units = await asyncio.to_thread(database.get_task_units, resolved_task_id)
@@ -2362,7 +2405,12 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             "Task cancellation requires a loopback connection",
         )
         now = utc_now()
-        row, notify = await asyncio.to_thread(database.cancel_task, task_id, now)
+        row, notify = await asyncio.to_thread(
+            database.cancel_task,
+            task_id,
+            now,
+            trace_correlation_id=request_id(request),
+        )
         if row is None:
             raise api_error(404, "task_not_found", "Task not found")
         if row["status"] == "CANCELLED":
@@ -2386,6 +2434,24 @@ def _register_admin_routes(app: FastAPI, runtime: CoordinatorRuntime) -> None:
             units=[_work_unit_summary_from_row(u) for u in units],
             aggregated_result=agg,
         )
+
+    @app.get("/api/v1/tasks/{task_id}/trace")
+    def get_task_trace(
+        task_id: str,
+        request: Request,
+        coordinator_token: Annotated[str | None, Header(alias="X-Coordinator-Token")] = None,
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        _require_admin_loopback(
+            request,
+            coordinator_token,
+            "admin_ui_requires_loopback",
+            "Task execution trace requires a loopback connection",
+        )
+        row = database.get_task(task_id)
+        if row is None:
+            raise api_error(404, "task_not_found", "Task not found")
+        return database.build_task_trace_summary(task_id, limit=limit)
 
     @app.post("/api/v1/work/reclaim")
     def reclaim_work(
